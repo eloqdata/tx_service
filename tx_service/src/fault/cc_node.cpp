@@ -137,12 +137,13 @@ void CcNode::FinishLogGroupReplay(uint32_t log_group_id,
 int64_t CcNode::PinData()
 {
     std::unique_lock lk(pinning_threads_mux_);
-    // The leader term, or the candidate leader term while the node is
-    // replaying. The two are read as one pair: read one after the other, both
-    // can be missed at the moment replay finishes, and the caller would be
-    // told that this node holds no term.
+    // Returns the leader term if this node leads the group. While this node
+    // is still replaying the group's log, it has no leader term yet, so the
+    // candidate leader term is returned instead. Both terms come from one
+    // LeaderTerms() read: read one after the other, a call at the moment
+    // replay finishes could see neither term and wrongly return -1.
     const int64_t leader_term =
-        Sharder::Instance().LeaderTerms(ng_id_).LeaderOrCandidate();
+        Sharder::Instance().LeaderTerms(ng_id_).LeadershipTerm();
     if (leader_term > 0)
     {
         pinning_threads_++;
@@ -978,7 +979,7 @@ void CcNode::SubscribePrimaryNode(uint32_t leader_node_id,
 
     while (cntl.Failed() || start_follow_resp.error())
     {
-        if (Sharder::Instance().LeaderTerms(ng_id_).LeaderOrCandidate() > 0 ||
+        if (Sharder::Instance().LeaderTerms(ng_id_).LeadershipTerm() > 0 ||
             Sharder::Instance().StandbyNodeTerm() > 0 ||
             Sharder::Instance().CandidateStandbyNodeTerm() > 0)
         {
@@ -1042,7 +1043,7 @@ void CcNode::SubscribePrimaryNode(uint32_t leader_node_id,
     int64_t standby_term =
         (primary_term << 32) | start_follow_resp.subscribe_id();
     // verify we're not on a newer term.
-    if (Sharder::Instance().LeaderTerms(ng_id_).LeaderOrCandidate() > 0 ||
+    if (Sharder::Instance().LeaderTerms(ng_id_).LeadershipTerm() > 0 ||
         Sharder::Instance().StandbyNodeTerm() > standby_term ||
         Sharder::Instance().CandidateStandbyNodeTerm() > standby_term)
     {
@@ -1259,7 +1260,7 @@ void CcNode::SubscribePrimaryNode(uint32_t leader_node_id,
         }
 
         // We only need to retry if the message is not delivered.
-        if (Sharder::Instance().LeaderTerms(ng_id_).LeaderOrCandidate() > 0 ||
+        if (Sharder::Instance().LeaderTerms(ng_id_).LeadershipTerm() > 0 ||
             (Sharder::Instance().StandbyNodeTerm() != standby_term &&
              Sharder::Instance().CandidateStandbyNodeTerm() != standby_term))
         {

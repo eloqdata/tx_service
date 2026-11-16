@@ -104,6 +104,7 @@ set(OWN_MAIN_TESTS
     MemDataStore-Test
     TxConsistency-Test
     TestNodeSmoke-Test
+    LeaderTerms-Test
 )
 
 function(add_substrate_test name catch_lib)
