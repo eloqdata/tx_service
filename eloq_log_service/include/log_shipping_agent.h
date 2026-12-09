@@ -53,7 +53,8 @@ public:
             {
                 brpc::ChannelOptions options;
                 options.protocol = brpc::PROTOCOL_BAIDU_STD;
-                options.timeout_ms = 100;
+                // The channel carries only the stream Connect RPC.
+                options.timeout_ms = kStreamConnectTimeoutMs;
                 options.max_retry = 3;
                 butil::ip_t ip_t;
                 size_t comma_pos = full_ip_.find(':');
@@ -107,8 +108,7 @@ public:
                                                      std::memory_order_release);
                         return;
                     }
-                    using namespace std::chrono_literals;
-                    std::this_thread::sleep_for(1s);
+                    std::this_thread::sleep_for(kConnectRetryInterval);
                 }
 
                 if (start_with_replay_)
@@ -201,20 +201,20 @@ public:
 
     ~LogShippingAgent()
     {
-        Status expected = Status::Active;
-        if (shipping_agent_status_.compare_exchange_strong(
-                expected, Status::Terminating, std::memory_order_acq_rel))
-        {
-            std::unique_lock<std::mutex> lk(to_send_mux_);
-            to_send_cv_.notify_all();
-        }
-
+        Terminate();
         if (thd_.joinable())
         {
             thd_.join();
         }
     }
 
+    /**
+     * @brief Stops the agent: it ships nothing more and its thread ends soon.
+     *
+     * Also cancels a stream Connect RPC in flight, so that a caller waiting
+     * for IsTerminated() (the replacement of this agent by a resent
+     * ReplayLogRequest) does not wait out kStreamConnectTimeoutMs.
+     */
     void Terminate()
     {
         // The log shipping worker may be already terminated when the stream is
@@ -225,6 +225,12 @@ public:
         {
             std::unique_lock<std::mutex> lk(to_send_mux_);
             to_send_cv_.notify_all();
+        }
+        // A stale id (the RPC has ended) is harmless: call ids are versioned.
+        uint64_t call_id = connect_call_id_.load(std::memory_order_acquire);
+        if (call_id != 0)
+        {
+            brpc::StartCancel(brpc::CallId{call_id});
         }
     }
 
@@ -292,14 +298,19 @@ private:
         req.set_log_group_id(log_group_id_);
         req.set_cc_node_group_id(cc_node_group_id_);
         req.set_cc_ng_term(cc_node_group_term_);
+        // Published for Terminate(), which cancels the call.
+        connect_call_id_.store(cntl.call_id().value, std::memory_order_release);
         stub.Connect(&cntl, &req, &resp, nullptr);
+        connect_call_id_.store(0, std::memory_order_release);
         err = cntl.Failed() ? cntl.ErrorCode() : (resp.success() ? 0 : -1);
         if (err != 0)
         {
             LOG(ERROR) << "Log shipping agent of the log group #"
                        << log_group_id_
                        << " fails to establish the stream to the cc node at "
-                       << full_ip_;
+                       << full_ip_ << ": "
+                       << (cntl.Failed() ? cntl.ErrorText()
+                                         : std::string("connect refused"));
             return err;
         }
 
@@ -703,6 +714,28 @@ private:
     bool start_with_replay_;
 
     butil::IOBuf iobuf_;
+
+    /**
+     * @brief Deadline of the stream Connect RPC to the recovering cc node.
+     *
+     * The recovering node answers the Connect RPC on its brpc workers, and a
+     * node restarted under load can stop reading its sockets for a while:
+     * there, the co-located log state's RocksDB stalled writes, blocking the
+     * workers. With 100 ms (until 2026-12-03) every attempt of one log group
+     * timed out for ~4 s at 1,000 connections, the cc node's 5 s resend then
+     * raced 3-4 duplicate streams per log group, and recovery took 13.4 s
+     * instead of ~0.3 s. 2 s rides out such a pause yet stays well below that
+     * resend interval.
+     */
+    static constexpr int32_t kStreamConnectTimeoutMs = 2000;
+    /**
+     * @brief Wait before retrying a failed stream connect: short, because a
+     * fast failure (the shared socket to a restarted node is still being
+     * health-checked by brpc) clears without warning.
+     */
+    static constexpr std::chrono::milliseconds kConnectRetryInterval{200};
+    /** @brief Call id of the stream Connect RPC in flight (0: none). */
+    std::atomic<uint64_t> connect_call_id_{0};
 
     // remote side unconsumed buffer size, default 32MB
     static const int remote_buf_size_ = 32 * 1024 * 1024;

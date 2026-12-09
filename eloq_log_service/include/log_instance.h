@@ -183,7 +183,11 @@ public:
         // specify log_state rocksdb path from braft storage path, trimming
         // "local://" prefix.
         log_state_ = std::make_unique<LogStateRocksDBImpl>(
-            rocksdb_storage_path_, sst_files_size_limit, rocksdb_scan_threads);
+            rocksdb_storage_path_,
+            sst_files_size_limit,
+            rocksdb_scan_threads,
+            rocksdb_max_write_buffer_number,
+            rocksdb_max_background_jobs);
 #endif
 
 #else

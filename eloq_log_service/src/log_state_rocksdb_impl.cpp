@@ -9,6 +9,7 @@
 #include <rocksdb/utilities/checkpoint.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <iomanip>
@@ -24,11 +25,15 @@ namespace txlog
 {
 LogStateRocksDBImpl::LogStateRocksDBImpl(const std::string &rocksdb_path,
                                          const size_t sst_files_size_limit,
-                                         const size_t rocksdb_scan_threads)
+                                         const size_t rocksdb_scan_threads,
+                                         const size_t max_write_buffer_number,
+                                         const size_t max_background_jobs)
     : db_(nullptr),
       rocksdb_storage_path_(rocksdb_path),
       sst_files_size_limit_(sst_files_size_limit),
       rocksdb_scan_threads_(rocksdb_scan_threads),
+      max_write_buffer_number_(max_write_buffer_number),
+      max_background_jobs_(max_background_jobs),
       last_purging_sst_ckpt_ts_(0) {};
 
 LogStateRocksDBImpl::~LogStateRocksDBImpl()
@@ -461,6 +466,24 @@ int LogStateRocksDBImpl::Start()
 
     // Since no compaction is necessary, we can have only 1 level of sst file
     options.num_levels = 1;
+
+    // RocksDB stops or slows writes by blocking the writing pthread in
+    // DBImpl::DelayWrite. In the co-located deployment the writer is a
+    // tx-service bthread worker applying log entries, whose io_uring then
+    // reads no socket: a node restarted under load (its replicas applying a
+    // backlog) answered no client, raft or cc request for 20-55 s while all
+    // three of its log states logged "Stopping writes because we have 2
+    // immutable memtables (waiting for flush), max_write_buffer_number is set
+    // to 2" (2026-12-03). Hence the configured memtables and flush threads
+    // (txlog_rocksdb_max_write_buffer_number and
+    // txlog_rocksdb_max_background_jobs, ignored here until then: with
+    // RocksDB's defaults of 2 and 2 a single slow flush stops writes). The
+    // memtable limit is the only write stall here: with auto compactions
+    // disabled, RocksDB skips its L0 file-count slowdown and stop triggers.
+    options.max_write_buffer_number =
+        static_cast<int>(std::max<size_t>(max_write_buffer_number_, 2));
+    options.max_background_jobs =
+        static_cast<int>(std::max<size_t>(max_background_jobs_, 2));
     options.info_log_level = rocksdb::INFO_LEVEL;
     // Important! keep atomic_flush true, since we disabled WAL
     options.atomic_flush = true;
