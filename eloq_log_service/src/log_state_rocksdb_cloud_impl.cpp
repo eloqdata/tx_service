@@ -1327,8 +1327,12 @@ std::vector<std::string> LogStateRocksDBCloudImpl::WriteSnapshot(
             WriteSnapshotNgInfoAndCatalogOpsTo(os);
             // Buffered write errors may surface only when close flushes them.
             // Do not publish a file list until both streams close successfully.
+            // Each file is fsynced: these are raft snapshot files on the raft
+            // log's volume, not RocksDB Cloud files, and braft drops the log
+            // prefix the snapshot covers. Unsynced, a hard reboot of all log
+            // nodes left them empty (2026-12-01).
             os.close();
-            if (!os)
+            if (!os || !SyncSnapshotPath(path))
             {
                 LOG(ERROR) << "Failed to write snapshot metadata: " << path;
                 return {};
@@ -1343,7 +1347,7 @@ std::vector<std::string> LogStateRocksDBCloudImpl::WriteSnapshot(
             std::ofstream os(path.c_str(), std::ios::binary);
             WriteSnapshotCdcDdlHistoryTo(os);
             os.close();
-            if (!os)
+            if (!os || !SyncSnapshotPath(path))
             {
                 LOG(ERROR) << "Failed to write snapshot CDC DDL history: "
                            << path;
@@ -1357,7 +1361,7 @@ std::vector<std::string> LogStateRocksDBCloudImpl::WriteSnapshot(
             std::ofstream os(path.c_str(), std::ios::binary);
             WriteSnapshotClusterGateTo(os);
             os.close();
-            if (!os)
+            if (!os || !SyncSnapshotPath(path))
             {
                 LOG(ERROR) << "Failed to write snapshot cluster gate: " << path;
                 return {};
@@ -1370,7 +1374,7 @@ std::vector<std::string> LogStateRocksDBCloudImpl::WriteSnapshot(
             std::ofstream os(path.c_str());
             WriteSnapshotInMemState(os);
             os.close();
-            if (!os)
+            if (!os || !SyncSnapshotPath(path))
             {
                 LOG(ERROR) << "Failed to write snapshot data logs: " << path;
                 return {};
@@ -1379,7 +1383,9 @@ std::vector<std::string> LogStateRocksDBCloudImpl::WriteSnapshot(
         res.emplace_back("in_mem_data_log");
     }
 
-    return res;
+    // braft syncs its manifest, not application files. Persist our directory
+    // entries before handing the file list to braft for snapshot publication.
+    return SyncSnapshotPath(snapshot_path) ? res : std::vector<std::string>{};
 }
 
 void LogStateRocksDBCloudImpl::WriteSnapshotInMemState(std::ofstream &os)
@@ -1752,7 +1758,15 @@ void LogStateRocksDBCloudImpl::AsyncStartCloudDB(int64_t old_term,
                 std::abort();
             }
 
-            int64_t tmp_old_term = old_term;
+            // Search from the new term itself: when a leadership transfer
+            // fails, braft resumes this node's leadership in the same term,
+            // and CLOUDMANIFEST-<new_term> is this node's own earlier open in
+            // that term, holding every flush of the term (snapshots and the
+            // step-down refill). Starting from old_term reopened the previous
+            // term's state and lost them. No other node can have led
+            // new_term, so a manifest with that cookie is always this node's.
+            // Opening it with the same cookie rolls a new epoch under it.
+            int64_t tmp_old_term = new_term;
             std::string cookie_on_open = "";
             std::string new_cookie_on_open = std::to_string(new_term);
             // find the latest cloud manifest file

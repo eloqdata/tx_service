@@ -22,35 +22,6 @@
 
 namespace txlog
 {
-namespace
-{
-/**
- * Flushes a snapshot file or directory to stable storage.
- * @param path File or directory to fsync; a directory persists its entries.
- * @return true on success, false after logging the failing call.
- */
-bool SyncSnapshotPath(const std::string &path)
-{
-    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-    {
-        PLOG(ERROR) << "Open snapshot for sync failed: " << path;
-        return false;
-    }
-    int rc;
-    do
-    {
-        rc = fsync(fd);
-    } while (rc != 0 && errno == EINTR);
-    if (rc != 0)
-    {
-        PLOG(ERROR) << "Sync snapshot failed: " << path;
-    }
-    close(fd);
-    return rc == 0;
-}
-}  // namespace
-
 LogStateRocksDBImpl::LogStateRocksDBImpl(const std::string &rocksdb_path,
                                          const size_t sst_files_size_limit,
                                          const size_t rocksdb_scan_threads)

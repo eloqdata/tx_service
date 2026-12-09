@@ -1514,8 +1514,13 @@ void *LogInstance::save_snapshot(void *arg)
             sc->done->status().set_error(EPERM, "Flush RocksDB Cloud failed");
             return nullptr;
         }
+        // The last file number allocated, as recorded when the DB is opened:
+        // the refill after a step-down reads the files numbered above it.
+        // GetNextFileNumber() itself is the first number a later file gets,
+        // so recording it made the refill skip the first SST written after
+        // this snapshot.
         uint64_t max_sst_file_num =
-            sc->dbc_flush->GetDBPtr()->GetNextFileNumber();
+            sc->dbc_flush->GetDBPtr()->GetNextFileNumber() - 1;
 
         auto stop = std::chrono::high_resolution_clock::now();
         uint64_t ms =
@@ -1609,77 +1614,92 @@ void LogInstance::on_leader_stop(const butil::Status &status)
     log_replay_workers_.clear();
 
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-    // clone the db cloud for refill in_mem_state after leader step down
-    dbc_clone_after_leader_step_down_ = log_state_->GetDBCloudContainer();
-    // stop the rocksdb cloud
+    // Take this term's DB out of service: from now on log items go to the
+    // in-memory state, as on any non-leader.
+    std::shared_ptr<DBCloudContainer> dbc = log_state_->GetDBCloudContainer();
     log_state_->StopRocksDB();
+    // The refill does not touch the replay workers; don't block replay
+    // requests on its flush.
+    lk.unlock();
+    // Every way out of leadership passes here (step down for any reason, the
+    // start of a leadership transfer), so the in-memory state is whole again
+    // before anything else runs on the FSM queue: following a new leader,
+    // being elected again, or a failed transfer resuming in the same term.
+    RefillInMemStateAfterStepDown(std::move(dbc));
 #endif
 }
+
+#if defined(LOG_STATE_TYPE_RKDB_CLOUD)
+void LogInstance::RefillInMemStateAfterStepDown(
+    std::shared_ptr<DBCloudContainer> dbc)
+{
+    LogStateRocksDBCloudImpl *log_state_rocksdb_cloud =
+        static_cast<LogStateRocksDBCloudImpl *>(log_state_.get());
+
+    LOG(INFO) << "Log node " << ip_ << ":" << port_
+              << " refill in_mem_state from rocksdb cloud";
+    // wait for async start cloud db finish, so we make sure mem state
+    // and db is in sync
+    LOG(INFO) << "Wait for async start cloud db finish";
+    log_state_rocksdb_cloud->WaitForAsyncStartCloudDBFinishIfAny();
+    if (dbc != nullptr && dbc->IsOpened())
+    {
+        // Flush the memtable to sst files and refill in_mem_state by
+        // comparing the file number after this flush with the max file
+        // number after latest snapshot, find all the sst files between
+        // these two file numbers, read all key/values from the sst files
+        // and refill in_mem_state
+        LOG(INFO) << "Refill in_mem_state from rocksdb cloud";
+        // flush memtable to sst files
+        rocksdb::FlushOptions flush_opt;
+        // block writes during flush
+        flush_opt.allow_write_stall = false;
+        flush_opt.wait = true;
+        rocksdb::Status flush_status = dbc->GetDBPtr()->Flush(flush_opt);
+        if (!flush_status.ok())
+        {
+            // The memtable (no WAL) holds log items that only this node no
+            // longer has in its in-memory state; continuing would lose them.
+            // A restart rebuilds the state from the snapshot and raft log.
+            LOG(ERROR) << "Failed to flush RocksDB Cloud of the previous "
+                          "leader term: "
+                       << flush_status.ToString()
+                       << ", panic and try to recover from snapshot and raft "
+                          "log";
+            std::abort();
+        }
+        // get the max sst file number
+        uint64_t max_file_num = dbc->GetDBPtr()->GetNextFileNumber() - 1;
+        uint64_t prev_max_file_num =
+            log_state_rocksdb_cloud->GetMaxFileNumberAfterLatestFlush();
+        LOG(INFO) << "max_sst_file_num: " << max_file_num
+                  << ", prev_max_sst_file_num: " << prev_max_file_num;
+        bool res = log_state_rocksdb_cloud->RefillInMemStateFromCloudDB(
+            dbc, prev_max_file_num, max_file_num);
+        if (!res)
+        {
+            LOG(ERROR) << "Failed to refill in_mem_state from rocksdb "
+                          "cloud, panic "
+                          "and try to recover from snapshot and raft log";
+            std::abort();
+        }
+    }
+    else
+    {
+        // if the db cloud is not opened after waiting for aync start db, it
+        // means some thing wrong, but it also means the in_mem_state is
+        // still in the log state
+        LOG(WARNING) << "Previous RocksDB Cloud is not open, fail to "
+                        "refill in_mem_state from rocksdb cloud";
+    }
+}
+#endif
 
 void LogInstance::on_start_following(const ::braft::LeaderChangeContext &ctx)
 {
     LOG(INFO) << "Log node " << ip_ << ":" << port_
               << " becomes the follower of the group #" << log_group_id_
               << ", term: " << ctx.term();
-
-#if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-    // if this node is a leader before, refill in_mem_state from rocksdb
-    // cloud
-    LogStateRocksDBCloudImpl *log_state_rocksdb_cloud =
-        static_cast<LogStateRocksDBCloudImpl *>(log_state_.get());
-
-    if (dbc_clone_after_leader_step_down_ != nullptr)
-    {
-        LOG(INFO) << "Log node " << ip_ << ":" << port_
-                  << " refill in_mem_state from rocksdb cloud";
-        // wait for async start cloud db finish, so we make sure mem state
-        // and db is in sync
-        LOG(INFO) << "Wait for async start cloud db finish";
-        log_state_rocksdb_cloud->WaitForAsyncStartCloudDBFinishIfAny();
-        // have a local copy of the db cloud
-        std::shared_ptr<DBCloudContainer> dbc =
-            dbc_clone_after_leader_step_down_;
-        dbc_clone_after_leader_step_down_ = nullptr;
-        if (dbc->IsOpened())
-        {
-            // Flush the memtable to sst files and refill in_mem_state by
-            // comparing the file number after this flush with the max file
-            // number after latest snapshot, find all the sst files between
-            // these two file numbers, read all key/values from the sst files
-            // and refill in_mem_state
-            LOG(INFO) << "Refill in_mem_state from rocksdb cloud";
-            // flush memtable to sst files
-            rocksdb::FlushOptions flush_opt;
-            // block writes during flush
-            flush_opt.allow_write_stall = false;
-            flush_opt.wait = true;
-            dbc->GetDBPtr()->Flush(flush_opt);
-            // get the max sst file number
-            uint64_t max_file_num = dbc->GetDBPtr()->GetNextFileNumber() - 1;
-            uint64_t prev_max_file_num =
-                log_state_rocksdb_cloud->GetMaxFileNumberAfterLatestFlush();
-            LOG(INFO) << "max_sst_file_num: " << max_file_num
-                      << ", prev_max_sst_file_num: " << prev_max_file_num;
-            bool res = log_state_rocksdb_cloud->RefillInMemStateFromCloudDB(
-                dbc, prev_max_file_num, max_file_num);
-            if (!res)
-            {
-                LOG(ERROR) << "Failed to refill in_mem_state from rocksdb "
-                              "cloud, panic "
-                              "and try to recover from snapshot and raft log";
-                std::abort();
-            }
-        }
-        else
-        {
-            // if the db cloud is not opened after waiting for aync start db, it
-            // means some thing wrong, but it also means the in_mem_state is
-            // still in the log state
-            LOG(WARNING) << "Previous RocksDB Cloud is not open, fail to "
-                            "refill in_mem_state from rocksdb cloud";
-        }
-    }
-#endif
 
     braft::PeerId leader_id = ctx.leader_id();
     braft::PeerId::Type leader_peer_type = leader_id.type_;
