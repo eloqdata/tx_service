@@ -128,11 +128,13 @@ shutdown to finish. Braft retains responsibility for snapshot finalization.
 Raft snapshots also carry the cluster gate slot and the DDL history (below).
 
 An application snapshot is publishable only after its complete file set is
-written and registered; local RocksDB metadata and directory entries are synced
-before publication. Failed application attempts leave the previous snapshot
-intact and allow the node to keep serving and retry. They use a non-fatal braft
-status; braft's own storage or publication failures may still disable the
-replica until restart or recreation.
+written and registered. The snapshot shares the raft log's volume and must be
+as durable as the log, because braft drops the log prefix it covers: the
+RocksDB and RocksDB-Cloud log states sync each snapshot file and the snapshot
+directory before publication. Failed application attempts leave the previous
+snapshot intact and allow the node to keep serving and retry. They use a
+non-fatal braft status; braft's own storage or publication failures may still
+disable the replica until restart or recreation.
 
 ## Change data capture scan
 

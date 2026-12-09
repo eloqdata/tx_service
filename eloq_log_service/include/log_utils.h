@@ -3,7 +3,11 @@
 #include <assert.h>
 #include <bthread/condition_variable.h>
 #include <bthread/mutex.h>
+#include <butil/logging.h>
+#include <fcntl.h>
+#include <unistd.h>
 
+#include <cerrno>
 #include <regex>
 #include <string>
 #include <string_view>
@@ -184,5 +188,43 @@ inline bool IsDefaultGFlag(const char *name)
     // Return `true` if the flag has the default value and has not been set
     // explicitly from the cmdline or via SetCommandLineOption
     return flag_info.is_default;
+}
+
+/**
+ * @brief Flushes a raft snapshot file or directory to stable storage.
+ *
+ * A raft snapshot is replica state that must be as durable as the raft log:
+ * it lives next to the log on the log service's data volume, and after
+ * publishing a snapshot braft deletes the log prefix the snapshot covers.
+ * braft syncs only its own snapshot meta file, so a state file left in the
+ * page cache has no other copy: after an OS crash it comes back empty and the
+ * replica can no longer load its snapshot. The local RocksDB and RocksDB Cloud
+ * log states sync each file they add to a snapshot, then the snapshot
+ * directory, before returning the file list to braft. (RocksDB Cloud's own DB
+ * files are not raft snapshot files; the object store makes them durable.
+ * The in-memory log state is for tests and is volatile by design.)
+ *
+ * @param path File or directory to fsync; a directory persists its entries.
+ * @return true on success, false after logging the failing call.
+ */
+inline bool SyncSnapshotPath(const std::string &path)
+{
+    int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+    {
+        PLOG(ERROR) << "Open snapshot for sync failed: " << path;
+        return false;
+    }
+    int rc;
+    do
+    {
+        rc = fsync(fd);
+    } while (rc != 0 && errno == EINTR);
+    if (rc != 0)
+    {
+        PLOG(ERROR) << "Sync snapshot failed: " << path;
+    }
+    close(fd);
+    return rc == 0;
 }
 }  // namespace txlog

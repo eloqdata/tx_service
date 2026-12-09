@@ -145,10 +145,6 @@ public:
 #if defined(LOG_STATE_TYPE_RKDB_ALL)
           ,
           rocksdb_storage_path_(rocksdb_storage_path)
-#if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-          ,
-          dbc_clone_after_leader_step_down_(nullptr)
-#endif
 #endif
     {
         // Parse raft_conf_ to get peers' information
@@ -483,10 +479,24 @@ private:
 
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
     /**
-     * The last sst file number of the db cloud before the latest snapshot flush
+     * @brief Puts the log items of the leader term that just ended back into
+     * the in-memory state.
+     *
+     * As leader, the node moves its in-memory log items into the term's
+     * RocksDB Cloud DB and adds new ones only there; the DB runs without a
+     * WAL, so the items since the latest snapshot flush live only in its
+     * memtable. Followers keep them in their in-memory state until a
+     * PostSnapshotRequest purges them. This flushes the DB, then reads the
+     * SST files numbered above the recorded boundary (the last file number
+     * at the DB open or the latest snapshot flush) back into the in-memory
+     * state, so the node holds the same items as a follower whatever comes
+     * next. Called from on_leader_stop, on the FSM queue.
+     * @param dbc The DB of the term that ended, taken before StopRocksDB().
+     * @warning Aborts the process if the flush fails or the flushed SST files
+     * cannot be read: a restart rebuilds the state from the snapshot and the
+     * raft log.
      */
-    std::shared_ptr<DBCloudContainer> dbc_clone_after_leader_step_down_{
-        nullptr};
+    void RefillInMemStateAfterStepDown(std::shared_ptr<DBCloudContainer> dbc);
 #endif
 
     friend class WriteLogClosure;
