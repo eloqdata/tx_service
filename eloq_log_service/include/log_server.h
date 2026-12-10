@@ -53,7 +53,7 @@ public:
 #else
               const size_t sst_files_size_limit = 500 * 1024 * 1024,
 #endif
-              const size_t rocksdb_max_write_buffer_number = 8,
+              const size_t rocksdb_max_write_buffer_number = 4,
               const size_t rocksdb_max_background_jobs = 12,
               const size_t rocksdb_target_file_size_base = 64 * 1024 * 1024,
 #endif

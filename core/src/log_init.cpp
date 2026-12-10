@@ -15,8 +15,8 @@ DEFINE_string(txlog_rocksdb_storage_path,
               "",
               "Storage path for txlog rocksdb state");
 DEFINE_uint32(txlog_rocksdb_max_write_buffer_number,
-              8,
-              "Max write buffer number");
+              4,
+              "Max memtables (64 MB each) of the log state's RocksDB");
 DEFINE_string(txlog_rocksdb_sst_files_size_limit,
               "500MB",
               "The total RocksDB sst files size before purge");

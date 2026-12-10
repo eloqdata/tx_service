@@ -282,7 +282,7 @@ public:
             rocksdb_storage_path = storage_path + "/rocksdb";
         }
         uint32_t rocksdb_max_write_buffer_number = config_reader.GetInteger(
-            "rocksdb", "rocksdb_max_write_buffer_number", 8);
+            "rocksdb", "rocksdb_max_write_buffer_number", 4);
         uint32_t rocksdb_max_background_jobs = config_reader.GetInteger(
             "rocksdb", "rocksdb_max_background_jobs", 12);
         std::string rocksdb_target_file_size_base_str = config_reader.GetString(

@@ -40,7 +40,9 @@ DEFINE_uint32(in_mem_data_log_queue_size_high_watermark,
               50 * 10000,
               "In memory data log queue max size");
 DEFINE_uint32(log_group_replica_num, 3, "replica number in one log group");
-DEFINE_uint32(rocksdb_max_write_buffer_number, 8, "Max write buffer number");
+DEFINE_uint32(rocksdb_max_write_buffer_number,
+              4,
+              "Max memtables (64 MB each) of the log state's RocksDB");
 DEFINE_uint32(rocksdb_max_background_jobs, 12, "Max background jobs");
 DEFINE_string(rocksdb_target_file_size_base,
               "64MB",
