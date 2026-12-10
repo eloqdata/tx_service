@@ -86,7 +86,9 @@ DEFINE_string(oss_url,
               "",
               "OSS URL. Format: s3://{bucket}/{path}, gs://{bucket}/{path}, or "
               "http(s)://{host}:{port}/{bucket}/{path}. "
-              "Takes precedence over legacy config if provided");
+              "Takes precedence over legacy config if provided. A "
+              "comma-separated list gives one URL per log group, in log group "
+              "id order.");
 DEFINE_string(region, "", "Cloud service regin");
 DEFINE_string(bucket_name,
               "",
@@ -98,7 +100,9 @@ DEFINE_string(
 DEFINE_string(object_path,
               "rocksdb_cloud",
               "Cloud storage object path, used to store the log files (legacy, "
-              "use oss_url instead)");
+              "use oss_url instead). A node that hosts replicas of several log "
+              "groups needs one path per log group: a comma-separated list in "
+              "log group id order, the same on every node.");
 DEFINE_string(sst_file_cache_size, "5GB", "Local sst cache size");
 DEFINE_uint32(sst_file_cache_num_shard_bits,
               5,
@@ -120,7 +124,9 @@ DEFINE_string(log_purger_schedule,
 DEFINE_string(archive_object_path,
               "",
               "Cloud storage object path for archive files. Defaults to "
-              "object_path + '_archives' if not specified.");
+              "object_path + '_archives' (for each entry of a per-group list) "
+              "if not specified. A comma-separated list gives one path per "
+              "log group.");
 DEFINE_uint32(archive_move_interval_seconds,
               600,
               "Interval in seconds between archive move operations. Default: "
@@ -598,9 +604,25 @@ int main(int argc, char *argv[])
         FLAGS_rocksdb_cloud_file_deletion_delay;
     rocksdb_cloud_config.log_retention_days_ = FLAGS_log_retention_days;
 
-    // Archive configuration
+    // Archive configuration. The default is <object path>_archives for each
+    // entry when the object path is a per-group list; a per-group OSS URL list
+    // takes the defaults from the URLs' object paths.
+    std::string default_archive_paths =
+        txlog::DefaultArchivePaths(FLAGS_object_path);
+    if (FLAGS_oss_url.find(',') != std::string::npos)
+    {
+        std::string url_object_paths;
+        const std::string url_err =
+            txlog::ObjectPathsOfOssUrls(FLAGS_oss_url, &url_object_paths);
+        if (!url_err.empty())
+        {
+            LOG(ERROR) << "Invalid oss_url list: " << url_err;
+            return 1;
+        }
+        default_archive_paths = txlog::DefaultArchivePaths(url_object_paths);
+    }
     rocksdb_cloud_config.archive_object_path_ =
-        FLAGS_archive_object_path.empty() ? FLAGS_object_path + "_archives"
+        FLAGS_archive_object_path.empty() ? default_archive_paths
                                           : FLAGS_archive_object_path;
     rocksdb_cloud_config.archive_move_interval_seconds_ =
         FLAGS_archive_move_interval_seconds;

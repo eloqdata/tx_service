@@ -111,6 +111,13 @@ private:
     LogServiceImpl raft_log_service_;
 
     uint32_t port_;
+    /**
+     * False when this node's log groups have no valid RocksDB Cloud paths
+     * (ResolveGroupCloudPaths refused them, e.g. one object path for several
+     * hosted groups). AddLogReplicas then registered nothing; the constructor
+     * cannot fail, so Start() refuses instead of serving no log group.
+     */
+    bool group_cloud_paths_valid_{false};
 
     std::string storage_path_{""};
 #if defined(LOG_STATE_TYPE_RKDB_ALL)

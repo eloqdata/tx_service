@@ -43,6 +43,20 @@ its affected data spans several CC NGs. Consequently, recovery of one CC NG
 must inspect every log group: records relevant to that NG may have been written
 by transactions coordinated elsewhere.
 
+A log server process may host replicas of several log groups. Each group has
+its own raft and log-state directories (`<path>/<group id>`). A RocksDB Cloud
+log state also needs its own object path per group: only a group's leader
+uploads, but the leaders of different groups run at the same time and would
+write different DBs over each other's objects. A process hosting one group
+uses the single configured object path (or OSS URL) and archive path. A process
+hosting several needs a comma-separated list with one entry per log group, in
+group id order and the same on every node; the archive paths follow the same
+shape and default to `<entry>_archives`. Entries must be distinct and none may
+lie inside another, because object-store listings are recursive.
+`AddLogReplicas` resolves these paths (`log_group_cloud_paths.h`) before it
+registers any group and refuses the configuration otherwise, so the server
+does not start.
+
 ## Write and term fencing
 
 The serving log-group leader accepts a write, serializes it as a braft task, and
@@ -198,6 +212,7 @@ replica and `cdc_scan_parked_requests` on the leader, labelled by `lg_id`.
 | Claim | Repository source |
 |---|---|
 | `LogServer` hosts brpc/braft services and assigned log groups | `eloq_log_service/include/log_server.h`; `eloq_log_service/src/log_server.cpp`; `eloq_log_service/include/log_service.h` |
+| Each log group hosted by a process gets its own RocksDB Cloud object path and archive path | `eloq_log_service/include/log_group_cloud_paths.h`; `eloq_log_service/include/log_service.h`; `eloq_log_service/test/LogGroupCloudPaths-Test.cpp` |
 | `LogInstance` is the braft state machine for writes, terms, checkpoints, replay, snapshots, and membership | `eloq_log_service/include/log_instance.h`; `eloq_log_service/src/log_instance.cpp` |
 | `LogState` abstracts in-memory, RocksDB, and cloud retention implementations | `eloq_log_service/include/log_state.h`; `eloq_log_service/include/log_state_memory_impl.h`; `eloq_log_service/include/log_state_rocksdb_impl.h`; `eloq_log_service/src/log_state_memory_impl.cpp`; `eloq_log_service/src/log_state_rocksdb_impl.cpp`; `eloq_log_service/src/log_state_rocksdb_cloud_impl.cpp` |
 | `LogAgent` implements the tx-side `TxLog` client boundary and leader refresh | `tx_service/include/txlog.h`; `tx_service/tx-log-protos/log_agent.h`; `tx_service/tx-log-protos/log_agent.cpp` |

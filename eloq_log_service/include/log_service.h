@@ -24,6 +24,10 @@
 #include "log_utils.h"
 
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
+#include <algorithm>
+#include <vector>
+
+#include "log_group_cloud_paths.h"
 #include "rocksdb_cloud_config.h"
 #endif
 
@@ -48,16 +52,45 @@ public:
     {
     }
 
-    /*
-     * Add log group into local log replica map
+    /**
+     * @brief Adds this node's replicas of the log groups to the replica map.
      *
-     * Each raft log service node could belong to multiple log groups. In
-     * current design, one log service node could serves at most two log groups.
-     * For example, log service nodes includes n1,n2,n3,n4 and replica num = 3.
-     * Then there are two log groups (n1,n2,n3), (n4,n1,n2). We have n1 and n2
-     * belong to two log groups.
+     * Each raft log service node could belong to multiple log groups. For
+     * example, log service nodes n1,n2,n3,n4 with replica num 3 form two log
+     * groups (n1,n2,n3), (n4,n1,n2), so n1 and n2 belong to two log groups.
+     *
+     * With a RocksDB Cloud log state every group needs its own object path:
+     * the cloud settings are resolved per group (ResolveGroupCloudPaths)
+     * before anything is registered, and a node that hosts several groups
+     * without one path per group is refused.
+     *
+     * @param node_id This node's index in ip_list.
+     * @param ip_list Log service node addresses, in node id order.
+     * @param port_list Log service node ports, parallel to ip_list.
+     * @param storage_path Raft storage root; each group uses <root>/<id>.
+     * @param start_log_group_id Id of the deployment's first log group.
+     * @param log_group_replica_num Replicas per log group.
+     * @param prefer_zone Preferred availability zone of the leaders.
+     * @param current_zone This node's availability zone.
+     * @param rocksdb_storage_path Log state root; each group uses <root>/<id>.
+     * @param rocksdb_scan_threads Scan threads of each group's log state.
+     * @param rocksdb_cloud_config Cloud settings; the object path (or OSS URL)
+     * and the archive path may be per-group lists.
+     * @param in_mem_data_log_queue_size_high_watermark Data log queue limit.
+     * @param sst_files_size_limit SST size limit of each local log state.
+     * @param rocksdb_max_write_buffer_number Memtables of each log state.
+     * @param rocksdb_max_background_jobs Background jobs of each log state.
+     * @param rocksdb_target_file_size_base Target SST size of each log state.
+     * @param snapshot_interval Raft snapshot interval, in seconds.
+     * @param enable_request_checkpoint Whether a group asks for checkpoints.
+     * @param check_replay_log_size_interval_sec Replay log size check period.
+     * @param notify_checkpointer_threshold_size Replay log size that asks for
+     * a checkpoint.
+     * @param cdc_retention_seconds How long change data is kept for CDC scans.
+     * @return false if the cloud paths are invalid for this node; nothing has
+     * been added then.
      */
-    void AddLogReplicas(uint32_t node_id,
+    bool AddLogReplicas(uint32_t node_id,
                         const std::vector<std::string> &ip_list,
                         const std::vector<uint16_t> &port_list,
                         const std::string &storage_path,
@@ -92,6 +125,40 @@ public:
                 ip_list, port_list, start_log_group_id, log_group_replica_num);
         assert(log_replicas_.empty());
 
+#if defined(LOG_STATE_TYPE_RKDB_CLOUD)
+        // Resolve every hosted group's cloud paths before registering anything,
+        // so a refused configuration leaves no replica behind.
+        std::vector<uint32_t> hosted_group_ids;
+        for (const auto &[log_group_id, raft_group_config] :
+             log_raft_group_config.first)
+        {
+            const std::vector<uint32_t> &nodes = raft_group_config.group_nodes_;
+            if (std::find(nodes.begin(), nodes.end(), node_id) != nodes.end())
+            {
+                hosted_group_ids.push_back(log_group_id);
+            }
+        }
+        std::sort(hosted_group_ids.begin(), hosted_group_ids.end());
+        // An OSS URL, when set, decides the location; the object path is
+        // ignored then (LogStateRocksDBCloudImpl parses the URL on open).
+        const bool by_url = rocksdb_cloud_config.IsOssUrlConfigured();
+        std::unordered_map<uint32_t, GroupCloudPaths> cloud_paths;
+        const std::string cloud_err = ResolveGroupCloudPaths(
+            by_url ? rocksdb_cloud_config.oss_url_
+                   : rocksdb_cloud_config.object_path_,
+            rocksdb_cloud_config.archive_object_path_,
+            start_log_group_id,
+            static_cast<uint32_t>(log_raft_group_config.first.size()),
+            hosted_group_ids,
+            &cloud_paths);
+        if (!cloud_err.empty())
+        {
+            LOG(ERROR) << "Log service node " << node_id
+                       << ": RocksDB Cloud log state: " << cloud_err;
+            return false;
+        }
+#endif
+
         for (auto &[log_group_id, raft_group_config] :
              log_raft_group_config.first)
         {
@@ -123,6 +190,23 @@ public:
                     rocksdb_path.append(std::to_string(log_group_id));
 #endif
 
+#if defined(LOG_STATE_TYPE_RKDB_CLOUD)
+                    RocksDBCloudConfig group_cloud_config =
+                        rocksdb_cloud_config;
+                    const GroupCloudPaths &group_paths =
+                        cloud_paths.at(log_group_id);
+                    (by_url ? group_cloud_config.oss_url_
+                            : group_cloud_config.object_path_) =
+                        group_paths.location;
+                    group_cloud_config.archive_object_path_ =
+                        group_paths.archive_path;
+                    LOG(INFO)
+                        << "Log group " << log_group_id << " RocksDB Cloud "
+                        << (by_url ? "OSS URL " : "object path ")
+                        << group_paths.location << ", archive path "
+                        << group_paths.archive_path;
+#endif
+
                     std::string log_group("lg");
                     log_group.append(std::to_string(log_group_id));
                     log_replicas_.try_emplace(
@@ -142,7 +226,7 @@ public:
                         rocksdb_path,
                         rocksdb_scan_threads,
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-                        rocksdb_cloud_config,
+                        group_cloud_config,
                         in_mem_data_log_queue_size_high_watermark,
 #else
                         sst_files_size_limit,
@@ -159,6 +243,7 @@ public:
                 }
             }
         }
+        return true;
     }
 
     /*
@@ -532,36 +617,48 @@ public:
         // Under replicas_mutex_, against EnableMetrics' walk of the map; the
         // replicas get their metrics if they were enabled before the attach.
         std::unique_lock<std::mutex> replicas_lk(replicas_mutex_);
-        AddLogReplicas(node_id,
-                       ip_list,
-                       port_list,
-                       std::string("local://") + storage_path,
-                       start_log_group_id,
-                       log_group_replica_num,
+        const bool replicas_added =
+            AddLogReplicas(node_id,
+                           ip_list,
+                           port_list,
+                           std::string("local://") + storage_path,
+                           start_log_group_id,
+                           log_group_replica_num,
 #ifdef WITH_CLOUD_AZ_INFO
-                       prefer_zone,
-                       current_zone,
+                           prefer_zone,
+                           current_zone,
 #endif
 
 #if defined(LOG_STATE_TYPE_RKDB_ALL)
-                       rocksdb_storage_path,
-                       rocksdb_scan_threads,
+                           rocksdb_storage_path,
+                           rocksdb_scan_threads,
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-                       rocksdb_cloud_config,
-                       in_mem_data_log_queue_size_high_watermark,
+                           rocksdb_cloud_config,
+                           in_mem_data_log_queue_size_high_watermark,
 #else
 
-                       rocksdb_sst_files_size_limit,
+                           rocksdb_sst_files_size_limit,
 #endif
-                       rocksdb_max_write_buffer_number,
-                       rocksdb_max_background_jobs,
-                       rocksdb_target_file_size_base,
+                           rocksdb_max_write_buffer_number,
+                           rocksdb_max_background_jobs,
+                           rocksdb_target_file_size_base,
 #endif
-                       snapshot_interval,
-                       enable_request_checkpoint,
-                       check_replay_log_size_interval_sec,
-                       notify_checkpointer_threshold_size,
-                       cdc_retention_seconds);
+                           snapshot_interval,
+                           enable_request_checkpoint,
+                           check_replay_log_size_interval_sec,
+                           notify_checkpointer_threshold_size,
+                           cdc_retention_seconds);
+        if (!replicas_added)
+        {
+            replicas_lk.unlock();
+            service_status_.store(Status::DETACHED, std::memory_order_release);
+            response->set_err_code(
+                ::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR);
+            response->set_err_msg(
+                "Invalid RocksDB Cloud paths for this node's log groups; see "
+                "the log service log");
+            return;
+        }
         EnableReplicaMetricsLocked();
         replicas_lk.unlock();
 

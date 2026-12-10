@@ -2340,6 +2340,38 @@ CATCH_TEST_CASE("test_cdc_ddl_history_cloud_state",
     DropBucket(FLAGS_region, bucket_prefix, bucket_name);
 }
 
+/**
+ * A log server whose node hosts replicas of two log groups refuses a single
+ * object path before it opens anything: four nodes with three replicas form
+ * groups (n0,n1,n2) and (n3,n0,n1), so node 0 hosts both, and their leaders
+ * would write two DBs into one path. The per-group list rules are covered by
+ * LogGroupCloudPaths-Test.
+ */
+CATCH_TEST_CASE("test_two_groups_refuse_one_object_path",
+                "[log_server_rocksdb_cloud_tests]")
+{
+    LOG(INFO) << "TEST_CASE: test_two_groups_refuse_one_object_path";
+    txlog::RocksDBCloudConfig rocksdb_cloud_config{};
+    rocksdb_cloud_config.object_path_ = "rocksdb_cloud";
+    rocksdb_cloud_config.archive_object_path_ = "rocksdb_cloud_archives";
+
+    std::filesystem::path current_dir = std::filesystem::current_path();
+    std::string storage_path =
+        current_dir / "log_server_rocksdb_tests/two_groups";
+    PrepareLogStoragePaths({storage_path});
+
+    const std::vector<std::string> ip_list(4, "127.0.0.1");
+    const std::vector<uint16_t> port_list = {9000, 9001, 9002, 9003};
+    std::unique_ptr<txlog::LogServer> log_server =
+        LaunchLogServer(0,
+                        port_list[0],
+                        ip_list,
+                        port_list,
+                        "local://" + storage_path,
+                        rocksdb_cloud_config);
+    CATCH_REQUIRE(log_server == nullptr);
+}
+
 int main(int argc, char **argv)
 {
 #if defined(LOG_STATE_TYPE_RKDB_S3)

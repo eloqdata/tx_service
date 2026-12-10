@@ -5,6 +5,7 @@
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
 #include <string>
 
+#include "log_group_cloud_paths.h"
 #include "rocksdb/cloud/cloud_file_system.h"
 
 namespace txlog
@@ -126,6 +127,37 @@ inline S3UrlComponents ParseS3Url(const std::string &s3_url)
 
     result.is_valid = true;
     return result;
+}
+
+/**
+ * @brief Validates a comma-separated list of OSS URLs, one per log group.
+ *
+ * Each group's log state parses its own URL when it opens; this checks them
+ * all up front and gives their object paths, from which the default archive
+ * paths are derived.
+ *
+ * @param oss_urls One URL or a comma-separated list.
+ * @param[out] object_paths The URLs' object paths, comma-separated, in order.
+ * @return An error naming the first invalid URL; empty on success.
+ */
+inline std::string ObjectPathsOfOssUrls(const std::string &oss_urls,
+                                        std::string *object_paths)
+{
+    object_paths->clear();
+    for (const std::string &url : SplitCloudPathList(oss_urls))
+    {
+        S3UrlComponents components = ParseS3Url(url);
+        if (!components.is_valid)
+        {
+            return "\"" + url + "\": " + components.error_message;
+        }
+        if (!object_paths->empty())
+        {
+            object_paths->push_back(',');
+        }
+        object_paths->append(components.object_path);
+    }
+    return "";
 }
 
 struct RocksDBCloudConfig
