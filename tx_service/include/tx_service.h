@@ -136,8 +136,7 @@ public:
                                "acquire_write",
                                "validate",
                                "post_process",
-                               "scan_next",
-                               "write_log"}}});
+                               "scan_next"}}});
             meter->Register(metrics::NAME_IN_FLIGHT_REMOTE_REQUEST_COUNT,
                             metrics::Type::Gauge,
                             {{"type",
@@ -145,8 +144,8 @@ public:
                                "acquire_write",
                                "validate",
                                "post_process",
-                               "scan_next",
-                               "write_log"}}});
+                               "scan_next"}}});
+            RegisterWriteLogMetrics(meter);
         }
 
         if (metrics::enable_metrics && !external_metrics.empty())
@@ -192,6 +191,19 @@ public:
     {
         return local_cc_shards_.GetCcShard(thd_id_)->GetMeter();
     };
+
+    /**
+     * @brief The log_group label value of a log group's write_log series.
+     * @param log_group_id the log group a record is sent to
+     * @return the label, or nullptr if the write_log series are not
+     * registered (tx metrics off, or no log service) or do not cover the
+     * group; the record is then not measured
+     */
+    const std::string *WriteLogGroupLabel(uint32_t log_group_id) const
+    {
+        auto it = write_log_group_labels_.find(log_group_id);
+        return it == write_log_group_labels_.end() ? nullptr : &it->second;
+    }
 
     TransactionExecution *NewTx()
     {
@@ -909,6 +921,47 @@ public:
 
 private:
     /**
+     * @brief Registers the write_log series of remote_request_duration and
+     * remote_request_in_flight_count: one per log group, labelled
+     * {type="write_log", log_group="<id>"}, and fills write_log_group_labels_.
+     *
+     * The log service is initialized before the tx service, so the log groups
+     * are known here. Without a log service nothing is registered, and
+     * records are not measured.
+     * @param meter this processor's meter
+     */
+    void RegisterWriteLogMetrics(metrics::Meter *meter)
+    {
+        if (txlog_hd_ == nullptr)
+        {
+            return;
+        }
+        std::vector<std::string> groups;
+        const uint32_t group_cnt = txlog_hd_->LogGroupCount();
+        groups.reserve(group_cnt);
+        for (uint32_t idx = 0; idx < group_cnt; ++idx)
+        {
+            const uint32_t log_group_id = txlog_hd_->LogGroupIdAt(idx);
+            auto it =
+                write_log_group_labels_
+                    .try_emplace(log_group_id, std::to_string(log_group_id))
+                    .first;
+            groups.push_back(it->second);
+        }
+        if (groups.empty())
+        {
+            return;
+        }
+        meter->Register(metrics::NAME_REMOTE_REQUEST_DURATION,
+                        metrics::Type::Histogram,
+                        {{"type", {"write_log"}}, {"log_group", groups}});
+        meter->Register(
+            metrics::NAME_IN_FLIGHT_REMOTE_REQUEST_COUNT,
+            metrics::Type::Gauge,
+            {{"type", {"write_log"}}, {"log_group", std::move(groups)}});
+    }
+
+    /**
      * @brief Notifies the tx processor that a tx or a cc request waits to be
      * processed and wakes up the processor if it is asleep and there is no
      * exteranl thread to process. Even though in general std::mutex is not need
@@ -997,6 +1050,12 @@ private:
     moodycamel::ConcurrentQueue<TransactionExecution::uptr> free_txs_;
 
     TxLog *txlog_hd_;
+
+    /**
+     * @brief Log group id -> its log_group label value. Filled once by
+     * RegisterWriteLogMetrics() in the constructor, read-only afterwards.
+     */
+    std::unordered_map<uint32_t, std::string> write_log_group_labels_;
 
     std::shared_ptr<TxProcCoordinator> coordi_;
 

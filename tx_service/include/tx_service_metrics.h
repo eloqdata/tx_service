@@ -55,8 +55,21 @@ inline const metrics::Name NAME_EMPTY_ROUND_RATIO{"empty_round_ratio"};
 
 inline const metrics::Name NAME_TX_DURATION{"tx_duration"};
 inline const metrics::Name NAME_TX_PROCESSED_TOTAL{"tx_processed_total"};
+/**
+ * @brief Duration of a transaction's requests to other nodes, by "type". The
+ * read, acquire_write, validate, post_process and scan_next series are
+ * sampled (one transaction in collect_tx_duration_round). The write_log series
+ * also carry a "log_group" label and time every log record, from its first
+ * send to the transaction resuming after the last reply (retries included).
+ */
 inline const metrics::Name NAME_REMOTE_REQUEST_DURATION{
     "remote_request_duration"};
+/**
+ * @brief Requests to other nodes in flight, by "type". The write_log series
+ * also carry a "log_group" label and count log records, each once from its
+ * first send until the transaction is done with it; with log bundling, a
+ * record waiting for its bundle counts too.
+ */
 inline const metrics::Name NAME_IN_FLIGHT_REMOTE_REQUEST_COUNT{
     "remote_request_in_flight_count"};
 inline const metrics::Name NAME_STANDBY_LAGGING_MESGS{"standby_lagging_msgs"};

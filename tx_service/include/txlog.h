@@ -173,6 +173,20 @@ public:
 
     virtual uint32_t GetLogGroupId(uint64_t tx_number) = 0;
 
+    /**
+     * @brief Id of the log group at an index.
+     *
+     * GetLogGroupId() sends a transaction to the group at index
+     * tx_number % LogGroupCount(); this names that group.
+     * @param log_group_idx index in [0, LogGroupCount())
+     * @return the log group's id; the index itself unless log group ids are
+     * offset (EloqLogAgent)
+     */
+    virtual uint32_t LogGroupIdAt(uint32_t log_group_idx)
+    {
+        return log_group_idx;
+    }
+
     virtual void RefreshLeader(uint32_t log_group_id) = 0;
 
     virtual void RequestRefreshLeader(uint32_t log_group_id) = 0;

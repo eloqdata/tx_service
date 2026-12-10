@@ -163,6 +163,11 @@ public:
         return log_agent_.LogGroupId(log_group_idx);
     }
 
+    uint32_t LogGroupIdAt(uint32_t log_group_idx) override
+    {
+        return log_agent_.LogGroupId(log_group_idx);
+    }
+
     void RefreshLeader(uint32_t log_group_id) override
     {
         log_agent_.RefreshLeader(log_group_id);
