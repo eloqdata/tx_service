@@ -88,6 +88,8 @@ set(CATCH_MAIN_TESTS
     LogAgentBundle-Test
     Rcu-Test
     RcuReclaim-Test
+    LogGroupLayout-Test
+    GflagsConfigSection-Test
 )
 
 if(WITH_DATA_STORE STREQUAL "ELOQDSS_ROCKSDB" OR

@@ -23,6 +23,7 @@
 
 #include <butil/iobuf.h>
 #include <butil/logging.h>
+#include <gflags/gflags_declare.h>
 
 #include <cstddef>
 #include <cstdint>
@@ -31,6 +32,12 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#include "log_group_layout.h"
+
+DECLARE_uint32(txlog_group_count);
+DECLARE_string(txlog_node_zones);
+DECLARE_string(txlog_leader_zone);
 
 namespace txlog
 {
@@ -187,16 +194,30 @@ public:
         std::vector<uint32_t> group_nodes_;
     };
 
-    /*
+    /**
      * @brief Get log group configuration from the log service ip/port list
      * return a pair of a map of log group raft config and the log group
      * replicate number
      *
-     * Each raft log service node could belong to multiple log groups. In
-     * current design, one log service node could serves at most two log groups.
-     * For example, log service nodes includes n1,n2,n3,n4 and replica num = 3.
-     * Then there are two log groups (n1,n2,n3), (n4,n1,n2). We have n1 and n2
-     * belong to two log groups.
+     * The groups follow ComputeLogGroupLayout (log_group_layout.h) with
+     * --txlog_group_count groups, and at least (and by default) one every
+     * replica-num nodes: log service nodes n0,n1,n2,n3 and replica num 3 give
+     * (n0,n1,n2) and (n3,n0,n1), so n0 and n1 belong to two log groups.
+     * --txlog_group_count equal to the node count starts a group on every
+     * node (the ring layout), so each node leads one group. Each group lists
+     * its designated leader first, which makes it the preferred leader
+     * (LogInstance::IsPreferLeader);
+     * --txlog_node_zones and --txlog_leader_zone move that leader into a zone.
+     *
+     * Both the log agent and the log service call this, so the flags decide
+     * the layout for both sides of a process at once. An invalid combination
+     * stops the process: every node would otherwise compute other groups.
+     *
+     * @param ip_list log service node addresses, in node id order
+     * @param port_list log service node ports, parallel to ip_list
+     * @param start_log_group_id id of the first group; later groups count up
+     * @param log_group_replica_num replicas per group, capped at the node count
+     * @return the group configs keyed by group id, and the replica count used
      */
     static std::pair<std::unordered_map<uint32_t, RaftGroupConfig>, uint32_t>
     GenerateLogRaftGroupConfig(
@@ -210,34 +231,45 @@ public:
             log_group_replica_num = ip_list.size();
         }
 
+        std::vector<LogGroupPlacement> placements;
+        const std::string layout_err =
+            ComputeLogGroupLayout(static_cast<uint32_t>(ip_list.size()),
+                                  log_group_replica_num,
+                                  FLAGS_txlog_group_count,
+                                  SplitLogNodeZones(FLAGS_txlog_node_zones),
+                                  FLAGS_txlog_leader_zone,
+                                  &placements);
+        if (!layout_err.empty())
+        {
+            LOG(FATAL) << "Invalid log group layout (--txlog_group_count, "
+                          "--txlog_node_zones, --txlog_leader_zone): "
+                       << layout_err;
+        }
+        if (FLAGS_txlog_group_count != 0 && !placements.empty() &&
+            placements.size() != FLAGS_txlog_group_count)
+        {
+            LOG(WARNING) << "--txlog_group_count " << FLAGS_txlog_group_count
+                         << " is below ceil(log nodes / replicas); using "
+                         << placements.size()
+                         << " log groups so that every log node has one";
+        }
+
         std::unordered_map<uint32_t, RaftGroupConfig> log_raft_group_config;
         // the format of log_group_conf is like:
         // `ip1:port1:0,ip2:port2:0,ip3:port3:0` given log group cardinality
-        // is 3. raft PeerId's idx should always be 0 since one ip:port pair
-        // belongs to only one log group.
+        // is 3, designated leader first. A node in several groups keeps one
+        // ip:port:0 peer id in all of them; braft tells the replicas apart by
+        // group id.
         std::string log_group_conf;
         // id of log group. It's different from node_group_id, which is for cc
-        // node raft group. Based on the value replication_cardinality, whose
-        // default value is 3. The number of log group is equal to
-        // #node_group/3.
-
+        // node raft group.
         uint32_t log_group_id = start_log_group_id;
-        std::vector<uint32_t> log_group_nodes;
-        for (size_t pos = 0; pos < ip_list.size(); pos += log_group_replica_num)
+        for (const LogGroupPlacement &placement : placements)
         {
             log_group_conf.clear();
-            log_group_nodes.clear();
-
-            for (size_t idx = 0; idx < log_group_replica_num; ++idx)
+            for (size_t idx = 0; idx < placement.nodes.size(); ++idx)
             {
-                size_t nid = pos + idx;
-                if (nid >= ip_list.size())
-                {
-                    nid -= ip_list.size();
-                }
-
-                log_group_nodes.push_back(nid);
-
+                const uint32_t nid = placement.nodes[idx];
                 if (idx != 0)
                 {
                     log_group_conf.append(",");
@@ -246,8 +278,6 @@ public:
                 log_group_conf.append(ip_list.at(nid));
                 log_group_conf.append(":");
                 log_group_conf.append(std::to_string(port_list.at(nid)));
-                // raft PeerId's idx should always be 0 since one ip:port pair
-                // belongs to only one log group.
                 log_group_conf.append(":0");
             }
 
@@ -259,7 +289,7 @@ public:
             log_group_name.append(std::to_string(log_group_id));
 
             log_raft_group_config.try_emplace(
-                log_group_id, log_group_name, log_group_conf, log_group_nodes);
+                log_group_id, log_group_name, log_group_conf, placement.nodes);
 
             ++log_group_id;
         }

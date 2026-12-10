@@ -27,8 +27,12 @@
 #include <filesystem>
 #include <iostream>
 #include <mutex>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include "INIReader.h"
+#include "ini.h"
 // clang-format off
 #include "tx_service.h"
 // clang-format on
@@ -126,6 +130,68 @@ DataSubstrate &DataSubstrate::Instance()
     return instance_;
 }
 
+namespace
+{
+/**
+ * @brief inih callback that collects the name = value pairs of [gflags].
+ *
+ * @param user The std::vector<std::pair<std::string, std::string>> that
+ * receives the pairs, in file order.
+ * @param section Section of the pair.
+ * @param name Key of the pair.
+ * @param value Value of the pair.
+ * @return 1, so that parsing continues.
+ */
+int CollectGflagsSection(void *user,
+                         const char *section,
+                         const char *name,
+                         const char *value)
+{
+    if (std::string_view(section) == "gflags")
+    {
+        static_cast<std::vector<std::pair<std::string, std::string>> *>(user)
+            ->emplace_back(name, value);
+    }
+    return 1;
+}
+}  // namespace
+
+bool DataSubstrate::ApplyGflagsSection(const std::string &config_file_path)
+{
+    if (config_file_path.empty())
+    {
+        return true;
+    }
+    std::vector<std::pair<std::string, std::string>> pairs;
+    ini_parse(config_file_path.c_str(), CollectGflagsSection, &pairs);
+    for (const auto &[name, value] : pairs)
+    {
+        GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+        if (!GFLAGS_NAMESPACE::GetCommandLineFlagInfo(name.c_str(), &info))
+        {
+            LOG(ERROR) << "[gflags] in " << config_file_path
+                       << ": no gflag named " << name;
+            return false;
+        }
+        if (!info.is_default)
+        {
+            LOG(INFO) << "[gflags] " << name
+                      << ": keeping the command-line value "
+                      << info.current_value;
+            continue;
+        }
+        if (GFLAGS_NAMESPACE::SetCommandLineOption(name.c_str(), value.c_str())
+                .empty())
+        {
+            LOG(ERROR) << "[gflags] in " << config_file_path << ": invalid "
+                       << "value \"" << value << "\" for " << name;
+            return false;
+        }
+        LOG(INFO) << "[gflags] " << name << " = " << value;
+    }
+    return true;
+}
+
 bool DataSubstrate::Init(const std::string &config_file_path)
 {
     std::lock_guard<std::mutex> lock(instance_mutex_);
@@ -145,6 +211,14 @@ bool DataSubstrate::Init(const std::string &config_file_path)
     if (!config_file_path.empty() && config_file_reader.ParseError() != 0)
     {
         LOG(ERROR) << "Failed to parse config file: " << config_file_path;
+        instance.init_state_ = InitState::NotInitialized;
+        return false;
+    }
+
+    // Before any other setting is read: [gflags] may set flags that the
+    // configuration below and the services started later depend on.
+    if (!ApplyGflagsSection(config_file_path))
+    {
         instance.init_state_ = InitState::NotInitialized;
         return false;
     }

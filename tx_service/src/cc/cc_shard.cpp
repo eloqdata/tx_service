@@ -1010,9 +1010,18 @@ TEntry &CcShard::NewTx(NodeGroupId tx_ng_id,
         next_tx_idx_ = old_size;
     }
 
+    auto txlog = Sharder::Instance().GetLogAgent();
+    if (log_group_id == UINT32_MAX && txlog != nullptr)
+    {
+        // Topology-aligned logging (--txlog_group_by_node_group): a
+        // transaction that does not ask for a log group goes to its node
+        // group's; callers that pin one (the cluster gate pins group 0) keep
+        // theirs. Either way the target is one of the agent's groups, so the
+        // number search below terminates.
+        log_group_id = txlog->DefaultLogGroupOfNodeGroup(tx_ng_id);
+    }
     if (log_group_id != UINT32_MAX)
     {
-        auto txlog = Sharder::Instance().GetLogAgent();
         uint64_t global_core_id = GlobalCoreId(tx_ng_id);
         TxNumber new_txn = (global_core_id << 32L) | next_tx_ident_;
         while (txlog->GetLogGroupId(new_txn) != log_group_id)

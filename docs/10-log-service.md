@@ -43,6 +43,51 @@ its affected data spans several CC NGs. Consequently, recovery of one CC NG
 must inspect every log group: records relevant to that NG may have been written
 by transactions coordinated elsewhere.
 
+`LogUtil::GenerateLogRaftGroupConfig` derives the log groups from the log node
+list, for both the log service and `LogAgent`; nothing is exchanged at runtime.
+The rules are in `ComputeLogGroupLayout` (`log_group_layout.h`). With N nodes,
+R replicas and G groups (`--txlog_group_count`), group g replicates the R
+consecutive nodes from its start node, wrapping. There are at least ceil(N/R)
+groups, so that every node replicates one; a smaller G, including the default
+0, means ceil(N/R):
+
+- G = ceil(N/R): group g starts at node g·R, the layout clusters have always
+  had. Four nodes with three replicas form (0,1,2) and (3,0,1).
+- G > ceil(N/R): group g starts at node floor(g·N/G), which spreads the starts
+  evenly. G = N starts a group on every node (the ring layout), so every node
+  leads one group and follows R-1 others: the co-located deployment.
+
+No two groups share a start node, and any two nodes replicate numbers of groups
+that differ by at most one. G cannot exceed N.
+
+Each group lists its designated leader first, which makes it the preferred
+leader that braft's election and the leader transfer return leadership to
+(`LogInstance::IsPreferLeader`). Without zones that is the start node.
+`--txlog_node_zones` gives every node's availability zone, in node order, and
+`--txlog_leader_zone` the zone leaders should run in. A group is then led by its
+start node if that node is in the leader zone; otherwise by one of its nodes in
+the zone, chosen to make the largest number of groups one zone node leads as
+small as possible; a group with no node in the zone keeps its start node. These
+three flags are set identically on every log and tx node when the cluster is
+created. The older `WITH_CLOUD_AZ_INFO` build option (each node's
+`prefer_zone`/`current_zone`, with every preferred-zone node racing for
+leadership) is separate; do not combine the two.
+
+A transaction's log group is its number modulo the group count. With
+`--txlog_group_by_node_group`, `CcShard::NewTx` picks, for a transaction that
+does not ask for a group, a number that maps to a group of its coordinator's
+node (`TxLog::DefaultLogGroupOfNodeGroup`): node group i is taken to run on
+log node i, and uses the lowest-id group that node leads, else the lowest-id
+group it replicates. With the ring layout the commit record then goes to the
+log leader on the coordinator's own node. It is off by default: with separate
+log nodes, spreading transactions by number balances the loggers. Recovery is
+unaffected, as it reads every group anyway.
+
+A host that does not parse gflags from its own command line, such as EloqSQL's
+server, sets these and any other gflag through `name = value` lines under
+`[gflags]` in the config file (`DataSubstrate::ApplyGflagsSection`); a flag
+already set on the command line keeps that value.
+
 A log server process may host replicas of several log groups. Each group has its
 own raft and log-state directories (`<path>/<group id>`). A RocksDB Cloud log
 state also needs its own object path per group: only a group's leader uploads,
@@ -241,6 +286,8 @@ replica and `cdc_scan_parked_requests` on the leader, labelled by `lg_id`.
 | WAL, replay, checkpoint, recovery, and staged-operation wire contracts are defined in protobuf | `tx_service/tx-log-protos/log.proto` |
 | Replay records are selected and shipped back to tx recovery services | `eloq_log_service/include/log_shipping_agent.h`; `eloq_log_service/src/log_instance.cpp`; `tx_service/src/fault/log_replay_service.cpp` |
 | Startup selects in-process or external log-service deployment | `core/src/log_init.cpp`; `build_eloq_log_service.cmake`; `CMakeLists.txt` |
+| Log group count, start nodes and zone leaders; topology-aligned steering | `tx_service/tx-log-protos/log_group_layout.h`; `tx_service/tx-log-protos/log_util.h`; `tx_service/tx-log-protos/log_agent.cpp`; `tx_service/src/cc/cc_shard.cpp`; `tx_service/tests/LogGroupLayout-Test.cpp` |
+| The config file's [gflags] section sets process gflags | `core/src/data_substrate.cpp`; `tx_service/tests/GflagsConfigSection-Test.cpp` |
 | `CdcScan` merges data and DDL records up to the arrival-complete timestamp, with continuations | `eloq_log_service/include/cdc_scan.h`; `eloq_log_service/src/cdc_scan.cpp`; `eloq_log_service/src/log_instance.cpp`; `eloq_log_service/include/log_service.h` |
 | Idle scans park until the checkpoint advances, a deadline, cancellation or leader stop | `eloq_log_service/include/cdc_long_poll.h`; `eloq_log_service/src/cdc_long_poll.cpp` |
 | The DDL history, the CDC retention floor and the cluster gate slot live in the log state and its snapshot | `eloq_log_service/include/log_state.h`; `eloq_log_service/src/log_state_rocksdb_impl.cpp`; `eloq_log_service/src/log_state_rocksdb_cloud_impl.cpp` |

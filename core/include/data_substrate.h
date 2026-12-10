@@ -176,6 +176,22 @@ public:
     static DataSubstrate &Instance();
     static bool Init(const std::string &config_file_path);
 
+    /**
+     * @brief Applies the [gflags] section of the config file as gflags.
+     *
+     * A host that does not parse gflags from its own command line (EloqSQL's
+     * mariadbd) can still set any gflag of the process, e.g. the log
+     * service's --txlog_group_count, through `name = value` lines under
+     * [gflags]. A flag already set (on the command line, or earlier) keeps
+     * its value, as for every other config-file setting. Init() calls it
+     * before it reads any other setting.
+     *
+     * @param config_file_path The config file; empty means no file.
+     * @return false if a key names no gflag or its value is invalid for the
+     * flag; the flags before it in the section have been applied then.
+     */
+    static bool ApplyGflagsSection(const std::string &config_file_path);
+
     // Complete initialization by starting all services
     // Must be called after Init() and all engines have registered
     // Uses config file path saved during Init()

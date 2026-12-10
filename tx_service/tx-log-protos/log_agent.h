@@ -260,6 +260,20 @@ public:
     }
 
     /**
+     * @brief The log group a node group's transactions are steered to.
+     *
+     * With --txlog_group_by_node_group, node group i is taken to run on log
+     * node i (modulo the node count) and uses the lowest-id group that node
+     * leads, else the lowest-id group it replicates. In a co-located
+     * deployment where every node leads a group, a transaction's commit
+     * record then stays on its coordinator's node.
+     * @param ng_id node group of the transaction's coordinator
+     * @return the log group id, or UINT32_MAX when the flag is off or the
+     * node replicates no group
+     */
+    uint32_t DefaultLogGroupOfNodeGroup(uint32_t ng_id);
+
+    /**
      * @brief The number of log group replica. Default value is 3, which is
      * defined in log_server.h.
      */
@@ -561,6 +575,12 @@ private:
     uint32_t log_group_cnt_;
     uint32_t log_group_replica_num_;
     std::vector<uint32_t> log_group_ids_;
+    /**
+     * @brief For each log node, the group DefaultLogGroupOfNodeGroup() steers
+     * its node group to (UINT32_MAX if the node replicates no group). Set by
+     * Init() from the layout.
+     */
+    std::vector<uint32_t> steer_group_of_node_;
     std::unordered_map<uint32_t, LogUtil::RaftGroupConfig>
         log_group_config_map_;
 

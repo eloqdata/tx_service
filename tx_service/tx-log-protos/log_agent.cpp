@@ -76,6 +76,73 @@ DEFINE_int32(txlog_bundle_max_bytes,
              "Most bytes of data logs in one WriteLogBundle RPC, unless a "
              "single log is larger.");
 
+/**
+ * @brief Number of log groups (see ComputeLogGroupLayout).
+ *
+ * This and the two zone flags below are read by
+ * LogUtil::GenerateLogRaftGroupConfig, the one place where both the log agent
+ * (tx side) and the log service derive the log groups from the node list, so
+ * a process can never disagree with itself. They are defined here because
+ * log_agent.cpp is linked into every binary that hosts either side
+ * (data_substrate, whose built-in log server also reads them, and launch_sv).
+ * Every process of a cluster must set the same values when the cluster is
+ * created: they decide how many groups exist, which nodes replicate each and
+ * which node leads it.
+ */
+DEFINE_uint32(
+    txlog_group_count,
+    0,
+    "Number of log groups, at most the log node count. A smaller value than "
+    "ceil(nodes / replicas), including 0 (the default), means "
+    "ceil(nodes / replicas), so that every node replicates a group: group g "
+    "is then the replica-count nodes from node g * replicas, the layout "
+    "clusters have always had. Above it, group g starts at node "
+    "floor(g * nodes / count), spreading the groups evenly; count = nodes "
+    "starts a group on every node, so each node leads one group and follows "
+    "replicas-1 others. Set it identically on every log and tx node, and only "
+    "when the cluster is created.");
+
+/**
+ * @brief Each log node's availability zone, for --txlog_leader_zone.
+ */
+DEFINE_string(txlog_node_zones,
+              "",
+              "Availability zone of each log node: a comma-separated list in "
+              "log node order, the same on every log and tx node. Only used "
+              "with --txlog_leader_zone.");
+
+/**
+ * @brief The availability zone the log groups' leaders should run in.
+ */
+DEFINE_string(
+    txlog_leader_zone,
+    "",
+    "Availability zone the log group leaders should run in; needs "
+    "--txlog_node_zones. A group is led by its start node if that node is in "
+    "the zone, otherwise by one of its nodes in the zone, spreading leaders as "
+    "evenly as possible over the zone's nodes; a group with no node in the "
+    "zone keeps its start node. The same on every log and tx node. Do not "
+    "combine with the WITH_CLOUD_AZ_INFO prefer_zone/current_zone settings.");
+
+/**
+ * @brief Topology-aligned logging: a coordinator's transactions use the log
+ * group its node leads.
+ *
+ * In a co-located deployment every node leads one log group, and a
+ * coordinator should append to the logger on its own node. Off by default:
+ * with separate log nodes, spreading transactions over all log groups by
+ * transaction number is what balances the loggers.
+ */
+DEFINE_bool(
+    txlog_group_by_node_group,
+    false,
+    "Steer each transaction that does not ask for a log group to a log group "
+    "of its coordinator's node: node group i is taken to run on log node i "
+    "(modulo the node count), and uses the lowest-id group that node leads, "
+    "else the lowest-id group it replicates. Without it transactions spread "
+    "over all log groups by transaction number. Pair it with a co-located "
+    "log service, e.g. --txlog_group_count equal to the node count.");
+
 namespace txlog
 {
 static const uint32_t RefreshThreshold = 5;
@@ -114,6 +181,32 @@ void LogAgent::Init(std::vector<std::string> &ip_list,
         bundled_group_ids.push_back(group.first);
     }
     AddBundlers(bundled_group_ids);
+
+    // Steering target of each log node, for DefaultLogGroupOfNodeGroup(): the
+    // lowest-id group the node leads (listed first), else the lowest-id group
+    // it replicates. Groups are visited in id order so that every process
+    // picks the same one.
+    std::sort(bundled_group_ids.begin(), bundled_group_ids.end());
+    steer_group_of_node_.assign(ip_list.size(), UINT32_MAX);
+    for (bool leaders_only : {true, false})
+    {
+        for (uint32_t log_group_id : bundled_group_ids)
+        {
+            const std::vector<uint32_t> &nodes =
+                log_raft_group_config.first.at(log_group_id).group_nodes_;
+            for (size_t idx = 0; idx < nodes.size(); ++idx)
+            {
+                if (leaders_only && idx > 0)
+                {
+                    break;
+                }
+                if (steer_group_of_node_.at(nodes[idx]) == UINT32_MAX)
+                {
+                    steer_group_of_node_.at(nodes[idx]) = log_group_id;
+                }
+            }
+        }
+    }
 
     for (auto &[log_group_id, raft_group_config] : log_raft_group_config.first)
     {
@@ -185,6 +278,20 @@ void LogAgent::Init(std::vector<std::string> &ip_list,
             }
         }
     }
+}
+
+uint32_t LogAgent::DefaultLogGroupOfNodeGroup(uint32_t ng_id)
+{
+    if (!FLAGS_txlog_group_by_node_group)
+    {
+        return UINT32_MAX;
+    }
+    std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
+    if (steer_group_of_node_.empty())
+    {
+        return UINT32_MAX;
+    }
+    return steer_group_of_node_[ng_id % steer_group_of_node_.size()];
 }
 
 std::shared_ptr<brpc::Channel> LogAgent::GetChannel(uint32_t log_group_id)

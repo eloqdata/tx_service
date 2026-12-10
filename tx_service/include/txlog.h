@@ -187,6 +187,23 @@ public:
         return log_group_idx;
     }
 
+    /**
+     * @brief The log group a node group's transactions are steered to when
+     * they do not ask for one.
+     *
+     * CcShard::NewTx picks a transaction number that GetLogGroupId() maps to
+     * the returned group. This places a transaction's commit record in the
+     * log group whose leader shares the coordinator's node (topology-aligned
+     * logging) instead of spreading transactions over all log groups.
+     * @param ng_id node group of the transaction's coordinator
+     * @return a log group id, or UINT32_MAX to leave the transaction number,
+     * and so its log group, unsteered (the default)
+     */
+    virtual uint32_t DefaultLogGroupOfNodeGroup(uint32_t ng_id)
+    {
+        return UINT32_MAX;
+    }
+
     virtual void RefreshLeader(uint32_t log_group_id) = 0;
 
     virtual void RequestRefreshLeader(uint32_t log_group_id) = 0;
