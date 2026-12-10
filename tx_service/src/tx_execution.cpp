@@ -4943,24 +4943,31 @@ void TransactionExecution::Process(WriteToLogOp &write_log)
         return;
     }
 
-    if (metrics::enable_remote_request_metrics)
-    {
-        auto meter = tx_processor_->GetMeter();
-        meter->Collect(metrics::NAME_IN_FLIGHT_REMOTE_REQUEST_COUNT,
-                       metrics::Value::IncDecValue::Increment,
-                       "write_log");
-        if (is_collecting_duration_round_)
-        {
-            write_log.op_start_ = metrics::Clock::now();
-        }
-    }
-
     assert(txlog_ != nullptr);
     // Note that node_id calculated from global core ID should always be
     // equal to the actual ccshard node id. But from txservice layer's view,
     // only txid is available. Txservice get txid from the bottom layer
     // (ccshard).
     write_log.log_group_id_ = txlog_->GetLogGroupId(tx_number_);
+
+    // Every record is measured, from its first send: a retry (ReRunOp after
+    // NotLeader or an unknown result) sends the same record again and must
+    // neither count it twice in flight nor restart its clock.
+    if (metrics::enable_remote_request_metrics &&
+        write_log.metrics_log_group_ == nullptr)
+    {
+        write_log.metrics_log_group_ =
+            tx_processor_->WriteLogGroupLabel(write_log.log_group_id_);
+        if (write_log.metrics_log_group_ != nullptr)
+        {
+            tx_processor_->GetMeter()->Collect(
+                metrics::NAME_IN_FLIGHT_REMOTE_REQUEST_COUNT,
+                metrics::Value::IncDecValue::Increment,
+                "write_log",
+                *write_log.metrics_log_group_);
+            write_log.metrics_first_send_ = metrics::Clock::now();
+        }
+    }
     ::txlog::WriteLogRequest *wlog_req =
         write_log.log_closure_.LogRequest().mutable_write_log_request();
     wlog_req->set_log_group_id(write_log.log_group_id_);
@@ -4978,20 +4985,20 @@ void TransactionExecution::Process(WriteToLogOp &write_log)
 
 void TransactionExecution::PostProcess(WriteToLogOp &write_log)
 {
-    // collect metrics: write log duration
-    if (metrics::enable_remote_request_metrics)
+    // Only a record that Process counted is taken off and timed: one that
+    // was never sent (data log under skip_wal) was not counted.
+    if (write_log.metrics_log_group_ != nullptr)
     {
-        metrics::Meter *meter;
-        meter = tx_processor_->GetMeter();
-        if (is_collecting_duration_round_)
-        {
-            meter->CollectDuration(metrics::NAME_REMOTE_REQUEST_DURATION,
-                                   write_log.op_start_,
-                                   "write_log");
-        }
+        metrics::Meter *meter = tx_processor_->GetMeter();
+        meter->CollectDuration(metrics::NAME_REMOTE_REQUEST_DURATION,
+                               write_log.metrics_first_send_,
+                               "write_log",
+                               *write_log.metrics_log_group_);
         meter->Collect(metrics::NAME_IN_FLIGHT_REMOTE_REQUEST_COUNT,
                        metrics::Value::IncDecValue::Decrement,
-                       "write_log");
+                       "write_log",
+                       *write_log.metrics_log_group_);
+        write_log.metrics_log_group_ = nullptr;
     }
     TX_TRACE_ACTION_WITH_CONTEXT(
         this,

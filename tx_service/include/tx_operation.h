@@ -337,6 +337,19 @@ struct WriteToLogOp : TransactionOperation
     uint32_t log_group_id_{0};
     CcHandlerResult<Void> hd_result_;
     LogClosure log_closure_{&hd_result_};
+    /**
+     * @brief The log_group label under which this record is counted in
+     * remote_request_in_flight_count{type="write_log"}; nullptr while it is
+     * not counted.
+     *
+     * Set at the record's first send and kept across retries (ReRunOp sends
+     * the same record again), so a record is counted once.
+     * TransactionExecution::PostProcess(WriteToLogOp &) takes it back off and
+     * clears this. Reset() keeps it: Process runs Reset() before every send.
+     */
+    const std::string *metrics_log_group_{nullptr};
+    /** @brief When the counted record was first sent. */
+    metrics::TimePoint metrics_first_send_{};
 };
 
 struct UpdateTxnStatus : TransactionOperation
