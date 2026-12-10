@@ -307,6 +307,28 @@ public:
                   LogResponse *response,
                   google::protobuf::Closure *done);
 
+    /**
+     * @brief Proposes a bundle of data logs as one raft entry and waits until
+     * it is applied.
+     *
+     * The request attachment is the raft entry, built by the sender
+     * (AppendWriteLogBundleHead): kWriteLogBundleEntryMarker, the record
+     * count as a varint32, then the records, length-delimited. It is checked
+     * (CheckWriteLogBundle) and proposed as is; the records are parsed only
+     * when the entry is applied.
+     *
+     * @param controller The call's controller; its request attachment is the
+     * bundle, and is consumed by the proposal.
+     * @param request The write_log_bundle_request.
+     * @param[out] response NotLeader, Fail for a malformed bundle, Unknown if
+     * raft cannot apply it, else Success with each record's status.
+     * @param done Run before this returns.
+     */
+    void WriteLogBundle(brpc::Controller *controller,
+                        const LogRequest *request,
+                        LogResponse *response,
+                        google::protobuf::Closure *done);
+
     void ReplayLog(const LogRequest *request,
                    LogResponse *response,
                    google::protobuf::Closure *done);
@@ -522,10 +544,53 @@ private:
 
     static constexpr size_t kLogStateAddLogItemTaskBatchSize = 256;
 
+    /**
+     * @brief Capacity reserved, on first use, for the requests on_apply
+     * parses and batches.
+     *
+     * Most on_apply calls carry far fewer entries than a batch holds, so the
+     * vector starts at 64 and grows only when a call needs more. Growing is
+     * safe for the batch: it points to each request's WriteLogRequest, which a
+     * LogRequest owns through a pointer, and the vector moves its elements
+     * with LogRequest's noexcept move, which (without an arena) swaps that
+     * pointer, so the WriteLogRequest stays where it is. log_instance.cpp
+     * checks both conditions at compile time.
+     */
+    static constexpr size_t kParsedLogRequestReserve = 64;
+
     bool BatchAddLogItems(
         std::array<LogStateAddLogItemTask, kLogStateAddLogItemTaskBatchSize>
             &write_log_tasks,
         size_t num) const;
+
+    /**
+     * @brief Applies a raft entry that holds a bundle of data logs.
+     *
+     * Each record goes through execute() exactly as a single WriteLog entry
+     * would, so every replica reaches the same per-record outcome. The batched
+     * records are flushed before the bundle is acknowledged; a record that
+     * cannot be parsed is skipped as Fail on every replica.
+     *
+     * The batch is on_apply's: the bundle's records join the data logs of
+     * earlier entries still pending, so the log state receives them in raft
+     * order, and consecutive entries reuse the same storage instead of
+     * allocating their own.
+     *
+     * @param iter The iterator positioned at the bundle entry; its done (on
+     * the leader) is run here.
+     * @param[in,out] write_log_batch Data logs waiting for BatchAddLogItems;
+     * empty when this returns.
+     * @param[in,out] batch_idx Number of entries used in write_log_batch; 0
+     * when this returns.
+     * @param[in,out] requests The parsed requests write_log_batch points into;
+     * empty (capacity kept) when this returns.
+     */
+    void ApplyWriteLogBundle(
+        braft::Iterator &iter,
+        std::array<LogStateAddLogItemTask, kLogStateAddLogItemTaskBatchSize>
+            &write_log_batch,
+        size_t &batch_idx,
+        std::vector<LogRequest> &requests);
 
     void on_apply(braft::Iterator &iter) override;
 

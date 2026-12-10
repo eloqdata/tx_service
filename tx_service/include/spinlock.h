@@ -66,6 +66,18 @@ public:
         lock_.store(false, std::memory_order_release);
     }
 
+    /** @brief Lock(), under the name std::lock_guard expects. */
+    void lock() noexcept
+    {
+        Lock();
+    }
+
+    /** @brief Unlock(), under the name std::lock_guard expects. */
+    void unlock() noexcept
+    {
+        Unlock();
+    }
+
 private:
     std::atomic<bool> lock_{false};
 };

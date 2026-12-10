@@ -49,6 +49,22 @@ The serving log-group leader accepts a write, serializes it as a braft task, and
 responds after the committed task is applied to `LogState`. Followers reject
 the request and return leader information so `LogAgent` can refresh its route.
 
+With `--txlog_bundle_data_logs` (off by default), `LogAgent` sends a node's
+data-log records for one log group in `WriteLogBundle` RPCs instead of one
+`WriteLog` RPC each. The group's `WriteLogBundler` sends a record at once while
+fewer than `--txlog_bundle_max_inflight` bundles are in flight and queues it
+otherwise; when a bundle completes, the queue leaves as the next bundle, up to
+`--txlog_bundle_max_records` records and `--txlog_bundle_max_bytes` bytes. An
+idle group therefore adds no delay, and bundles grow with the backlog. The
+sender builds the RPC attachment as the raft entry (a 0 marker byte, the record
+count, then the records; `log_util.h`), and the leader checks its framing,
+marker included, and proposes the attachment unchanged as one braft entry.
+Applying the entry runs each record through the same path as a single
+`WriteLog`, so every replica reaches the same per-record outcome; the bundle is
+acknowledged after its records are flushed to `LogState`, with each record's
+status. An older replica cannot apply a bundle entry, so senders turn bundling
+on only once every log service replica runs a version that implements it.
+
 Each write carries the terms of the CC NGs whose locks protect the transaction.
 Replay registration advances the log service's term for a recovering NG. A
 later write carrying an older term is rejected, which prevents a former CC
@@ -192,6 +208,7 @@ replica and `cdc_scan_parked_requests` on the leader, labelled by `lg_id`.
 | Idle scans park until the checkpoint advances, a deadline, cancellation or leader stop | `eloq_log_service/include/cdc_long_poll.h`; `eloq_log_service/src/cdc_long_poll.cpp` |
 | The DDL history, the CDC retention floor and the cluster gate slot live in the log state and its snapshot | `eloq_log_service/include/log_state.h`; `eloq_log_service/src/log_state_rocksdb_impl.cpp`; `eloq_log_service/src/log_state_rocksdb_cloud_impl.cpp` |
 | Per-log-group CDC metrics | `eloq_log_service/include/log_service_metrics.h` |
+| Data-log bundling: the sender's bundler, the bundle RPC and its apply path, with focused tests | `tx_service/tx-log-protos/log_agent.cpp`; `eloq_log_service/src/log_instance.cpp`; `tx_service/tx-log-protos/log_util.h`; `tx_service/tests/LogAgentBundle-Test.cpp`; `eloq_log_service/test/LogBundleFraming-Test.cpp` |
 | Bounded replay requests and shipping replacement | `tx_service/tx-log-protos/log_agent.cpp`; `eloq_log_service/include/log_shipping_agent.h`; `tx_service/src/fault/log_replay_service.cpp` |
 | CDC scan, long poll, gate slot and schema-op state have focused tests | `eloq_log_service/test/CdcScan-Test.cpp`; `eloq_log_service/test/CdcLongPoll-Test.cpp`; `eloq_log_service/test/LogStateClusterGate-Test.cpp`; `eloq_log_service/test/LogStateSchemaOp-Test.cpp`; `tx_service/tests/LogAgentCdc-Test.cpp` |
 | Replicated writes, replay and snapshot recovery have focused service tests | `eloq_log_service/test/write_log_test.cpp`; `eloq_log_service/test/async_write_log_test.cpp`; `eloq_log_service/test/rocksdb_test.cpp`; `eloq_log_service/test/log_server_rocksdb_cloud_tests.cpp`; `eloq_log_service/test/log_snapshot_test.cpp`; `eloq_log_service/test/log_snapshot_stream_test.cpp` |

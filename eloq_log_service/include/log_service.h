@@ -189,6 +189,37 @@ public:
         logger_it->second.WriteLog(request, response, done);
     }
 
+    /**
+     * @brief Appends a bundle of data logs (WriteLogBundleRequest; the records
+     * are in the request attachment) to the bundle's log group as one raft
+     * entry.
+     * @param controller The call's controller; holds the records.
+     * @param request The write_log_bundle_request.
+     * @param[out] response The bundle's status and, once applied, each
+     * record's status.
+     * @param done Run once the bundle is applied or rejected.
+     */
+    void WriteLogBundle(::google::protobuf::RpcController *controller,
+                        const LogRequest *request,
+                        LogResponse *response,
+                        ::google::protobuf::Closure *done) override
+    {
+        const uint32_t log_group_id =
+            request->write_log_bundle_request().log_group_id();
+        auto logger_it = log_replicas_.find(log_group_id);
+        if (logger_it == log_replicas_.end())
+        {
+            brpc::ClosureGuard done_guard(done);
+            response->set_response_status(LogResponse_ResponseStatus_NotLeader);
+            return;
+        }
+        logger_it->second.WriteLogBundle(
+            static_cast<brpc::Controller *>(controller),
+            request,
+            response,
+            done);
+    }
+
     void AttachLog(::google::protobuf::RpcController *controller,
                    const ::txlog::AttachLogRequest *request,
                    ::txlog::AttachLogResponse *response,

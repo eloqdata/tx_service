@@ -25,9 +25,16 @@
 #include <brpc/channel.h>
 #include <brpc/controller.h>
 #include <bthread/bthread.h>
+#include <butil/iobuf.h>
+#include <google/protobuf/service.h>
 
 #include <atomic>
 #include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <shared_mutex>
 #include <sstream>
@@ -36,6 +43,9 @@
 #include <unordered_map>
 #include <vector>
 
+// By relative path: the standalone log service build, which also compiles the
+// agent, does not have tx_service/include on its include path.
+#include "../include/spinlock.h"
 #include "log.pb.h"
 #include "log_util.h"
 namespace txlog
@@ -94,8 +104,19 @@ public:
      */
     void RequestRefreshLeader(uint32_t log_group_id);
 
-    /*
-     * WriteLog request append new log record.
+    /**
+     * @brief Appends a log record to a log group, asynchronously.
+     *
+     * With --txlog_bundle_data_logs, a data-log record (write_log_request with
+     * a data_log) joins the group's WriteLogBundler and travels in a
+     * WriteLogBundle RPC; anything else is sent as one WriteLog RPC.
+     *
+     * @param log_group_id The log group.
+     * @param controller The call's controller; reports an RPC failure.
+     * @param request The record; a bundled record is serialized before this
+     * returns.
+     * @param[out] response The log group's answer.
+     * @param done Run once the outcome is known.
      */
     void WriteLog(uint32_t log_group_id,
                   brpc::Controller *controller,
@@ -286,7 +307,170 @@ public:
                               uint32_t log_group_id);
 
 private:
+    /**
+     * @brief Bundles the data-log WriteLog requests this node sends to one
+     * log group into WriteLogBundle RPCs: group commit with a bounded window.
+     *
+     * A request joins the open queue. If fewer than
+     * --txlog_bundle_max_inflight bundles to the group are in flight, the
+     * queue leaves at once as one bundle; otherwise it leaves when a bundle
+     * completes. An idle group therefore adds no delay, and under load the
+     * bundles grow with the backlog instead of waiting for a timer. A queue
+     * that reaches --txlog_bundle_max_records records or, unless one record
+     * alone is larger, --txlog_bundle_max_bytes bytes is sealed: it waits
+     * whole for a free slot, oldest first, and the next request starts a new
+     * open queue. Taking a bundle is therefore O(1); no queue is walked or
+     * cut.
+     *
+     * Each queue is a Bundle, so its record vector and RPC state are reused:
+     * a completed bundle is emptied and kept for the next queue while fewer
+     * than --txlog_bundle_max_inflight are kept, and freed otherwise.
+     *
+     * @note Thread-safe: TxProcessors on any worker call Add(), and bundle
+     * completions run on brpc bthreads. mu_ guards only the queues and the
+     * in-flight count, for O(1) work each time: no queue is allocated or
+     * freed (only, rarely, a storage block of sealed_), no RPC is issued and
+     * no closure runs while it is held. mu_ is a
+     * spinlock, not a std::mutex: workers busy-poll, and a contended mutex
+     * puts the waiting worker to sleep, stalling every transaction on its
+     * core until the kernel wakes it (12-109 us at p99.99 in a benchmark,
+     * against 9-14 us spinning). Neither copyable nor movable.
+     */
+    class WriteLogBundler
+    {
+    public:
+        /**
+         * @brief Creates the bundler of one log group.
+         * @param agent The agent whose channels the bundles use; outlives the
+         * bundler.
+         * @param log_group_id The log group.
+         */
+        WriteLogBundler(LogAgent *agent, uint32_t log_group_id);
+        WriteLogBundler(const WriteLogBundler &) = delete;
+        WriteLogBundler &operator=(const WriteLogBundler &) = delete;
+
+        /**
+         * @brief Queues a data-log record and sends a bundle if the window
+         * allows.
+         * @param controller The record's controller; reports a failed bundle.
+         * @param request The record; serialized before this returns.
+         * @param[out] response Receives the record's status.
+         * @param done Run once the record's outcome is known.
+         */
+        void Add(brpc::Controller *controller,
+                 const LogRequest *request,
+                 LogResponse *response,
+                 ::google::protobuf::Closure *done);
+
+    private:
+        /** One queued record and how to answer it. */
+        struct Record
+        {
+            brpc::Controller *controller{};       ///< Reports a failed bundle.
+            LogResponse *response{};              ///< Receives the status.
+            ::google::protobuf::Closure *done{};  ///< Run with the outcome.
+            bool retry{false};   ///< write_log_request().retry() of the record.
+            butil::IOBuf bytes;  ///< The record, length-delimited.
+        };
+
+        /**
+         * A queue of records and, once sent, the bundle RPC carrying them;
+         * brpc runs it when the RPC completes.
+         */
+        class Bundle : public ::google::protobuf::Closure
+        {
+        public:
+            /**
+             * @brief Creates an empty queue.
+             * @param owner The bundler that sends it and is told when it
+             * completes.
+             */
+            explicit Bundle(WriteLogBundler *owner) : owner_(owner)
+            {
+            }
+
+            /** @brief Hands the completed bundle back to its bundler. */
+            void Run() override
+            {
+                owner_->Complete(this);
+            }
+
+            /**
+             * @brief Empties a completed bundle for reuse as a new queue:
+             * drops the records (keeping the vector's capacity) and resets
+             * the RPC state as if newly made.
+             */
+            void Reset()
+            {
+                records_.clear();
+                bytes_ = 0;
+                controller_.Reset();
+                request_.Clear();
+                response_.Clear();
+            }
+
+        private:
+            friend class WriteLogBundler;
+
+            WriteLogBundler *owner_;       ///< Sender of the bundle.
+            std::vector<Record> records_;  ///< The records, in send order.
+            size_t bytes_{0};              ///< Total bytes of records_.
+            brpc::Controller controller_;  ///< Controller of the RPC.
+            LogRequest request_;           ///< write_log_bundle_request.
+            LogResponse response_;         ///< The log group's answer.
+        };
+
+        /**
+         * @brief Takes the next queue to send, oldest first: a sealed queue,
+         * else the open one, and counts it as in flight. O(1). The caller
+         * holds mu_.
+         * @return The queue, or null if no record waits.
+         */
+        std::unique_ptr<Bundle> TakeBundleLocked();
+
+        /**
+         * @brief An empty queue: a kept one if any, else the one the caller
+         * allocated outside mu_. The caller holds mu_.
+         * @param[in,out] fresh A queue allocated outside mu_, or null; taken
+         * if no kept queue is left.
+         * @return The queue, or null if none is kept and fresh is null.
+         */
+        std::unique_ptr<Bundle> NewQueueLocked(std::unique_ptr<Bundle> &fresh);
+
+        /** @return --txlog_bundle_max_inflight, at least 1. */
+        static size_t MaxInflight();
+
+        /**
+         * @brief Sends a bundle; completes it at once if the group has no
+         * channel.
+         * @param bundle The bundle, counted as in flight.
+         */
+        void Send(std::unique_ptr<Bundle> bundle);
+
+        /**
+         * @brief Answers every record of a completed bundle, then sends the
+         * next bundle if records are queued.
+         * @param bundle The completed bundle; deleted here.
+         */
+        void Complete(Bundle *bundle);
+
+        LogAgent *const agent_;        ///< Provides the group's channel.
+        const uint32_t log_group_id_;  ///< The log group.
+        /// Guards open_, sealed_, free_ and inflight_.
+        txservice::SimpleSpinlock mu_;
+        /** The queue new records join; null when no record waits in it. */
+        std::unique_ptr<Bundle> open_;
+        /** Full queues waiting for a free slot, oldest first. */
+        std::deque<std::unique_ptr<Bundle>> sealed_;
+        /** Emptied queues kept for reuse, at most MaxInflight(). */
+        std::vector<std::unique_ptr<Bundle>> free_;
+        size_t inflight_{0};  ///< Bundles in flight.
+    };
+
     void CheckLeaderRun();
+
+    /** Data-log bundler per log group; created in Init and never removed. */
+    std::unordered_map<uint32_t, std::unique_ptr<WriteLogBundler>> bundlers_;
 
     std::shared_mutex config_map_mutex_;
     std::unordered_map<uint32_t, std::pair<std::string, uint16_t>> log_nodes_;

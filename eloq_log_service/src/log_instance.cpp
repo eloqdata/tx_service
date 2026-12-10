@@ -3,18 +3,35 @@
 #include <braft/raft.h>
 #include <braft/route_table.h>
 #include <butil/endpoint.h>
+#include <butil/iobuf.h>
 #include <pthread.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <vector>
 
 #include "closure.h"
 #include "log_service.h"
 #include "log_service_metrics.h"
+#include "log_util.h"
+
+// on_apply's batch points into the WriteLogRequests of requests it keeps in a
+// std::vector that may grow (kParsedLogRequestReserve). That is safe only if
+// growing moves each LogRequest (a noexcept move) and the move swaps the
+// sub-message pointer instead of copying the sub-message.
+static_assert(std::is_nothrow_move_constructible_v<txlog::LogRequest>,
+              "a growing vector would copy LogRequests and move their "
+              "WriteLogRequests away from the batch's pointers");
+#ifdef PROTOBUF_FORCE_COPY_IN_MOVE
+#error "LogRequest moves copy sub-messages; on_apply's batch would dangle"
+#endif
 
 DEFINE_uint32(cdc_scan_max_parked,
               1024,
@@ -62,6 +79,44 @@ void LogInstance::WriteLog(const LogRequest *request,
     task.expected_term = term;
 
     ACTION_FAULT_INJECTOR("before_raft_log_apply");
+    ProposeTaskAndWait(task, request, response);
+}
+
+void LogInstance::WriteLogBundle(brpc::Controller *controller,
+                                 const LogRequest *request,
+                                 LogResponse *response,
+                                 google::protobuf::Closure *done)
+{
+    brpc::ClosureGuard done_guard(done);
+
+    const int64_t term =
+        term_if_is_lg_leader_.load(butil::memory_order_acquire);
+    if (term < 0)
+    {
+        response->set_response_status(LogResponse_ResponseStatus_NotLeader);
+        return;
+    }
+
+    // The sender built the attachment as the raft entry (marker, record count,
+    // records), so it is proposed as is. Check it first: without the marker
+    // it would be applied as whatever LogRequest it parses as, and a bad
+    // length would otherwise be found by every replica after the entry is
+    // committed.
+    butil::IOBuf &entry = controller->request_attachment();
+    uint32_t record_count = 0;
+    if (!CheckWriteLogBundle(entry, &record_count))
+    {
+        LOG(ERROR) << "Malformed WriteLogBundle for log group " << log_group_id_
+                   << ": " << entry.size() << " bytes, declaring "
+                   << record_count << " records";
+        response->set_response_status(LogResponse_ResponseStatus_Fail);
+        return;
+    }
+
+    braft::Task task;
+    // braft swaps the attachment's blocks into its log entry: no copy.
+    task.data = &entry;
+    task.expected_term = term;
     ProposeTaskAndWait(task, request, response);
 }
 
@@ -608,18 +663,129 @@ bool LogInstance::BatchAddLogItems(
     return true;
 }
 
+void LogInstance::ApplyWriteLogBundle(
+    braft::Iterator &iter,
+    std::array<LogStateAddLogItemTask, kLogStateAddLogItemTaskBatchSize>
+        &write_log_batch,
+    size_t &batch_idx,
+    std::vector<LogRequest> &requests)
+{
+    // Only the leader that proposed the bundle has a closure (a RaftLogClosure,
+    // from ProposeTaskAndWait); its proposer waits for the per-record
+    // outcomes. Followers keep no outcomes.
+    braft::Closure *done = iter.done();
+    LogResponse *response =
+        done != nullptr ? static_cast<RaftLogClosure *>(done)->response()
+                        : nullptr;
+    WriteLogBundleResponse *outcomes =
+        response != nullptr ? response->mutable_write_log_bundle_response()
+                            : nullptr;
+
+    // Shares the entry's blocks. WriteLogBundle checked the framing before
+    // proposing the entry.
+    butil::IOBuf rest = iter.data();
+    uint32_t record_count = 0;
+    CutWriteLogBundleHead(&rest, &record_count);
+    for (uint32_t i = 0; i < record_count; ++i)
+    {
+        if (batch_idx == write_log_batch.size())
+        {
+            BatchAddLogItems(write_log_batch, batch_idx);
+            batch_idx = 0;
+            requests.clear();
+        }
+
+        if (requests.capacity() == 0)
+        {
+            requests.reserve(kParsedLogRequestReserve);
+        }
+        // Parsed in place; removed again below unless it is batched.
+        LogRequest &record = requests.emplace_back();
+        LogResponse record_response;
+        ExecuteResult result = ExecuteResult::Finished;
+        butil::IOBuf record_bytes;
+        bool parsed = false;
+        // Each record is cut out by its length first, so a record that does
+        // not parse cannot shift the records after it.
+        if (CutDelimitedRecord(&rest, &record_bytes))
+        {
+            butil::IOBufAsZeroCopyInputStream stream(record_bytes);
+            parsed = record.ParseFromZeroCopyStream(&stream) &&
+                     record.has_write_log_request() &&
+                     record.write_log_request().log_content().has_data_log();
+        }
+        if (parsed)
+        {
+            result = execute(&record,
+                             response != nullptr ? &record_response : nullptr);
+        }
+        else
+        {
+            // Every replica reaches the same decision for the same bytes.
+            LOG(ERROR) << "Skipping unreadable record " << i << " of "
+                       << record_count << " in a WriteLogBundle of log group "
+                       << log_group_id_;
+            record_response.set_response_status(
+                LogResponse_ResponseStatus_Fail);
+        }
+
+        if (result == ExecuteResult::NeedBatch)
+        {
+            write_log_batch[batch_idx++] = {&record.write_log_request(),
+                                            nullptr};
+        }
+        else
+        {
+            requests.pop_back();
+        }
+        if (outcomes != nullptr)
+        {
+            outcomes->add_record_status(record_response.response_status());
+        }
+    }
+
+    // Acknowledge only after the records are flushed, as BatchAddLogItems
+    // does for single data logs. This also flushes the data logs of earlier
+    // entries still in the batch, ahead of the bundle's: raft order.
+    BatchAddLogItems(write_log_batch, batch_idx);
+    batch_idx = 0;
+    requests.clear();
+    if (response != nullptr)
+    {
+        response->set_response_status(LogResponse_ResponseStatus_Success);
+    }
+    if (done != nullptr)
+    {
+        done->Run();
+    }
+}
+
 void LogInstance::on_apply(braft::Iterator &iter_log)
 {
-    // 4KB on the stack should be fine since bthread stack size is 32KB
+    // Data logs waiting for BatchAddLogItems. braft runs on_apply in a
+    // bthread with a normal stack (BTHREAD_ATTR_NORMAL, 1 MB by default); the
+    // array takes 4 KB.
     std::array<LogStateAddLogItemTask, kLogStateAddLogItemTaskBatchSize>
         write_log_batch;
     size_t batch_idx = 0;
     // Hold the LogRequest parsed from iter_log.data().
     LogRequest request;
+    // The batched requests this replica parsed (a follower's data logs, every
+    // bundle record), which write_log_batch points into. Shared with
+    // ApplyWriteLogBundle, so consecutive entries reuse its allocation;
+    // reserved on first use (kParsedLogRequestReserve).
     std::vector<LogRequest> requests;
 
     for (; iter_log.valid(); iter_log.next())
     {
+        char first_byte = 1;
+        if (iter_log.data().copy_to(&first_byte, 1) == 1 &&
+            first_byte == kWriteLogBundleEntryMarker)
+        {
+            ApplyWriteLogBundle(iter_log, write_log_batch, batch_idx, requests);
+            continue;
+        }
+
         // Synchronous closure guard is sufficient when closure `run`
         // functor is not heavy. braft::AsyncClosureGuard could be used
         // in future in case for complicated closure.
@@ -634,8 +800,10 @@ void LogInstance::on_apply(braft::Iterator &iter_log)
         //   We have to parse the log.
         if (iter_log.done())
         {
+            // Every task is proposed by ProposeTaskAndWait, whose done is a
+            // RaftLogClosure.
             RaftLogClosure *closure =
-                dynamic_cast<RaftLogClosure *>(iter_log.done());
+                static_cast<RaftLogClosure *>(iter_log.done());
             response = closure->response();
             req_ptr = closure->request();
         }
@@ -664,7 +832,7 @@ void LogInstance::on_apply(braft::Iterator &iter_log)
                 // batched and will be accessed later.
                 if (requests.capacity() == 0)
                 {
-                    requests.reserve(write_log_batch.size());
+                    requests.reserve(kParsedLogRequestReserve);
                 }
                 requests.emplace_back(std::move(request));
                 req_ptr = &requests.back();

@@ -85,6 +85,7 @@ set(CATCH_MAIN_TESTS
     CkptLockRegistry-Test
     ClusterGate-Test
     LogAgentCdc-Test
+    LogAgentBundle-Test
 )
 
 if(WITH_DATA_STORE STREQUAL "ELOQDSS_ROCKSDB" OR
@@ -144,7 +145,7 @@ set_tests_properties(RangeScanMemory-Test PROPERTIES
 # Their sources live beside the log service they test; they need only the
 # logservice library, not the tx-service harness.
 set(LOG_SERVICE_TESTS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../eloq_log_service/test)
-foreach(name CdcScan-Test CdcLongPoll-Test LogStateSchemaOp-Test
+foreach(name CdcScan-Test CdcLongPoll-Test LogStateSchemaOp-Test LogBundleFraming-Test
              LogStateClusterGate-Test)
     add_executable(${name} ${LOG_SERVICE_TESTS_DIR}/${name}.cpp)
     target_link_libraries(${name} PRIVATE logservice Catch2::Catch2WithMain)
