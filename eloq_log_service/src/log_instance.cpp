@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -1307,6 +1308,62 @@ int LogInstance::SetDefaultOptions(braft::NodeOptions *node_options)
     return 0;
 }
 
+namespace
+{
+/**
+ * @brief Deadline of one UpdateLogGroupLeader notice. The tx node only
+ * updates an in-memory leader cache, so a live node answers in about one
+ * network round trip.
+ */
+constexpr int32_t kLeaderNoticeTimeoutMs = 100;
+
+/**
+ * @brief One asynchronous UpdateLogGroupLeader notice: owns the call's
+ * controller and response, logs the outcome and frees itself when the reply
+ * or the timeout arrives.
+ *
+ * Holds copies of the ids it logs, not the LogInstance, which may be gone by
+ * then.
+ */
+class LeaderNoticeCall : public google::protobuf::Closure
+{
+public:
+    /**
+     * @param log_group_id the log group whose new leader is announced
+     * @param ng_id the cc node group the notice goes to
+     */
+    LeaderNoticeCall(uint32_t log_group_id, uint32_t ng_id)
+        : log_group_id_(log_group_id), ng_id_(ng_id)
+    {
+    }
+
+    /** @brief Logs a failed notice and deletes this call. */
+    void Run() override
+    {
+        std::unique_ptr<LeaderNoticeCall> self_guard(this);
+        if (cntl_.Failed())
+        {
+            LOG(ERROR) << "Failed the UpdateLogGroupLeader RPC of log group: "
+                       << log_group_id_ << " to cc node group: " << ng_id_
+                       << ". Error code: " << cntl_.ErrorCode()
+                       << ". Msg: " << cntl_.ErrorText();
+        }
+        else if (response_.error())
+        {
+            LOG(ERROR) << "Failed to notify cc node group: " << ng_id_
+                       << " of the new leader of log group: " << log_group_id_;
+        }
+    }
+
+    brpc::Controller cntl_;             ///< the call's controller
+    LogLeaderUpdateResponse response_;  ///< the tx node's reply
+
+private:
+    const uint32_t log_group_id_;  ///< the announced log group
+    const uint32_t ng_id_;         ///< the notified cc node group
+};
+}  // namespace
+
 void LogInstance::LogGroupLeaderUpdate()
 {
     const std::unordered_map<uint32_t, LogState::CcNgInfo> &cc_ngs =
@@ -1353,27 +1410,21 @@ void LogInstance::LogGroupLeaderUpdate()
         LogLeaderUpdateRequest req;
         req.set_lg_id(log_group_id_);
         req.set_node_id(node_id_);
-        LogLeaderUpdateResponse res;
-        res.set_error(false);
 
-        brpc::Controller cntl;
-        cntl.set_timeout_ms(-1);
-        stub.UpdateLogGroupLeader(&cntl, &req, &res, nullptr);
-
-        // Retry is not needed at here, the remote nodes will also refresh their
-        // leader index passively.
-        if (cntl.Failed())
-        {
-            LOG(ERROR) << "Failed the UpdateLogGroupLeader RPC of log group:"
-                       << log_group_id_ << "node id:" << node_id_
-                       << ". Error code: " << cntl.ErrorCode()
-                       << ". Msg: " << cntl.ErrorText();
-        }
-        else if (res.error())
-        {
-            LOG(ERROR) << "Failed to notify the new leader of log group: "
-                       << log_group_id_ << " node id:" << node_id_;
-        }
+        // Asynchronous, and not waited for: this runs in on_leader_start, on
+        // braft's FSM execution queue, which applies nothing (so answers no
+        // write to this log group) while it waits. A synchronous call with no
+        // timeout, to a stopping tx node that never answered, blocked every
+        // later FSM task and FSMCaller::join, so the server hung in shutdown
+        // (2026-12-06, a peer's stop handed this node the leadership). The
+        // notice is only a hint and is not retried: a tx node that misses it
+        // refreshes the leader when the old one answers NotLeader, and its
+        // LogAgent refreshes every log group's leader every 5 s regardless.
+        // brpc lets the channel and the request go once the call is issued;
+        // the call owns its controller and response.
+        auto *call = new LeaderNoticeCall(log_group_id_, ng_id);
+        call->cntl_.set_timeout_ms(kLeaderNoticeTimeoutMs);
+        stub.UpdateLogGroupLeader(&call->cntl_, &req, &call->response_, call);
     }
 }
 
@@ -2193,8 +2244,16 @@ void LogInstance::UpdateInMemoryConfig(const braft::Configuration &new_peers)
 {
     std::lock_guard<bthread::Mutex> lock(config_mutex_);  // Lock the mutex
 
-    // Update peer_vct_ with new_peers
-    peer_vct_.clear();
+    // braft::Configuration keeps its peers in a set ordered by address, not
+    // in the configured order, and that order carries meaning here: the first
+    // peer is the group's preferred leader. IsPreferLeader() checks the head
+    // of raft_conf_, and TransferLeader resolves the requester's leader_idx
+    // (0 for the preferred leader) in peer_vct_. Rebuilding both in braft's
+    // order on the first configuration commit made the lowest-addressed node
+    // the preferred leader of every group, so all leaders gathered on one
+    // node. Keep the peers that stay in their current order and append the
+    // new ones.
+    std::vector<std::pair<Peer, std::string>> incoming;
     for (const auto &peer : new_peers)
     {
         Peer new_peer;
@@ -2208,14 +2267,36 @@ void LogInstance::UpdateInMemoryConfig(const braft::Configuration &new_peers)
             new_peer.ip = peer.hostname_addr.hostname;
             new_peer.port = peer.hostname_addr.port;
         }
-        peer_vct_.push_back(new_peer);
+        incoming.emplace_back(std::move(new_peer), peer.to_string());
+    }
+    std::vector<std::pair<Peer, std::string>> ordered;
+    ordered.reserve(incoming.size());
+    for (const Peer &old_peer : peer_vct_)
+    {
+        auto it =
+            std::find_if(incoming.begin(),
+                         incoming.end(),
+                         [&old_peer](const std::pair<Peer, std::string> &p) {
+                             return p.first.ip == old_peer.ip &&
+                                    p.first.port == old_peer.port;
+                         });
+        if (it != incoming.end())
+        {
+            ordered.push_back(std::move(*it));
+            incoming.erase(it);
+        }
+    }
+    for (auto &p : incoming)
+    {
+        ordered.push_back(std::move(p));
     }
 
-    // Update raft_conf_ with new_peers
+    peer_vct_.clear();
     std::string new_raft_conf;
-    for (const auto &peer : new_peers)
+    for (auto &[peer, peer_str] : ordered)
     {
-        new_raft_conf += peer.to_string() + ",";
+        peer_vct_.push_back(peer);
+        new_raft_conf += peer_str + ",";
     }
     if (!new_raft_conf.empty())
     {

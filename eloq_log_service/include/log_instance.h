@@ -431,6 +431,15 @@ public:
                              google::protobuf::Closure *done);
 
 private:
+    /**
+     * @brief Replaces peer_vct_ and raft_conf_ with a committed configuration.
+     *
+     * Peers that stay keep their current position and new peers are
+     * appended, so the configured order survives: the first peer remains the
+     * group's preferred leader (see IsPreferLeader() and TransferLeader).
+     * braft::Configuration itself is ordered by address.
+     * @param new_peers the committed configuration
+     */
     void UpdateInMemoryConfig(const braft::Configuration &new_peers);
     uint32_t log_group_id_;
     uint32_t node_id_;
