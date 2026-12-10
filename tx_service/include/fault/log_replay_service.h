@@ -186,6 +186,8 @@ private:
 
     void ProcessRecoverTxTask(RecoverTxTask &task);
 
+    struct NodeGroupReplayBarrier;
+
     struct ConnectionInfo
     {
         ConnectionInfo() = default;
@@ -215,6 +217,21 @@ private:
         // Only true if this stream is for log replay.
         bool recovering_;
         bool recovery_error_{false};
+        /**
+         * @brief The replay barrier this stream registered with in Connect;
+         * nullptr for a stream that is not for log replay.
+         *
+         * on_received_messages uses this barrier, not the node group's entry
+         * in replay_barriers_. CleanupReplayBarrier erases that entry when
+         * the node group's replay finishes, while a replaced stream (a
+         * duplicate created by a resent ReplayLogRequest) may still have
+         * batches to deliver: checked against its own barrier, it is still
+         * not its log group's current stream, and its batches are dropped.
+         * The stream's cc requests also hold pointers into the barrier
+         * (range_split_tables_, split_range_info_), so on_closed releases it
+         * only after those requests are done.
+         */
+        std::shared_ptr<NodeGroupReplayBarrier> barrier_;
     };
 
     enum class ReplayPhase : uint8_t
@@ -272,8 +289,14 @@ private:
     };
 
     void CleanupReplayBarrier(uint32_t cc_ng_id);
-    NodeGroupReplayBarrier *GetReplayBarrier(uint32_t cc_ng_id,
-                                             bool emplace = false);
+    /**
+     * @brief The node group's replay barrier, created if the node group has
+     * none (the caller holds inbound_mux_).
+     * @param cc_ng_id the recovering node group
+     * @return shared ownership of the barrier; the barrier outlives
+     * CleanupReplayBarrier while a holder keeps this reference
+     */
+    std::shared_ptr<NodeGroupReplayBarrier> GetReplayBarrier(uint32_t cc_ng_id);
 
     LocalCcShards &local_shards_;
     // Each ConnectionInfo is uniquely identified by <cc_ng_id, log_group_id>
@@ -319,20 +342,63 @@ private:
      */
     static constexpr uint64_t kReplayCheckIntervalUs = 5ULL * 1000 * 1000;
     /**
+     * @brief How soon a log group is asked again after a request it did not
+     * accept: refused by the node asked (e.g. the cached leader was this very
+     * node before it restarted, and the group has not elected a new leader
+     * yet), or no leader found, or no reply. Nothing is in flight then, so
+     * waiting kReplayCheckIntervalUs for a stream only delays recovery: a node
+     * restarted under load lost 5 s of its 6.4-11 s recovery this way
+     * (2026-12-02). A request whose reply was lost may be sent twice; a later
+     * request replaces the log group's shipping agent, as a watchdog resend
+     * always could.
+     */
+    static constexpr uint64_t kReplayRetryRefusedUs = 200ULL * 1000;
+    /**
      * @brief How often the watchdog looks for log groups to ask again (when
      * the notify thread has had no task for this long), so that a resend comes
-     * within this much after kReplayCheckIntervalUs has passed. It acts only
-     * for node groups replaying the log (with a candidate term).
+     * within this much after its due time (kReplayCheckIntervalUs, or
+     * kReplayRetryRefusedUs after a request that was not accepted). It acts
+     * only for node groups replaying the log (with a candidate term), so a
+     * visit outside recovery finds nothing to do.
      */
-    static constexpr int64_t kReplayWatchPeriodMs = 1000;
+    static constexpr int64_t kReplayWatchPeriodMs = 200;
+
+    /**
+     * @brief The send time to record in CandidateReplayWatch::last_send_ts
+     * for a replay request.
+     * @param accepted whether TxLog::ReplayLog reported that the log group's
+     * leader accepted the request
+     * @param now_ts when the request was sent
+     * @return now_ts if accepted (the log group gets kReplayCheckIntervalUs
+     * to open its stream); otherwise a time that makes the log group due
+     * again kReplayRetryRefusedUs after now_ts
+     */
+    static uint64_t ReplaySendStamp(bool accepted, uint64_t now_ts)
+    {
+        return accepted
+                   ? now_ts
+                   : now_ts - kReplayCheckIntervalUs + kReplayRetryRefusedUs;
+    }
 
     // ip and port of log replay server of this node
     std::string ip_;
     uint16_t port_;
 
     void ClearTx(uint64_t tx_number);
-    // key: cc_ng_id
-    std::unordered_map<uint32_t, NodeGroupReplayBarrier> replay_barriers_;
+    /**
+     * @brief Node group id -> its replay barrier, so that Connect gives all of
+     * a node group's replay streams the same one; each stream then holds its
+     * own reference (ConnectionInfo::barrier_).
+     *
+     * Shared, not owned by value: erasing an entry (CleanupReplayBarrier) once
+     * the node group's replay is finished must not free a barrier that a
+     * stream still waits on or that its cc requests still read. Freeing it
+     * there crashed a node restarted under load (2026-12-03): duplicate replay
+     * streams kept using it after the recovery completed, and a wait on its
+     * freed mutex segfaulted in wait_for_butex.
+     */
+    std::unordered_map<uint32_t, std::shared_ptr<NodeGroupReplayBarrier>>
+        replay_barriers_;
 };
 }  // namespace fault
 }  // namespace txservice

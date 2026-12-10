@@ -296,9 +296,20 @@ private:
 class LogStateRocksDBImpl : public LogState
 {
 public:
+    /**
+     * @brief Local RocksDB log state (no cloud copy).
+     * @param rocksdb_path the DB directory
+     * @param sst_files_size_limit SST bytes above which PurgingSstFiles runs
+     * @param rocksdb_scan_threads threads of the log scans
+     * @param max_write_buffer_number memtables (RocksDB's default is 2: one
+     * immutable memtable waiting for its flush already stops all writes)
+     * @param max_background_jobs flush (and compaction) threads
+     */
     explicit LogStateRocksDBImpl(const std::string &rocksdb_path,
                                  const size_t sst_files_size_limit,
-                                 const size_t rocksdb_scan_threads);
+                                 const size_t rocksdb_scan_threads,
+                                 const size_t max_write_buffer_number = 2,
+                                 const size_t max_background_jobs = 2);
 
     ~LogStateRocksDBImpl() override;
 
@@ -423,6 +434,10 @@ private:
     const size_t sst_files_size_limit_{0};
 
     const size_t rocksdb_scan_threads_{1};
+    /** @brief RocksDB max_write_buffer_number (memtables). */
+    const size_t max_write_buffer_number_{2};
+    /** @brief RocksDB max_background_jobs (flush threads among them). */
+    const size_t max_background_jobs_{2};
     /**
      * The thread for dynamically calculating the size of sst files, and purge
      * sst files

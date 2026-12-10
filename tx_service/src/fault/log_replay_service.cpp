@@ -179,13 +179,16 @@ RecoveryService::RecoveryService(LocalCcShards &local_shards,
                                 << "Requesting log replay for ng: " << ng_id
                                 << " at term: " << candidate_term
                                 << " from log group " << lg_id
-                                << " again: no recovery connection "
+                                << " again: the last request was not "
+                                   "accepted, or no recovery connection "
                                 << kReplayCheckIntervalUs / 1000
-                                << " ms after the last request";
+                                << " ms after it was";
                             ReplayLog(ng_id,
                                       candidate_term,
                                       static_cast<int>(lg_id),
                                       watch.replay_start_ts);
+                            // Queued, not sent yet: ProcessReplayLogTask
+                            // records the outcome when it sends.
                             watch.last_send_ts[lg_id] = now_ts;
                         }
                         ++watch_it;
@@ -333,19 +336,27 @@ void RecoveryService::Connect(::google::protobuf::RpcController *controller,
         return;
     }
 
-    inbound_connections_.try_emplace(
-        stream_socket,
-        std::make_unique<ConnectionInfo>(
-            log_group_id, cc_ng_id, cc_ng_term, replay_start_ts, recovering));
+    auto conn_it =
+        inbound_connections_
+            .try_emplace(stream_socket,
+                         std::make_unique<ConnectionInfo>(log_group_id,
+                                                          cc_ng_id,
+                                                          cc_ng_term,
+                                                          replay_start_ts,
+                                                          recovering))
+            .first;
 
     // Initialize/refresh the global DDL barrier for recovering streams.
     if (recovering)
     {
-        NodeGroupReplayBarrier *barrier = GetReplayBarrier(cc_ng_id, true);
+        std::shared_ptr<NodeGroupReplayBarrier> barrier =
+            GetReplayBarrier(cc_ng_id);
         barrier->UpdateBarrier(stream_socket,
                                log_group_id,
                                log_agent_->LogGroupCount(),
                                cc_ng_term);
+        // The stream keeps the barrier it registered with alive.
+        conn_it->second->barrier_ = std::move(barrier);
     }
 
     response->set_success(true);
@@ -433,7 +444,13 @@ int RecoveryService::on_received_messages(brpc::StreamId stream_id,
         split_range_info;
 
     ConnectionInfo *info;
-    NodeGroupReplayBarrier *barrier;
+    // The barrier this stream registered with in Connect (nullptr if the
+    // stream is not for log replay), not the node group's entry in
+    // replay_barriers_: CleanupReplayBarrier may erase that entry while this
+    // stream still has batches, e.g. a replaced stream draining after another
+    // stream's finish message completed the recovery. See
+    // ConnectionInfo::barrier_.
+    std::shared_ptr<NodeGroupReplayBarrier> barrier;
     {
         std::lock_guard<bthread::Mutex> lk(inbound_mux_);
         auto it = inbound_connections_.find(stream_id);
@@ -442,7 +459,7 @@ int RecoveryService::on_received_messages(brpc::StreamId stream_id,
             return -1;
         }
         info = it->second.get();
-        barrier = GetReplayBarrier(info->cc_ng_id_);
+        barrier = info->barrier_;
     }
     bthread::Mutex &mux = info->mux_;
     bool &recovery_error = info->recovery_error_;
@@ -1060,10 +1077,12 @@ void RecoveryService::ProcessReplayLogTask(ReplayLogTask &task)
             continue;
         }
         // One bounded attempt; whatever its outcome, the watchdog asks again
-        // if no replay stream comes from the log group.
-        log_agent_->ReplayLog(
+        // if no replay stream comes from the log group: soon if the request
+        // was not accepted, after kReplayCheckIntervalUs if it was.
+        bool accepted = log_agent_->ReplayLog(
             ng_id, term, ip_, port_, lg_id, watch.replay_start_ts);
-        watch.last_send_ts[lg_id] = LocalCcShards::ClockTs();
+        watch.last_send_ts.insert_or_assign(
+            lg_id, ReplaySendStamp(accepted, LocalCcShards::ClockTs()));
     }
 }
 
@@ -1222,20 +1241,17 @@ void RecoveryService::ProcessRecoverTxTask(RecoverTxTask &task)
     }
 }
 
-RecoveryService::NodeGroupReplayBarrier *RecoveryService::GetReplayBarrier(
-    uint32_t cc_ng_id, bool emplace)
+std::shared_ptr<RecoveryService::NodeGroupReplayBarrier>
+RecoveryService::GetReplayBarrier(uint32_t cc_ng_id)
 {
-    // The caller hold the iobound mutex
-    if (emplace)
+    // The caller holds inbound_mux_.
+    std::shared_ptr<NodeGroupReplayBarrier> &barrier =
+        replay_barriers_.try_emplace(cc_ng_id).first->second;
+    if (barrier == nullptr)
     {
-        return &replay_barriers_.try_emplace(cc_ng_id).first->second;
+        barrier = std::make_shared<NodeGroupReplayBarrier>();
     }
-    auto it = replay_barriers_.find(cc_ng_id);
-    if (it == replay_barriers_.end())
-    {
-        return nullptr;
-    }
-    return &it->second;
+    return barrier;
 }
 
 void RecoveryService::CleanupReplayBarrier(uint32_t cc_ng_id)
