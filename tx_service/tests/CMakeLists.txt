@@ -86,6 +86,8 @@ set(CATCH_MAIN_TESTS
     ClusterGate-Test
     LogAgentCdc-Test
     LogAgentBundle-Test
+    Rcu-Test
+    RcuReclaim-Test
 )
 
 if(WITH_DATA_STORE STREQUAL "ELOQDSS_ROCKSDB" OR
@@ -130,6 +132,13 @@ endforeach()
 foreach(name ${OWN_MAIN_TESTS})
     add_substrate_test(${name} Catch2::Catch2)
 endforeach()
+
+# RCU chooses once per process how readers and writers order their accesses;
+# run its cases again on the path used where the kernel has no membarrier().
+add_test(NAME Rcu-Test-reader-barrier COMMAND Rcu-Test)
+set_tests_properties(Rcu-Test-reader-barrier PROPERTIES
+    ENVIRONMENT "ELOQ_RCU_MEMBARRIER=0"
+    LABELS "Rcu-Test")
 
 # Standalone component regression: real scan export/heap release on a TestNode.
 # A timeout bounds a regression in the source-shard completion handshake.

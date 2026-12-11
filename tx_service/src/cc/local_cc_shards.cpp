@@ -53,6 +53,7 @@
 #include "range_bucket_key_record.h"
 #include "range_record.h"
 #include "range_slice.h"
+#include "rcu_domain.h"
 #include "sequences/sequences.h"
 #include "sharder.h"
 #include "sk_generator.h"
@@ -365,6 +366,13 @@ LocalCcShards::~LocalCcShards()
         timer_terminate_cv_.notify_one();
     }
     timer_thd_.join();
+    // The timer thread drove RCU reclamation (TimerRun); nothing polls once
+    // it is gone, so run the deleters it left. This does not keep anything
+    // of the node alive for them: in a normal shutdown the workers have
+    // freed their shards (FreeCcShard) and the Sharder's services are
+    // stopped before this destructor runs. A deleter must need neither
+    // (rcu_domain.h).
+    RcuBarrier();
     cc_shards_.clear();
 
     {
@@ -572,6 +580,19 @@ void LocalCcShards::TimerRun()
                 shard->FireCleanRetryIfDue(steady_now_us);
             }
         }
+
+        // RCU reclamation for the node: writers retire the objects they
+        // replace (RcuRetire), which only queues them; every tick starts
+        // one grace period for what was queued since the last one and
+        // attempts to run the deleters that are due.
+        // Outside lk: a deleter may take any lock and any time, and shutdown
+        // must not wait for it on timer_terminate_mux_. Outside lk, a worker
+        // that exits may free its shard meanwhile: a deleter must not use a
+        // shard (rcu_domain.h). The wait below re-checks timer_terminate_,
+        // so a stop raised meanwhile is seen.
+        lk.unlock();
+        RcuPoll();
+        lk.lock();
 
         timer_terminate_cv_.wait_for(
             lk, 100ms, [this]() { return timer_terminate_ == true; });

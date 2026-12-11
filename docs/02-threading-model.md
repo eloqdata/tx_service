@@ -83,6 +83,25 @@ processing round.
 - Cross-shard work is message-passed to the owner shard. Direct access from a
   background thread, another processor, or an unrelated brpc worker violates
   the ownership model.
+- Node-wide data that every context reads and that rarely changes is
+  published through one pointer and protected by RCU (`rcu_domain.h`): a
+  reader loads the pointer inside a read section and takes no lock. A read
+  section must not span a bthread suspension, because its state belongs to
+  the worker thread.
+  A writer retires the old object with `RcuRetire`, which only queues it and
+  runs no deleter and starts no grace period, so it costs the writer an
+  allocation and a short mutex. The `tx_timer` thread attempts reclamation
+  every 100 ms: it calls `RcuPoll` on every tick, outside
+  `timer_terminate_mux_`, which starts one grace period for everything
+  retired since the last tick (one `membarrier()`, which interrupts every
+  core running a thread of the process) and runs the deleters that are due.
+  There is no bound on how long an old object outlives its readers.
+  `~LocalCcShards` calls `RcuBarrier` after joining it. `RcuSynchronize` and `RcuBarrier` block and
+  are not for a `TxProcessor`. A deleter uses only what the retired object
+  owns: it must not touch a `CcShard`, a `TxProcessor` or a `Sharder` service,
+  because the timer thread owns none of them and, at shutdown, the workers
+  have freed their shards and the services are stopped before that barrier
+  runs.
 
 ## Source map
 
@@ -96,3 +115,4 @@ processing round.
 | Processing contexts install and restore the shard allocation heap | `tx_service/include/tx_service.h`; `tx_service/include/cc/cc_shard.h` (`CcShardHeap`) |
 | Waitable fan-out requests use atomic completion with yielding polls | `tx_service/include/cc/cc_req_misc.h`; `tx_service/src/cc/cc_req_misc.cpp`; `tx_service/src/cc/cc_request.cpp` |
 | Concurrent completion and reset behavior has test coverage | `tx_service/tests/CcRequestWait-Test.cpp` |
+| RCU read sections, grace periods and deferred reclamation | `tx_service/include/rcu_domain.h`; `LocalCcShards::TimerRun` in `tx_service/src/cc/local_cc_shards.cpp`; `tx_service/tests/Rcu-Test.cpp`; `tx_service/tests/RcuReclaim-Test.cpp` |
