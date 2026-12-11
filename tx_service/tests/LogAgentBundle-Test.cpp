@@ -374,6 +374,52 @@ public:
             0, &call.cntl, &call.request, &call.response, &call.done);
     }
 
+    /**
+     * @brief Drops lg0's bundler from the agent's bundler map, as removing
+     * the log group would, and has the replaced map deleted, as the tx
+     * service's timer thread would: from then on only a bundler's bundles in
+     * flight keep it alive.
+     */
+    void RemoveBundlers()
+    {
+        agent_.TEST_RemoveBundlers();
+        txservice::RcuBarrier();
+    }
+
+    /**
+     * @brief Drops lg0's bundler from the agent's bundler map and leaves the
+     * replaced map retired: it holds the bundler until a thread polls.
+     */
+    void RemoveBundlersWithoutReclaiming()
+    {
+        agent_.TEST_RemoveBundlers();
+    }
+
+    /**
+     * @brief A weak reference to lg0's bundler.
+     * @return The reference; expired if the map has no bundler for lg0, or
+     * once the bundler it was taken from is destroyed.
+     */
+    std::weak_ptr<const void> BundlerRef()
+    {
+        return agent_.TEST_BundlerRef(0);
+    }
+
+    /**
+     * @brief Waits for a bundler to be destroyed. Its last reference may be
+     * the one a completion on a brpc thread drops as it returns.
+     * @param bundler The reference, from BundlerRef().
+     * @return Whether it was destroyed within 5 s.
+     */
+    static bool Freed(const std::weak_ptr<const void> &bundler)
+    {
+        for (int i = 0; i < 500 && !bundler.expired(); ++i)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return bundler.expired();
+    }
+
     /** @return Whether every call sent so far completed exactly once. */
     bool AllDoneOnce()
     {
@@ -697,4 +743,81 @@ TEST_CASE("Records sent from many threads at once each leave exactly once",
         INFO("txn " << txn);
         REQUIRE(count == 1);
     }
+}
+
+TEST_CASE(
+    "A bundler dropped from the map still delivers its bundles and its "
+    "queued records",
+    "[LogAgentBundle]")
+{
+    BundleFlagsGuard flags;
+    FLAGS_txlog_bundle_max_inflight = 1;
+    Fixture fx;
+    fx.service_.hold_ = true;
+
+    // One bundle in flight and two records queued behind the window.
+    fx.Send(1);
+    REQUIRE(fx.service_.WaitForBundles(1));
+    fx.Send(2);
+    fx.Send(3);
+    const std::weak_ptr<const void> bundler = fx.BundlerRef();
+    REQUIRE_FALSE(bundler.expired());
+
+    // The map no longer has the bundler; only its bundle in flight keeps it.
+    fx.RemoveBundlers();
+    REQUIRE(fx.BundlerRef().expired());
+    REQUIRE_FALSE(bundler.expired());
+
+    // Without a bundler a data log goes as a single WriteLog.
+    Call &single = fx.Send(4);
+    for (int i = 0; i < 1000 && single.done.runs_.load() == 0; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    REQUIRE(single.done.runs_.load() == 1);
+    REQUIRE(fx.service_.singles_.load() == 1);
+    REQUIRE(fx.service_.Bundles().size() == 1);
+
+    // The dropped bundler completes its bundle and sends what it queued.
+    REQUIRE(fx.service_.ReleaseOne());
+    REQUIRE(fx.service_.WaitForBundles(2));
+    REQUIRE(fx.service_.ReleaseOne());
+
+    REQUIRE(fx.AllDoneOnce());
+    REQUIRE(fx.service_.Bundles() ==
+            std::vector<std::vector<uint64_t>>{{1}, {2, 3}});
+    for (const auto &call : fx.calls_)
+    {
+        REQUIRE(call->response.response_status() == LogResponse::Success);
+    }
+    REQUIRE(fx.service_.FramingOk());
+
+    // Its last bundle completed: nothing keeps the dropped bundler any more.
+    REQUIRE(Fixture::Freed(bundler));
+}
+
+TEST_CASE("An idle bundler dropped from the map is freed by the polling thread",
+          "[LogAgentBundle]")
+{
+    BundleFlagsGuard flags;
+    Fixture fx;
+
+    // The bundler has sent a bundle and is idle again.
+    fx.Send(1);
+    REQUIRE(fx.AllDoneOnce());
+    const std::weak_ptr<const void> bundler = fx.BundlerRef();
+    REQUIRE_FALSE(bundler.expired());
+
+    // Dropped from the map. The replaced map is retired, not deleted: with
+    // no thread polling, it goes on holding the bundler.
+    fx.RemoveBundlersWithoutReclaiming();
+    REQUIRE(fx.BundlerRef().expired());
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    REQUIRE_FALSE(bundler.expired());
+
+    // A poll on another thread, as the tx service's timer thread runs it,
+    // deletes the replaced map and with it the bundler nothing else holds.
+    std::thread poller([] { txservice::RcuPoll(); });
+    poller.join();
+    REQUIRE(Fixture::Freed(bundler));
 }

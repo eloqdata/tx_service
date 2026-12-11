@@ -45,6 +45,7 @@
 
 // By relative path: the standalone log service build, which also compiles the
 // agent, does not have tx_service/include on its include path.
+#include "../include/rcu_domain.h"
 #include "../include/spinlock.h"
 #include "log.pb.h"
 #include "log_util.h"
@@ -83,6 +84,8 @@ public:
             check_leader_cv_.notify_one();
         }
         check_leader_thd_.join();
+        // No thread uses the agent any more, so no reader holds the map.
+        delete bundler_map_.load(std::memory_order_acquire);
     }
 
     /**
@@ -306,6 +309,22 @@ public:
                               std::vector<uint16_t> &ports,
                               uint32_t log_group_id);
 
+    /**
+     * @brief Drops every log group's bundler from the bundler map, as
+     * removing the log groups would (for tests). Records queued in a bundler
+     * still leave in bundles; later data logs go as single WriteLog RPCs.
+     */
+    void TEST_RemoveBundlers();
+
+    /**
+     * @brief A weak reference to a log group's bundler (for tests: it
+     * expires when the bundler is destroyed).
+     * @param log_group_id The log group.
+     * @return The reference; empty, and so expired, if the bundler map has
+     * no bundler for the log group.
+     */
+    std::weak_ptr<const void> TEST_BundlerRef(uint32_t log_group_id);
+
 private:
     /**
      * @brief Bundles the data-log WriteLog requests this node sends to one
@@ -335,33 +354,19 @@ private:
      * puts the waiting worker to sleep, stalling every transaction on its
      * core until the kernel wakes it (12-109 us at p99.99 in a benchmark,
      * against 9-14 us spinning). Neither copyable nor movable.
+     *
+     * @note Lifetime: the agent's bundler map shares the bundler, and readers
+     * of the map use it inside an RCU read section only (see bundler_map_).
+     * A bundle in flight completes on a brpc thread outside any read
+     * section, so the bundler also holds a reference to itself while
+     * inflight_ > 0: a bundler dropped from the map lives until its last
+     * bundle has completed. That reference is taken and dropped only when
+     * the group goes from idle to busy and back, under mu_, so a busy
+     * group's reference count is never touched. Create with
+     * std::make_shared.
      */
-    class WriteLogBundler
+    class WriteLogBundler : public std::enable_shared_from_this<WriteLogBundler>
     {
-    public:
-        /**
-         * @brief Creates the bundler of one log group.
-         * @param agent The agent whose channels the bundles use; outlives the
-         * bundler.
-         * @param log_group_id The log group.
-         */
-        WriteLogBundler(LogAgent *agent, uint32_t log_group_id);
-        WriteLogBundler(const WriteLogBundler &) = delete;
-        WriteLogBundler &operator=(const WriteLogBundler &) = delete;
-
-        /**
-         * @brief Queues a data-log record and sends a bundle if the window
-         * allows.
-         * @param controller The record's controller; reports a failed bundle.
-         * @param request The record; serialized before this returns.
-         * @param[out] response Receives the record's status.
-         * @param done Run once the record's outcome is known.
-         */
-        void Add(brpc::Controller *controller,
-                 const LogRequest *request,
-                 LogResponse *response,
-                 ::google::protobuf::Closure *done);
-
     private:
         /** One queued record and how to answer it. */
         struct Record
@@ -373,6 +378,7 @@ private:
             butil::IOBuf bytes;  ///< The record, length-delimited.
         };
 
+    public:
         /**
          * A queue of records and, once sent, the bundle RPC carrying them;
          * brpc runs it when the RPC completes.
@@ -421,9 +427,54 @@ private:
         };
 
         /**
+         * @brief Creates the bundler of one log group.
+         * @param agent The agent whose channels the bundles use; outlives the
+         * bundler's bundles in flight.
+         * @param log_group_id The log group.
+         */
+        WriteLogBundler(LogAgent *agent, uint32_t log_group_id);
+        WriteLogBundler(const WriteLogBundler &) = delete;
+        WriteLogBundler &operator=(const WriteLogBundler &) = delete;
+
+        /**
+         * @brief Queues a data-log record and, if the window allows, takes
+         * the bundle to send.
+         *
+         * Sends nothing and runs no closure, so the caller may be inside an
+         * RCU read section, which must not block or suspend.
+         *
+         * @param controller The record's controller; reports a failed bundle.
+         * @param request The record; serialized before this returns.
+         * @param[out] response Receives the record's status.
+         * @param done Run once the record's outcome is known.
+         * @param[out] to_send Set to the bundle the caller passes to Send,
+         * or left null if the record waits for a bundle to complete.
+         * @return false if the record cannot be serialized: it is not
+         * queued, and the caller answers it.
+         */
+        bool Add(brpc::Controller *controller,
+                 const LogRequest *request,
+                 LogResponse *response,
+                 ::google::protobuf::Closure *done,
+                 std::unique_ptr<Bundle> *to_send);
+
+        /**
+         * @brief Sends a bundle; completes it at once if the group has no
+         * channel.
+         *
+         * A bundle taken by Add is in flight, which keeps the bundler alive,
+         * so its taker calls this after it left its read section.
+         *
+         * @param bundle The bundle, counted as in flight.
+         */
+        void Send(std::unique_ptr<Bundle> bundle);
+
+    private:
+        /**
          * @brief Takes the next queue to send, oldest first: a sealed queue,
-         * else the open one, and counts it as in flight. O(1). The caller
-         * holds mu_.
+         * else the open one, and counts it as in flight; the first bundle in
+         * flight sets self_. O(1). The caller holds mu_ and, unless a bundle
+         * is already in flight, keeps the bundler alive.
          * @return The queue, or null if no record waits.
          */
         std::unique_ptr<Bundle> TakeBundleLocked();
@@ -441,23 +492,24 @@ private:
         static size_t MaxInflight();
 
         /**
-         * @brief Sends a bundle; completes it at once if the group has no
-         * channel.
-         * @param bundle The bundle, counted as in flight.
-         */
-        void Send(std::unique_ptr<Bundle> bundle);
-
-        /**
          * @brief Answers every record of a completed bundle, then sends the
          * next bundle if records are queued.
          * @param bundle The completed bundle; deleted here.
+         * @warning May destroy the bundler before it returns, if this was the
+         * last bundle in flight of a bundler dropped from the map: the
+         * caller must not touch the bundler afterwards.
          */
         void Complete(Bundle *bundle);
 
         LogAgent *const agent_;        ///< Provides the group's channel.
         const uint32_t log_group_id_;  ///< The log group.
-        /// Guards open_, sealed_, free_ and inflight_.
+        /// Guards open_, sealed_, free_, inflight_ and self_.
         txservice::SimpleSpinlock mu_;
+        /**
+         * Keeps the bundler alive for its bundles in flight, whose completion
+         * runs outside any read section: set exactly while inflight_ > 0.
+         */
+        std::shared_ptr<WriteLogBundler> self_;
         /** The queue new records join; null when no record waits in it. */
         std::unique_ptr<Bundle> open_;
         /** Full queues waiting for a free slot, oldest first. */
@@ -469,8 +521,39 @@ private:
 
     void CheckLeaderRun();
 
-    /** Data-log bundler per log group; created in Init and never removed. */
-    std::unordered_map<uint32_t, std::unique_ptr<WriteLogBundler>> bundlers_;
+    /** Data-log bundler per log group; never modified once published. */
+    using BundlerMap =
+        std::unordered_map<uint32_t, std::shared_ptr<WriteLogBundler>>;
+
+    /**
+     * @brief Gives each listed log group that has none a bundler: publishes
+     * a copy of the bundler map with them added and retires the old map.
+     * Does not wait for readers.
+     * @param log_group_ids The log groups.
+     */
+    void AddBundlers(const std::vector<uint32_t> &log_group_ids);
+
+    /**
+     * @brief Publishes a bundler map and retires the one it replaces
+     * (RcuRetire): that one is deleted once no reader can still be using
+     * it, without this call waiting for that. The caller holds
+     * bundler_map_mutex_.
+     * @param fresh The new map.
+     */
+    void ReplaceBundlerMapLocked(std::unique_ptr<const BundlerMap> fresh);
+
+    /** Serializes the writers of bundler_map_. */
+    std::mutex bundler_map_mutex_;
+    /**
+     * The bundler map, protected by RCU (rcu_domain.h): read on every data log
+     * and replaced only when the set of log groups changes. A reader loads it
+     * inside a read section of RcuDefaultDomain() and uses the map and its
+     * bundlers inside that section only, without a lock or a reference
+     * count. A writer, holding bundler_map_mutex_, stores a modified copy
+     * and retires the old map, which is deleted after a grace period by
+     * whoever drives reclamation (rcu_domain.h). Null before Init.
+     */
+    std::atomic<const BundlerMap *> bundler_map_{nullptr};
 
     std::shared_mutex config_map_mutex_;
     std::unordered_map<uint32_t, std::pair<std::string, uint16_t>> log_nodes_;

@@ -107,6 +107,14 @@ void LogAgent::Init(std::vector<std::string> &ip_list,
     log_group_cnt_ = log_raft_group_config.first.size();
     log_group_replica_num_ = log_group_replica_num;
 
+    std::vector<uint32_t> bundled_group_ids;
+    bundled_group_ids.reserve(log_raft_group_config.first.size());
+    for (const auto &group : log_raft_group_config.first)
+    {
+        bundled_group_ids.push_back(group.first);
+    }
+    AddBundlers(bundled_group_ids);
+
     for (auto &[log_group_id, raft_group_config] : log_raft_group_config.first)
     {
         std::string log_group_name = raft_group_config.group_name_;
@@ -121,9 +129,6 @@ void LogAgent::Init(std::vector<std::string> &ip_list,
 
         log_group_ids_.push_back(log_group_id);
         lg_leader_cache_.try_emplace(log_group_id, 0);
-        bundlers_.try_emplace(
-            log_group_id,
-            std::make_unique<WriteLogBundler>(this, log_group_id));
         std::vector<uint32_t> group_nodes = raft_group_config.group_nodes_;
         for (uint32_t node_id : group_nodes)
         {
@@ -396,17 +401,40 @@ void LogAgent::WriteLog(uint32_t log_group_id,
     if (FLAGS_txlog_bundle_data_logs && is_data_log)
     {
         WriteLogBundler *bundler = nullptr;
+        std::unique_ptr<WriteLogBundler::Bundle> to_send;
+        bool queued = false;
         {
-            std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
-            auto it = bundlers_.find(log_group_id);
-            if (it != bundlers_.end())
+            // The map and its bundlers are valid inside the read section
+            // only. Add neither sends nor runs a closure, so nothing here
+            // blocks or suspends.
+            std::lock_guard<txservice::RcuDomain> read_section(
+                txservice::RcuDefaultDomain());
+            const BundlerMap *bundlers =
+                bundler_map_.load(std::memory_order_acquire);
+            if (bundlers != nullptr)
             {
-                bundler = it->second.get();
+                auto it = bundlers->find(log_group_id);
+                if (it != bundlers->end())
+                {
+                    bundler = it->second.get();
+                    queued = bundler->Add(
+                        controller, request, response, done, &to_send);
+                }
             }
         }
         if (bundler != nullptr)
         {
-            bundler->Add(controller, request, response, done);
+            if (!queued)
+            {
+                controller->SetFailed(EINVAL, "Fail to serialize the data log");
+                done->Run();
+            }
+            else if (to_send != nullptr)
+            {
+                // The bundle is in flight, which keeps the bundler alive
+                // outside the read section.
+                bundler->Send(std::move(to_send));
+            }
             return;
         }
     }
@@ -422,6 +450,67 @@ void LogAgent::WriteLog(uint32_t log_group_id,
     stub.WriteLog(controller, request, response, done);
 }
 
+void LogAgent::AddBundlers(const std::vector<uint32_t> &log_group_ids)
+{
+    std::lock_guard<std::mutex> lk(bundler_map_mutex_);
+    const BundlerMap *current = bundler_map_.load(std::memory_order_relaxed);
+    auto fresh = current == nullptr ? std::make_unique<BundlerMap>()
+                                    : std::make_unique<BundlerMap>(*current);
+    bool added = false;
+    for (uint32_t log_group_id : log_group_ids)
+    {
+        if (fresh->find(log_group_id) == fresh->end())
+        {
+            fresh->try_emplace(
+                log_group_id,
+                std::make_shared<WriteLogBundler>(this, log_group_id));
+            added = true;
+        }
+    }
+    if (added)
+    {
+        ReplaceBundlerMapLocked(std::move(fresh));
+    }
+}
+
+void LogAgent::TEST_RemoveBundlers()
+{
+    std::lock_guard<std::mutex> lk(bundler_map_mutex_);
+    ReplaceBundlerMapLocked(std::make_unique<BundlerMap>());
+}
+
+std::weak_ptr<const void> LogAgent::TEST_BundlerRef(uint32_t log_group_id)
+{
+    std::lock_guard<txservice::RcuDomain> read_section(
+        txservice::RcuDefaultDomain());
+    const BundlerMap *bundlers = bundler_map_.load(std::memory_order_acquire);
+    if (bundlers == nullptr)
+    {
+        return {};
+    }
+    auto it = bundlers->find(log_group_id);
+    if (it == bundlers->end())
+    {
+        return {};
+    }
+    return it->second;
+}
+
+void LogAgent::ReplaceBundlerMapLocked(std::unique_ptr<const BundlerMap> fresh)
+{
+    const BundlerMap *replaced =
+        bundler_map_.exchange(fresh.release(), std::memory_order_acq_rel);
+    if (replaced != nullptr)
+    {
+        // Readers that loaded the replaced map are inside a read section;
+        // once all of those have ended, nothing refers to it and whoever
+        // drives reclamation (the tx service's timer thread) deletes it.
+        // Its bundlers that are not in the new map go with it, unless they
+        // have bundles in flight.
+        txservice::RcuRetire(replaced);
+    }
+}
+
 LogAgent::WriteLogBundler::WriteLogBundler(LogAgent *agent,
                                            uint32_t log_group_id)
     : agent_(agent), log_group_id_(log_group_id)
@@ -431,10 +520,11 @@ LogAgent::WriteLogBundler::WriteLogBundler(LogAgent *agent,
     free_.reserve(MaxInflight());
 }
 
-void LogAgent::WriteLogBundler::Add(brpc::Controller *controller,
+bool LogAgent::WriteLogBundler::Add(brpc::Controller *controller,
                                     const LogRequest *request,
                                     LogResponse *response,
-                                    ::google::protobuf::Closure *done)
+                                    ::google::protobuf::Closure *done,
+                                    std::unique_ptr<Bundle> *to_send)
 {
     Record record;
     record.controller = controller;
@@ -447,9 +537,7 @@ void LogAgent::WriteLogBundler::Add(brpc::Controller *controller,
         if (!google::protobuf::util::SerializeDelimitedToZeroCopyStream(
                 *request, &out))
         {
-            controller->SetFailed(EINVAL, "Fail to serialize the data log");
-            done->Run();
-            return;
+            return false;
         }
     }
 
@@ -494,10 +582,8 @@ void LogAgent::WriteLogBundler::Add(brpc::Controller *controller,
     }
     // Unused if a kept queue turned up meanwhile; freed outside mu_.
     fresh.reset();
-    if (bundle != nullptr)
-    {
-        Send(std::move(bundle));
-    }
+    *to_send = std::move(bundle);
+    return true;
 }
 
 std::unique_ptr<LogAgent::WriteLogBundler::Bundle>
@@ -517,6 +603,12 @@ LogAgent::WriteLogBundler::TakeBundleLocked()
     if (bundle != nullptr)
     {
         ++inflight_;
+        if (self_ == nullptr)
+        {
+            // The first bundle in flight: its completion needs the bundler
+            // when no read section protects it any more.
+            self_ = shared_from_this();
+        }
     }
     return bundle;
 }
@@ -570,6 +662,9 @@ void LogAgent::WriteLogBundler::Send(std::unique_ptr<Bundle> bundle)
 
 void LogAgent::WriteLogBundler::Complete(Bundle *bundle)
 {
+    // Declared first, so released last: it may be the last reference to
+    // the bundler.
+    std::shared_ptr<WriteLogBundler> last_reference;
     std::unique_ptr<Bundle> completed(bundle);
     const bool failed = bundle->controller_.Failed();
     const LogResponse::ResponseStatus status =
@@ -632,6 +727,11 @@ void LogAgent::WriteLogBundler::Complete(Bundle *bundle)
         if (inflight_ < MaxInflight())
         {
             next = TakeBundleLocked();
+        }
+        if (inflight_ == 0)
+        {
+            // Idle: no completion needs the bundler any more.
+            last_reference = std::move(self_);
         }
     }
     // A queue beyond the kept ones is freed here, outside mu_.
