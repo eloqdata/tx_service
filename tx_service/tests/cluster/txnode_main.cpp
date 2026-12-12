@@ -395,8 +395,8 @@ public:
         // fires, a naive retry would launch a SECOND concurrent
         // WaitClusterReady in this process. Guard so exactly one runs: the
         // first caller drives it and publishes the result; concurrent/later
-        // callers report ready=true once it has finished, ready=false while it
-        // is still running (the driver then retries).
+        // callers report ready=true once it has finished, in_progress=true
+        // while it is still running (the driver then asks again).
         if (cluster_ready_.load(std::memory_order_acquire))
         {
             resp->set_ready(true);
@@ -405,8 +405,11 @@ public:
         if (wait_ready_in_flight_.exchange(true, std::memory_order_acq_rel))
         {
             // Another WaitReady is already driving WaitClusterReady; do not
-            // start a second one. Report the current (not-yet-ready) state.
-            resp->set_ready(cluster_ready_.load(std::memory_order_acquire));
+            // start a second one. Report the current state, and that it is
+            // not final if the handshake has not finished yet.
+            const bool ready = cluster_ready_.load(std::memory_order_acquire);
+            resp->set_ready(ready);
+            resp->set_in_progress(!ready);
             return;
         }
 
