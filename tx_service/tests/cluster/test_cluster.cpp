@@ -481,11 +481,21 @@ void TestCluster::AwaitClusterReady(std::chrono::milliseconds timeout)
                     {
                         return;
                     }
-                    // A non-failed reply with ready=false means OnLeaderStart
-                    // was never driven for this node before WaitReady ran (a
-                    // driver-ordering bug). Retrying cannot help, so fail
-                    // loudly and immediately rather than spinning to the
-                    // deadline.
+                    if (resp.in_progress())
+                    {
+                        // An earlier WaitReady timed out on this side while
+                        // the node's handshake ran on; it is still running.
+                        // On a slow runner it took longer than one RPC
+                        // timeout (2026-12-10, arm64), and failing here
+                        // reported a missing leader term that was not missing.
+                        bthread_usleep(200 * 1000);  // 200 ms
+                        continue;
+                    }
+                    // A non-failed, final reply with ready=false means
+                    // OnLeaderStart was never driven for this node before
+                    // WaitReady ran (a driver-ordering bug). Retrying cannot
+                    // help, so fail loudly and immediately rather than
+                    // spinning to the deadline.
                     ready_errors[i] =
                         "node " + std::to_string(node.node_id) +
                         " reported not-ready (its native NG has no leader "

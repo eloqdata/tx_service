@@ -28,9 +28,14 @@ message ShutdownResp {}
 // driven OnLeaderStart for every NG and propagated the leader caches via
 // NotifyNewLeaderStart, so the cross-NG RecoverStateCheck handshake inside
 // WaitClusterReady can resolve. Returns ready=false if the node never reached a
-// leader term for its native NG before the call (a bring-up bug).
+// leader term for its native NG before the call (a bring-up bug), or
+// ready=false with in_progress=true while the handshake an earlier call started
+// is still running (that call's RPC timed out; ask again).
 message WaitReadyReq {}
-message WaitReadyResp { bool ready = 1; }
+message WaitReadyResp {
+  bool ready = 1;
+  bool in_progress = 2;
+}
 
 service WorkloadService {
   rpc BeginTx(BeginTxReq) returns (BeginTxResp);
