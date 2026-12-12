@@ -21,6 +21,11 @@
  */
 #pragma once
 
+#include <butil/iobuf.h>
+#include <butil/logging.h>
+
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -29,6 +34,134 @@
 
 namespace txlog
 {
+/**
+ * @brief First byte of a WriteLogBundle attachment, which the log group's
+ * leader proposes as is, so also of the bundle's raft entry.
+ *
+ * Every other raft entry is a serialized, non-empty LogRequest, whose first
+ * byte is a protobuf field tag, (field number << 3) | wire type, with field
+ * numbers from 1: never 0.
+ */
+inline constexpr char kWriteLogBundleEntryMarker = '\0';
+
+/**
+ * @brief Appends the head of a WriteLogBundle attachment: the marker, then the
+ * record count as a protobuf varint32. The records follow it, each a varint32
+ * byte length and a serialized LogRequest (protobuf's delimited format).
+ *
+ * @param[in,out] attachment The attachment, still empty.
+ * @param record_count Number of records that will follow.
+ */
+inline void AppendWriteLogBundleHead(butil::IOBuf *attachment,
+                                     uint32_t record_count)
+{
+    char head[6];  // the marker and at most five varint bytes
+    size_t len = 0;
+    head[len++] = kWriteLogBundleEntryMarker;
+    while (record_count >= 0x80)
+    {
+        head[len++] = static_cast<char>((record_count & 0x7f) | 0x80);
+        record_count >>= 7;
+    }
+    head[len++] = static_cast<char>(record_count);
+    attachment->append(head, len);
+}
+
+/**
+ * @brief Cuts a protobuf varint32 off the front of a buffer.
+ * @param[in,out] buf The buffer; loses the varint's bytes.
+ * @param[out] value The decoded value.
+ * @return false if buf does not start with a complete varint of at most five
+ * bytes.
+ */
+inline bool CutVarint32(butil::IOBuf *buf, uint32_t *value)
+{
+    uint32_t result = 0;
+    for (int shift = 0; shift < 35; shift += 7)
+    {
+        char byte = 0;
+        if (!buf->cut1(&byte))
+        {
+            return false;
+        }
+        result |= static_cast<uint32_t>(byte & 0x7f) << shift;
+        if ((byte & 0x80) == 0)
+        {
+            *value = result;
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief Cuts the next length-delimited record (a varint32 byte length, then
+ * that many bytes) off the front of a bundle.
+ *
+ * Works on the IOBuf directly instead of a CodedInputStream over
+ * IOBufAsZeroCopyInputStream: butil's IOBufAsZeroCopyInputStream::Skip
+ * reports failure when a skip ends exactly at the end of the buffer's last
+ * block, which made a bundle's last record look truncated.
+ *
+ * @param[in,out] buf The rest of the bundle; loses the record.
+ * @param[out] record Receives the record's bytes (shared blocks, no copy).
+ * @return false if buf does not start with a complete record.
+ */
+inline bool CutDelimitedRecord(butil::IOBuf *buf, butil::IOBuf *record)
+{
+    uint32_t size = 0;
+    return CutVarint32(buf, &size) && buf->cutn(record, size) == size;
+}
+
+/**
+ * @brief Cuts the head (marker and record count) off a WriteLogBundle
+ * attachment or raft entry.
+ *
+ * @param[in,out] buf The attachment; loses the head, keeps the records.
+ * @param[out] record_count The record count the head declares.
+ * @return false if buf does not start with the marker and a complete varint.
+ */
+inline bool CutWriteLogBundleHead(butil::IOBuf *buf, uint32_t *record_count)
+{
+    char marker = 1;
+    return buf->cut1(&marker) && marker == kWriteLogBundleEntryMarker &&
+           CutVarint32(buf, record_count);
+}
+
+/**
+ * @brief Checks a WriteLogBundle attachment: the head, then exactly the
+ * declared number of complete records and nothing after them.
+ *
+ * The leader proposes the attachment unchanged as a raft entry, so this check
+ * is what keeps anything but a bundle from being replicated: an attachment
+ * without the marker would be applied as whatever LogRequest it parses as.
+ * Walking the lengths shares blocks and parses no record.
+ *
+ * @param attachment The attachment as received.
+ * @param[out] record_count The declared record count, when the head is valid.
+ * @return true if the attachment is a well-formed bundle.
+ */
+inline bool CheckWriteLogBundle(const butil::IOBuf &attachment,
+                                uint32_t *record_count)
+{
+    butil::IOBuf rest = attachment;  // shares the blocks
+    *record_count = 0;
+    if (!CutWriteLogBundleHead(&rest, record_count))
+    {
+        return false;
+    }
+    butil::IOBuf record;
+    for (uint32_t i = 0; i < *record_count; ++i)
+    {
+        if (!CutDelimitedRecord(&rest, &record))
+        {
+            return false;
+        }
+        record.clear();
+    }
+    return rest.empty();
+}
+
 class LogUtil
 {
 public:

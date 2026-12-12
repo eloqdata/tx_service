@@ -287,6 +287,27 @@ message WriteLogRequest {
   uint32 log_group_id = 8;
 }
 
+// Data-log WriteLogRequests that one compute node bundles into a single
+// WriteLogBundle RPC; the log group replicates the bundle as one raft entry.
+// The records travel in the RPC's request attachment, not in this message,
+// and the attachment is the raft entry the leader proposes: a 0 byte (no
+// serialized LogRequest starts with one), the record count as a varint32,
+// then the records, each a varint32 byte length followed by a serialized
+// LogRequest whose write_log_request carries a data_log (protobuf's
+// SerializeDelimitedToZeroCopyStream format). See AppendWriteLogBundleHead and
+// CheckWriteLogBundle in log_util.h. Keeping them out of the message lets the
+// log service hand the bytes to raft without parsing or copying them.
+message WriteLogBundleRequest {
+  uint32 log_group_id = 1;
+}
+
+// Outcome of each record of a WriteLogBundleRequest, in attachment order. Set
+// when the bundle was applied (response_status Success); a record's outcome is
+// what a WriteLog of that record alone would have returned.
+message WriteLogBundleResponse {
+  repeated LogResponse.ResponseStatus record_status = 1;
+}
+
 message LeaderInfo {
   int64 term = 1;
   bytes ip = 2;
@@ -375,6 +396,7 @@ message LogRequest {
     PostSnapshotRequest post_snapshot_request = 4 ;
     CheckClusterScaleStatusRequest check_scale_status_request = 5;
     RemoveCcNodeGroupRequest remove_cc_node_group_request = 6;
+    WriteLogBundleRequest write_log_bundle_request = 7;
   }
 }
 
@@ -393,6 +415,7 @@ message LogResponse {
     ReplayLogResponse replay_log_response = 3;
     UpdateCheckpointTsResponse update_ckpt_ts_response = 4;
     CheckClusterScaleStatusResponse check_scale_status_response = 5;
+    WriteLogBundleResponse write_log_bundle_response = 6;
   }
 }
 
@@ -592,6 +615,9 @@ message CdcScanResponse {
 
 service LogService {
   rpc WriteLog(LogRequest) returns (LogResponse);
+  // Appends a bundle of data logs (write_log_bundle_request; the records are in
+  // the request attachment). Answers write_log_bundle_response.
+  rpc WriteLogBundle(LogRequest) returns (LogResponse);
   rpc ReplayLog(LogRequest) returns (LogResponse);
   rpc UpdateCheckpointTs(LogRequest) returns (LogResponse);
   rpc RemoveCcNodeGroup(LogRequest) returns (LogResponse);

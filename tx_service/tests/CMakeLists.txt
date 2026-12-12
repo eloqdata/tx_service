@@ -85,6 +85,9 @@ set(CATCH_MAIN_TESTS
     CkptLockRegistry-Test
     ClusterGate-Test
     LogAgentCdc-Test
+    LogAgentBundle-Test
+    Rcu-Test
+    RcuReclaim-Test
 )
 
 if(WITH_DATA_STORE STREQUAL "ELOQDSS_ROCKSDB" OR
@@ -130,6 +133,13 @@ foreach(name ${OWN_MAIN_TESTS})
     add_substrate_test(${name} Catch2::Catch2)
 endforeach()
 
+# RCU chooses once per process how readers and writers order their accesses;
+# run its cases again on the path used where the kernel has no membarrier().
+add_test(NAME Rcu-Test-reader-barrier COMMAND Rcu-Test)
+set_tests_properties(Rcu-Test-reader-barrier PROPERTIES
+    ENVIRONMENT "ELOQ_RCU_MEMBARRIER=0"
+    LABELS "Rcu-Test")
+
 # Standalone component regression: real scan export/heap release on a TestNode.
 # A timeout bounds a regression in the source-shard completion handshake.
 add_executable(RangeScanMemory-Test ${TESTS_DIR}/RangeScanMemory-Test.cpp)
@@ -144,7 +154,7 @@ set_tests_properties(RangeScanMemory-Test PROPERTIES
 # Their sources live beside the log service they test; they need only the
 # logservice library, not the tx-service harness.
 set(LOG_SERVICE_TESTS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../eloq_log_service/test)
-foreach(name CdcScan-Test CdcLongPoll-Test LogStateSchemaOp-Test
+foreach(name CdcScan-Test CdcLongPoll-Test LogStateSchemaOp-Test LogBundleFraming-Test
              LogStateClusterGate-Test)
     add_executable(${name} ${LOG_SERVICE_TESTS_DIR}/${name}.cpp)
     target_link_libraries(${name} PRIVATE logservice Catch2::Catch2WithMain)
