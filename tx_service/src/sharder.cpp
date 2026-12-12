@@ -682,8 +682,7 @@ int64_t Sharder::FetchLeaderTerm(uint32_t ng_id, uint32_t node_id)
 {
     if (node_id == node_id_)
     {
-        const int64_t leader_term = LeaderTerm(ng_id);
-        return leader_term > 0 ? leader_term : CandidateLeaderTerm(ng_id);
+        return LeaderTerms(ng_id).LeadershipTerm();
     }
     std::shared_ptr<brpc::Channel> channel = GetCcNodeServiceChannel(node_id);
     if (channel == nullptr)

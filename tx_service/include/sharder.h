@@ -158,6 +158,54 @@ struct ClusterConfig
 };
 
 /**
+ * @brief The leader term and the candidate leader term of a cc node group on
+ * this node, read together by Sharder::LeaderTerms().
+ */
+struct NodeGroupTerms
+{
+    /**
+     * @brief Whether this node is replaying the node group's log and does not
+     * lead the group yet.
+     *
+     * @return true if the candidate leader term is set and the leader term is
+     * not.
+     */
+    bool Replaying() const
+    {
+        return leader_ < 0 && candidate_ > 0;
+    }
+
+    /**
+     * @brief The leader term if this node leads the node group; otherwise the
+     * candidate leader term if this node is still replaying the group's log.
+     *
+     * The candidate leader term and the leader term are one term at two
+     * stages: a node elected in term T publishes T as its candidate leader
+     * term while it replays the group's log, and publishes the same T as its
+     * leader term when replay finishes (CcNode::FinishLogGroupReplay()).
+     *
+     * @return The leader term if it is positive, else the candidate leader
+     * term; negative if this node neither leads the group nor replays its
+     * log.
+     */
+    int64_t LeadershipTerm() const
+    {
+        return leader_ > 0 ? leader_ : candidate_;
+    }
+
+    /**
+     * The term in which this node leads the node group; negative if it does
+     * not.
+     */
+    int64_t leader_{-1};
+    /**
+     * The term in which this node is replaying the node group's log before it
+     * leads the group; negative if it is not.
+     */
+    int64_t candidate_{-1};
+};
+
+/**
  * Sharder is the collection of services supplied by TxService, which includes:
  * 1. cc_stream rpc service, which transfers CcRequests between different
  * TxService nodes.
@@ -347,6 +395,66 @@ public:
     int64_t LeaderTerm(uint32_t ng_id) const;
 
     int64_t CandidateLeaderTerm(uint32_t ng_id) const;
+
+    /**
+     * @brief Reads the leader term and the candidate leader term of a cc node
+     * group on this node as one consistent pair.
+     *
+     * The two terms are separate atomics. When log replay finishes, the cc
+     * node publishes the leader term and only then clears the candidate
+     * leader term (CcNode::FinishLogGroupReplay()). This function loads the
+     * candidate leader term first and the leader term second, the reverse of
+     * that order, so the pair it returns never shows both terms unset while
+     * the node passes from candidate leader to leader. Code that looks at
+     * both terms must call this function: LeaderTerm() followed by
+     * CandidateLeaderTerm() can load the leader term before it is set and
+     * the candidate leader term after it is cleared, and conclude that the
+     * node is neither leader nor candidate leader.
+     *
+     * @param ng_id The cc node group ID.
+     * @return The two terms; both negative before the cc nodes are
+     * initialized.
+     */
+    NodeGroupTerms LeaderTerms(uint32_t ng_id) const
+    {
+        return LeaderTerms(ng_id, [] {});
+    }
+
+    /**
+     * @brief LeaderTerms(ng_id), calling a function between the two loads.
+     *
+     * For tests: the function can change the terms at the one point where
+     * the order of the loads matters, for example promote the candidate
+     * leader the way CcNode::FinishLogGroupReplay() does.
+     *
+     * @param ng_id The cc node group ID.
+     * @param between_loads Called after the candidate leader term is loaded
+     * and before the leader term is loaded.
+     * @return The two terms; both negative before the cc nodes are
+     * initialized, in which case between_loads is not called.
+     */
+    template <typename BetweenLoads>
+    NodeGroupTerms LeaderTerms(uint32_t ng_id,
+                               BetweenLoads &&between_loads) const
+    {
+        NodeGroupTerms terms;
+        if (!cc_nodes_init_.load(std::memory_order_acquire))
+        {
+            return terms;
+        }
+
+        // The candidate leader term first: when replay finishes, the cc node
+        // stores the leader term and then clears the candidate leader term. A
+        // load that sees the candidate leader term cleared is therefore
+        // followed by a load that sees the leader term set. In the opposite
+        // order, both loads can miss the term the node holds.
+        terms.candidate_ =
+            candidate_leader_term_cache_[ng_id].load(std::memory_order_acquire);
+        between_loads();
+        terms.leader_ =
+            leader_term_cache_[ng_id].load(std::memory_order_acquire);
+        return terms;
+    }
 
     /**
      * @brief Updates the leader cache of all cc node groups.
@@ -852,7 +960,29 @@ private:
      */
     int64_t ng_leader_term_cache_[1000];
 
+    /**
+     * @brief Per node group, the term in which this node serves the group: set
+     * when replay of every log group has finished
+     * (CcNode::FinishLogGroupReplay()), or at once when the node runs without
+     * a log service; -1 when this node does not serve the group.
+     *
+     * This node's own state, unlike ng_leader_term_cache_, which records the
+     * leader of every node group as this node knows it. Requests of ordinary
+     * transactions are fenced by this term, so they cannot see a group whose
+     * replay is still running.
+     */
     std::atomic<int64_t> leader_term_cache_[1000];
+    /**
+     * @brief Per node group, the term in which this node has been elected
+     * leader of the group and is replaying its log: set at leader start,
+     * cleared (-1) once the leader term is set, or on stepdown.
+     *
+     * It holds the same term that leader_term_cache_ takes when replay
+     * finishes; the two mark the stages of one leadership. Log replay and the
+     * requests of recovered transactions are fenced by this term, since they
+     * run before the group may serve. Code that needs both terms reads them
+     * through LeaderTerms(), which loads this one first.
+     */
     std::atomic<int64_t> candidate_leader_term_cache_[1000];
 
     // The term that standby is subscribed to. Only used on standby node.
