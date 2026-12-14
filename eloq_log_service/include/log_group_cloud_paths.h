@@ -428,7 +428,7 @@ inline std::string CheckCloudLocations(
  * @brief Picks the object path and archive path of each group a node hosts.
  *
  * Rules, for the location (OSS URL if set, else object path) and the archive
- * path alike:
+ * path alike (entries are trimmed of surrounding blanks and used trimmed):
  * - one entry: every hosted group uses it, which is valid only when the node
  *   hosts one group (an empty archive path disables archiving and may be
  *   shared);
@@ -569,12 +569,11 @@ inline std::string ResolveGroupCloudPaths(
                    std::to_string(start_log_group_id);
         }
         const uint32_t idx = group_id - start_log_group_id;
-        // A single entry is passed on exactly as configured.
+        // Every entry is passed on as validated, without surrounding blanks;
+        // a single entry is the list's only one.
         GroupCloudPaths group_paths;
-        group_paths.location =
-            per_group_locations ? location_list[idx] : locations;
-        group_paths.archive_path =
-            per_group_archives ? archive_list[idx] : archive_paths;
+        group_paths.location = location_list[per_group_locations ? idx : 0];
+        group_paths.archive_path = archive_list[per_group_archives ? idx : 0];
         paths->try_emplace(group_id, std::move(group_paths));
     }
     return "";

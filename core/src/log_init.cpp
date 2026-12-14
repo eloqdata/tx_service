@@ -443,6 +443,17 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
                 txlog_rocksdb_cloud_config.log_purger_starting_second_ =
                     log_purger_tm.tm_sec;
             }
+            // A single OSS URL is used without surrounding blanks, as each
+            // entry of a list is (SplitCloudPathList), so that the URL parsed
+            // here is the one each log group opens.
+            if (txlog_rocksdb_cloud_config.oss_url_.find(',') ==
+                std::string::npos)
+            {
+                txlog_rocksdb_cloud_config.oss_url_ =
+                    txlog::SplitCloudPathList(
+                        txlog_rocksdb_cloud_config.oss_url_)
+                        .front();
+            }
             // Parse OSS URL if provided (takes precedence over legacy config)
             if (txlog_rocksdb_cloud_config.oss_url_.find(',') !=
                 std::string::npos)

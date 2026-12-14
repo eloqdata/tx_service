@@ -96,6 +96,12 @@ TEST_CASE("A node hosting one group keeps its single path as configured",
     REQUIRE(Resolve("", "bucket_archives", 7, 1, {7}, &paths).empty());
     CHECK(paths.at(7).location.empty());
     CHECK(paths.at(7).archive_path == "bucket_archives");
+
+    // A single entry is used as validated: without surrounding blanks, so a
+    // URL the check accepts is the URL the log state parses.
+    REQUIRE(Resolve(" s3://logs/p ", " a ", 0, 1, {0}, &paths, true).empty());
+    CHECK(paths.at(0).location == "s3://logs/p");
+    CHECK(paths.at(0).archive_path == "a");
 }
 
 TEST_CASE("A node hosting several groups needs one path per group",
