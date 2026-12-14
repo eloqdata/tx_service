@@ -62,8 +62,10 @@ archive path, as an attached server's DB at the bucket root does). Locations are
 compared by where they put objects, not by spelling: the endpoint, the bucket,
 and the object path without redundant slashes (`a//b`, `/a/` and `a/b`, `a` name
 the same objects); the URL scheme does not count, as a build has one cloud
-backend (`s3://b/p` and `gs://b/p` are the same). A group's archive path lives
-in its location's bucket. `AddLogReplicas` resolves these paths
+backend (`s3://b/p` and `gs://b/p` are the same); an http(s) endpoint counts by
+host and port, its scheme's default port being the same as none, and only in S3
+builds, as the GCS backend ignores it. A group's archive path lives in its
+location's bucket. `AddLogReplicas` resolves these paths
 (`log_group_cloud_paths.h`) before it registers any group and refuses the
 configuration otherwise, so the server does not start. A standalone log server
 takes these and its other settings from launch_sv's flags and config file, or,

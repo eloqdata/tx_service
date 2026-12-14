@@ -51,6 +51,8 @@ using txlog::ResolveGroupCloudPaths;
  * @param hosted Groups with a replica on the node.
  * @param[out] paths Receives the resolved paths.
  * @param urls Whether locations are OSS URLs.
+ * @param uses_endpoint Whether the backend uses an http(s) endpoint (S3
+ * does, GCS does not).
  * @return The error message; empty on success.
  */
 std::string Resolve(const std::string &locations,
@@ -59,10 +61,17 @@ std::string Resolve(const std::string &locations,
                     uint32_t group_count,
                     const std::vector<uint32_t> &hosted,
                     std::unordered_map<uint32_t, GroupCloudPaths> *paths,
-                    bool urls = false)
+                    bool urls = false,
+                    bool uses_endpoint = true)
 {
-    return ResolveGroupCloudPaths(
-        locations, urls, archives, start, group_count, hosted, paths);
+    return ResolveGroupCloudPaths(locations,
+                                  urls,
+                                  archives,
+                                  start,
+                                  group_count,
+                                  hosted,
+                                  paths,
+                                  uses_endpoint);
 }
 }  // namespace
 
@@ -263,4 +272,26 @@ TEST_CASE("Live and archive locations cannot touch each other's objects",
                   &paths)
               .empty());
     CHECK(Resolve("p0,p1", "", 0, 2, {0, 1}, &paths).empty());
+}
+
+TEST_CASE("Endpoints compare as the backend uses them", "[log-cloud-paths]")
+{
+    std::unordered_map<uint32_t, GroupCloudPaths> paths;
+    auto s3 = [&](const std::string &locations)
+    { return Resolve(locations, "a0,a1", 0, 2, {0, 1}, &paths, true, true); };
+    auto gcs = [&](const std::string &locations)
+    { return Resolve(locations, "a0,a1", 0, 2, {0, 1}, &paths, true, false); };
+
+    // The S3 backend sends requests to the endpoint; the scheme's default
+    // port is the same as none.
+    CHECK(!s3("https://store.example/logs/p,https://store.example:443/logs/p")
+               .empty());
+    CHECK(!s3("http://h/logs/p,http://h:80/logs/p").empty());
+    CHECK(s3("http://h:9000/logs/p,http://h:9001/logs/p").empty());
+    CHECK(s3("https://a.example/logs/p,https://b.example/logs/p").empty());
+
+    // The GCS backend ignores the endpoint: only the bucket and path count.
+    CHECK(!gcs("gs://logs/p,https://storage.googleapis.com/logs/p").empty());
+    CHECK(!gcs("https://a.example/logs/p,https://b.example/logs/p").empty());
+    CHECK(gcs("gs://logs/p,https://storage.googleapis.com/logs/q").empty());
 }

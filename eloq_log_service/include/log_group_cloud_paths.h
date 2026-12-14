@@ -266,21 +266,40 @@ struct CloudLocation
 };
 
 /**
+ * @brief Whether this build's cloud backend uses an http(s) OSS URL's
+ * endpoint.
+ *
+ * The S3 backend sends requests to it; the GCS backend ignores it and always
+ * uses Google Cloud Storage, so there an endpoint does not tell two locations
+ * apart.
+ */
+#if defined(LOG_STATE_TYPE_RKDB_GCS)
+inline constexpr bool kCloudBackendUsesEndpoint = false;
+#else
+inline constexpr bool kCloudBackendUsesEndpoint = true;
+#endif
+
+/**
  * @brief Resolves an object path or OSS URL to where it puts objects.
  *
- * An OSS URL names its bucket and, for http(s), its endpoint (host and port,
- * whose case does not matter). s3:// and gs:// both use the default endpoint
- * of the build's one cloud backend, so their scheme does not tell two of them
- * apart: s3://b/p and gs://b/p are the same objects.
+ * An OSS URL names its bucket and, for http(s), its endpoint: host and port,
+ * case-blind, with the scheme's default port (80 for http, 443 for https)
+ * the same as none. s3:// and gs:// both use the default endpoint of the
+ * build's one cloud backend, so their scheme does not tell two of them apart:
+ * s3://b/p and gs://b/p are the same objects.
  *
  * @param entry An object path, or an OSS URL when is_url.
  * @param is_url Whether entry is an OSS URL.
  * @param[out] location Receives where it puts objects.
+ * @param uses_endpoint Whether the backend uses an http(s) endpoint
+ * (kCloudBackendUsesEndpoint); without it the endpoint is ignored.
  * @return An error for an invalid OSS URL; empty on success.
  */
-inline std::string ResolveCloudLocation(const std::string &entry,
-                                        bool is_url,
-                                        CloudLocation *location)
+inline std::string ResolveCloudLocation(
+    const std::string &entry,
+    bool is_url,
+    CloudLocation *location,
+    bool uses_endpoint = kCloudBackendUsesEndpoint)
 {
     if (!is_url)
     {
@@ -295,9 +314,18 @@ inline std::string ResolveCloudLocation(const std::string &entry,
     }
     std::string endpoint;
     const size_t scheme_end = url.endpoint_url.find("://");
-    if (scheme_end != std::string::npos)
+    if (uses_endpoint && scheme_end != std::string::npos)
     {
         endpoint = to_lower_copy(url.endpoint_url.substr(scheme_end + 3));
+        const std::string default_port =
+            url.protocol == "https" ? ":443" : ":80";
+        if (endpoint.size() > default_port.size() &&
+            endpoint.compare(endpoint.size() - default_port.size(),
+                             default_port.size(),
+                             default_port) == 0)
+        {
+            endpoint.resize(endpoint.size() - default_port.size());
+        }
     }
     location->store = endpoint + "/" + url.bucket_name;
     location->path = NormalizeObjectPath(url.object_path);
@@ -419,6 +447,8 @@ inline std::string CheckCloudLocations(
  * @param group_count Number of log groups in the deployment.
  * @param hosted_group_ids The groups with a replica on this node.
  * @param[out] paths Receives the paths of each hosted group.
+ * @param uses_endpoint Whether the backend uses an http(s) endpoint
+ * (kCloudBackendUsesEndpoint).
  * @return An error message; empty on success.
  */
 inline std::string ResolveGroupCloudPaths(
@@ -428,7 +458,8 @@ inline std::string ResolveGroupCloudPaths(
     uint32_t start_log_group_id,
     uint32_t group_count,
     const std::vector<uint32_t> &hosted_group_ids,
-    std::unordered_map<uint32_t, GroupCloudPaths> *paths)
+    std::unordered_map<uint32_t, GroupCloudPaths> *paths,
+    bool uses_endpoint = kCloudBackendUsesEndpoint)
 {
     paths->clear();
     const std::vector<std::string> location_list =
@@ -490,8 +521,10 @@ inline std::string ResolveGroupCloudPaths(
         {
             return "the object path (or OSS URL) list has an empty entry";
         }
-        std::string err = ResolveCloudLocation(
-            location_list[i], locations_are_urls, &location_ids[i]);
+        std::string err = ResolveCloudLocation(location_list[i],
+                                               locations_are_urls,
+                                               &location_ids[i],
+                                               uses_endpoint);
         if (!err.empty())
         {
             return "the OSS URL " + err;
