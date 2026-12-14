@@ -11,10 +11,14 @@
  * A single path stays valid for a node that hosts one group, which is every
  * deployment that works today.
  *
+ * Two entries name the same objects when they resolve to the same endpoint,
+ * bucket and object path, however they are spelled (CloudLocation).
+ *
  * Kept free of RocksDB headers so the rules can be tested in every build.
  */
 #pragma once
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <string>
@@ -92,86 +96,261 @@ inline std::string DefaultArchivePaths(const std::string &object_paths)
     return defaults;
 }
 
-/**
- * @brief The form two entries naming the same location share.
- *
- * Trailing slashes are dropped. In an OSS URL the scheme is case-blind
- * (ParseS3Url lowercases it), and so is an http(s) URL's host and port, so
- * those are lowercased; the bucket and object path are compared as written,
- * as object stores compare them.
- *
- * @param entry An object path or OSS URL.
- * @return Its comparable form.
- */
-inline std::string CloudLocationIdentity(const std::string &entry)
+/** @brief The parts of an OSS URL (ParseS3Url). */
+struct S3UrlComponents
 {
-    size_t len = entry.size();
-    while (len > 0 && entry[len - 1] == '/')
+    std::string protocol;  // "s3", "gs", "http", "https"
+    std::string bucket_name;
+    std::string object_path;
+    std::string endpoint_url;  // derived from http/https URLs
+    bool is_valid{false};
+    std::string error_message;
+};
+
+/**
+ * @brief Lower-cases a string.
+ * @param s The string.
+ * @return It in lower case.
+ */
+inline std::string to_lower_copy(std::string s)
+{
+    std::transform(s.begin(),
+                   s.end(),
+                   s.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    return s;
+}
+
+// Parse OSS URL in format:
+//   s3://{bucket_name}/{object_path}
+//   gs://{bucket_name}/{object_path}
+//   http://{host}:{port}/{bucket_name}/{object_path}
+//   https://{host}:{port}/{bucket_name}/{object_path}
+// Examples:
+//   s3://my-bucket/my-path
+//   gs://my-bucket/my-path
+//   http://localhost:9000/my-bucket/my-path
+//   https://s3.amazonaws.com/my-bucket/my-path
+inline S3UrlComponents ParseS3Url(const std::string &s3_url)
+{
+    S3UrlComponents result;
+
+    if (s3_url.empty())
     {
-        --len;
+        result.error_message = "OSS URL is empty";
+        return result;
     }
-    std::string identity(entry, 0, len);
-    const size_t scheme_end = identity.find("://");
-    if (scheme_end == std::string::npos)
+
+    // Find protocol separator
+    size_t protocol_end = s3_url.find("://");
+    if (protocol_end == std::string::npos)
     {
-        return identity;
+        result.error_message =
+            "Invalid OSS URL format: missing '://' separator";
+        return result;
     }
-    size_t case_blind_end = scheme_end;
-    std::string scheme(identity, 0, scheme_end);
-    for (char &c : scheme)
+
+    result.protocol = to_lower_copy(s3_url.substr(0, protocol_end));
+
+    // Validate protocol
+    if (result.protocol != "s3" && result.protocol != "gs" &&
+        result.protocol != "http" && result.protocol != "https")
     {
-        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        result.error_message = "Invalid protocol '" + result.protocol +
+                               "'. Must be one of: s3, gs, http, https";
+        return result;
     }
-    if (scheme == "http" || scheme == "https")
+
+    // Extract the part after protocol
+    size_t path_start = protocol_end + 3;  // Skip "://"
+    if (path_start >= s3_url.length())
     {
-        const size_t host_end = identity.find('/', scheme_end + 3);
-        case_blind_end =
-            host_end == std::string::npos ? identity.size() : host_end;
+        result.error_message =
+            "Invalid OSS URL format: no content after protocol";
+        return result;
     }
-    for (size_t i = 0; i < case_blind_end; ++i)
+
+    std::string remaining = s3_url.substr(path_start);
+
+    // For http/https, extract the endpoint (host:port) and then the bucket/path
+    // Format: http(s)://{host}:{port}/{bucket_name}/{object_path}
+    if (result.protocol == "http" || result.protocol == "https")
     {
-        identity[i] = static_cast<char>(
-            std::tolower(static_cast<unsigned char>(identity[i])));
+        // Find the first slash after the host:port
+        size_t first_slash = remaining.find('/');
+        if (first_slash == std::string::npos)
+        {
+            result.error_message =
+                "Invalid OSS URL format: missing bucket and object path";
+            return result;
+        }
+
+        // Store the full endpoint URL including protocol
+        result.endpoint_url =
+            result.protocol + "://" + remaining.substr(0, first_slash);
+        remaining = remaining.substr(first_slash + 1);
     }
-    return identity;
+
+    // Now extract bucket_name and object_path from remaining
+    // Format: {bucket_name}/{object_path}
+    size_t first_slash = remaining.find('/');
+    if (first_slash == std::string::npos)
+    {
+        result.error_message =
+            "Invalid OSS URL format: missing object path (format: "
+            "{bucket_name}/{object_path})";
+        return result;
+    }
+
+    result.bucket_name = remaining.substr(0, first_slash);
+    result.object_path = remaining.substr(first_slash + 1);
+
+    if (result.bucket_name.empty())
+    {
+        result.error_message = "Bucket name cannot be empty";
+        return result;
+    }
+
+    if (result.object_path.empty())
+    {
+        result.error_message = "Object path cannot be empty";
+        return result;
+    }
+
+    result.is_valid = true;
+    return result;
 }
 
 /**
- * @brief Checks that no entry of a path list equals or contains another.
+ * @brief An object path without the slashes that change nothing.
  *
- * Object-store listings are recursive, so a DB at "p" would list, and could
- * purge, the objects of a DB stored under "p/x"; the paths must be siblings.
- * Entries are compared in their CloudLocationIdentity form.
+ * Object stores and their SDKs read "a//b" as "a/b" and drop leading and
+ * trailing slashes, so "/a/", "a" and "a//" name the same objects.
  *
- * @param entries The paths, one per group.
+ * @param path An object path as configured.
+ * @return The path with runs of slashes collapsed and no leading or trailing
+ * slash; empty for the bucket's root.
+ */
+inline std::string NormalizeObjectPath(const std::string &path)
+{
+    std::string normal;
+    for (char c : path)
+    {
+        if (c == '/' && (normal.empty() || normal.back() == '/'))
+        {
+            continue;
+        }
+        normal.push_back(c);
+    }
+    if (!normal.empty() && normal.back() == '/')
+    {
+        normal.pop_back();
+    }
+    return normal;
+}
+
+/**
+ * @brief Where an object path or OSS URL puts a log group's objects.
+ *
+ * The log state stores a group's DB at an endpoint, in a bucket, under an
+ * object path; two entries that agree on all three name the same objects.
+ */
+struct CloudLocation
+{
+    /**
+     * The endpoint and bucket. Empty for an object path, which lives in the
+     * bucket the bucket settings name, the same for every group.
+     */
+    std::string store;
+    std::string path;  ///< NormalizeObjectPath form; empty is the root.
+};
+
+/**
+ * @brief Resolves an object path or OSS URL to where it puts objects.
+ *
+ * An OSS URL names its bucket and, for http(s), its endpoint (host and port,
+ * whose case does not matter). s3:// and gs:// both use the default endpoint
+ * of the build's one cloud backend, so their scheme does not tell two of them
+ * apart: s3://b/p and gs://b/p are the same objects.
+ *
+ * @param entry An object path, or an OSS URL when is_url.
+ * @param is_url Whether entry is an OSS URL.
+ * @param[out] location Receives where it puts objects.
+ * @return An error for an invalid OSS URL; empty on success.
+ */
+inline std::string ResolveCloudLocation(const std::string &entry,
+                                        bool is_url,
+                                        CloudLocation *location)
+{
+    if (!is_url)
+    {
+        location->store.clear();
+        location->path = NormalizeObjectPath(entry);
+        return "";
+    }
+    const S3UrlComponents url = ParseS3Url(entry);
+    if (!url.is_valid)
+    {
+        return "\"" + entry + "\": " + url.error_message;
+    }
+    std::string endpoint;
+    const size_t scheme_end = url.endpoint_url.find("://");
+    if (scheme_end != std::string::npos)
+    {
+        endpoint = to_lower_copy(url.endpoint_url.substr(scheme_end + 3));
+    }
+    location->store = endpoint + "/" + url.bucket_name;
+    location->path = NormalizeObjectPath(url.object_path);
+    return "";
+}
+
+/**
+ * @brief Whether two locations share objects: the same endpoint and bucket,
+ * and one path equal to or inside the other (the root holds every path).
+ *
+ * @param a One location.
+ * @param b The other.
+ * @return true if a DB at one would list, and could purge, the other's
+ * objects; object-store listings are recursive.
+ */
+inline bool CloudLocationsOverlap(const CloudLocation &a,
+                                  const CloudLocation &b)
+{
+    if (a.store != b.store)
+    {
+        return false;
+    }
+    auto holds = [](const std::string &outer, const std::string &inner)
+    {
+        return outer.empty() || inner == outer ||
+               inner.compare(0, outer.size() + 1, outer + "/") == 0;
+    };
+    return holds(a.path, b.path) || holds(b.path, a.path);
+}
+
+/**
+ * @brief Checks that no two groups' locations share objects.
+ *
+ * @param entries The entries as configured, one per group, for the message.
+ * @param locations Where each entry puts objects, in the same order.
  * @param what Name of the setting, for the error message.
- * @return An error message; empty when the paths are distinct siblings.
+ * @return An error message; empty when no two locations overlap.
  */
 inline std::string CheckDisjointCloudPaths(
-    const std::vector<std::string> &entries, const std::string &what)
+    const std::vector<std::string> &entries,
+    const std::vector<CloudLocation> &locations,
+    const std::string &what)
 {
-    std::vector<std::string> trimmed;
-    trimmed.reserve(entries.size());
-    for (const std::string &entry : entries)
+    for (size_t i = 0; i < locations.size(); ++i)
     {
-        trimmed.push_back(CloudLocationIdentity(entry));
-    }
-    for (size_t i = 0; i < trimmed.size(); ++i)
-    {
-        for (size_t j = 0; j < trimmed.size(); ++j)
+        for (size_t j = i + 1; j < locations.size(); ++j)
         {
-            if (i == j)
-            {
-                continue;
-            }
-            if (trimmed[i] == trimmed[j] ||
-                trimmed[j].compare(
-                    0, trimmed[i].size() + 1, trimmed[i] + "/") == 0)
+            if (CloudLocationsOverlap(locations[i], locations[j]))
             {
                 return what + " entries \"" + entries[i] + "\" and \"" +
                        entries[j] +
-                       "\" overlap; every log group needs its own path, and "
-                       "no path may lie inside another";
+                       "\" name the same objects or one lies inside the "
+                       "other; every log group needs its own path";
             }
         }
     }
@@ -187,12 +366,14 @@ inline std::string CheckDisjointCloudPaths(
  *   hosts one group (an empty archive path disables archiving and may be
  *   shared);
  * - a list: it must have one entry per log group of the deployment, entry i
- *   for group start_log_group_id + i, the same list on every node; entries
- *   must be distinct and none may lie inside another.
+ *   for group start_log_group_id + i, the same list on every node; no two
+ *   entries may share objects (CloudLocationsOverlap). A group's archive path
+ *   lives in the bucket of its location.
  * An archive path list goes with a location list: per-group locations with one
  * shared non-empty archive path would mix the groups' archives.
  *
  * @param locations The object path or OSS URL setting: one entry or a list.
+ * @param locations_are_urls Whether locations are OSS URLs.
  * @param archive_paths The archive path setting: one entry or a list.
  * @param start_log_group_id Id of the deployment's first log group.
  * @param group_count Number of log groups in the deployment.
@@ -202,6 +383,7 @@ inline std::string CheckDisjointCloudPaths(
  */
 inline std::string ResolveGroupCloudPaths(
     const std::string &locations,
+    bool locations_are_urls,
     const std::string &archive_paths,
     uint32_t start_log_group_id,
     uint32_t group_count,
@@ -247,17 +429,29 @@ inline std::string ResolveGroupCloudPaths(
                "object path names one location; give one archive path per log "
                "group, or leave it unset for <object path>_archives";
     }
-    if (per_group_locations)
+    // Where each location entry puts objects; a single entry serves every
+    // group's archive path as its bucket.
+    std::vector<CloudLocation> location_ids(location_list.size());
+    for (size_t i = 0; i < location_list.size(); ++i)
     {
-        for (const std::string &entry : location_list)
+        if (per_group_locations && location_list[i].empty())
         {
-            if (entry.empty())
+            return "the object path (or OSS URL) list has an empty entry";
+        }
+        if (per_group_locations || per_group_archives)
+        {
+            std::string err = ResolveCloudLocation(
+                location_list[i], locations_are_urls, &location_ids[i]);
+            if (!err.empty())
             {
-                return "the object path (or OSS URL) list has an empty entry";
+                return "the OSS URL " + err;
             }
         }
-        std::string err =
-            CheckDisjointCloudPaths(location_list, "object path (or OSS URL)");
+    }
+    if (per_group_locations)
+    {
+        std::string err = CheckDisjointCloudPaths(
+            location_list, location_ids, "object path (or OSS URL)");
         if (!err.empty())
         {
             return err;
@@ -265,15 +459,19 @@ inline std::string ResolveGroupCloudPaths(
     }
     if (per_group_archives)
     {
-        for (const std::string &entry : archive_list)
+        std::vector<CloudLocation> archive_ids(archive_list.size());
+        for (size_t i = 0; i < archive_list.size(); ++i)
         {
-            if (entry.empty())
+            if (archive_list[i].empty())
             {
                 return "the archive object path list has an empty entry";
             }
+            archive_ids[i].store =
+                location_ids[per_group_locations ? i : 0].store;
+            archive_ids[i].path = NormalizeObjectPath(archive_list[i]);
         }
-        std::string err =
-            CheckDisjointCloudPaths(archive_list, "archive object path");
+        std::string err = CheckDisjointCloudPaths(
+            archive_list, archive_ids, "archive object path");
         if (!err.empty())
         {
             return err;

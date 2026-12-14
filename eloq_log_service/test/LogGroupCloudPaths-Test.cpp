@@ -50,6 +50,7 @@ using txlog::ResolveGroupCloudPaths;
  * @param group_count Log groups in the deployment.
  * @param hosted Groups with a replica on the node.
  * @param[out] paths Receives the resolved paths.
+ * @param urls Whether locations are OSS URLs.
  * @return The error message; empty on success.
  */
 std::string Resolve(const std::string &locations,
@@ -57,10 +58,11 @@ std::string Resolve(const std::string &locations,
                     uint32_t start,
                     uint32_t group_count,
                     const std::vector<uint32_t> &hosted,
-                    std::unordered_map<uint32_t, GroupCloudPaths> *paths)
+                    std::unordered_map<uint32_t, GroupCloudPaths> *paths,
+                    bool urls = false)
 {
     return ResolveGroupCloudPaths(
-        locations, archives, start, group_count, hosted, paths);
+        locations, urls, archives, start, group_count, hosted, paths);
 }
 }  // namespace
 
@@ -130,8 +132,9 @@ TEST_CASE("A per-group list gives each hosted group its own entry",
     CHECK(paths.at(1).archive_path.empty());
 
     // OSS URLs work the same way.
-    REQUIRE(Resolve("s3://b/txlog0,s3://b/txlog1", "", 0, 2, {0, 1}, &paths)
-                .empty());
+    REQUIRE(
+        Resolve("s3://b/txlog0,s3://b/txlog1", "", 0, 2, {0, 1}, &paths, true)
+            .empty());
     CHECK(paths.at(0).location == "s3://b/txlog0");
     CHECK(paths.at(1).location == "s3://b/txlog1");
 
@@ -166,22 +169,49 @@ TEST_CASE("Malformed per-group lists are refused", "[log-cloud-paths]")
     CHECK(!Resolve("p/,p", "", 0, 2, {0}, &paths).empty());
     CHECK(!Resolve("p,p/g1", "", 0, 2, {0}, &paths).empty());
     CHECK(!Resolve("p0,p1", "a,a/x", 0, 2, {0}, &paths).empty());
-    // OSS URLs naming one location in different case are refused; their
-    // scheme and an http(s) host are case-blind, the bucket and path are not.
-    CHECK(!Resolve("S3://b/p,s3://b/p", "a0,a1", 0, 2, {0}, &paths).empty());
-    CHECK(!Resolve("http://Host:9000/b/p,http://host:9000/b/p/x",
-                   "a0,a1",
-                   0,
-                   2,
-                   {0},
-                   &paths)
+    // Spellings of one path: stores read "a//b" as "a/b" and drop leading and
+    // trailing slashes; the bucket's root holds every path.
+    CHECK(!Resolve("dir/x,dir//x", "", 0, 2, {0}, &paths).empty());
+    CHECK(!Resolve("p,/p", "", 0, 2, {0}, &paths).empty());
+    CHECK(!Resolve("/,x", "", 0, 2, {0}, &paths).empty());
+    CHECK(!Resolve("p0,p1", "a,/a", 0, 2, {0}, &paths).empty());
+
+    // OSS URLs compare by endpoint, bucket and path. The scheme and an
+    // http(s) host are case-blind; s3:// and gs:// both use the build's one
+    // cloud backend; http and https reach the same host.
+    auto url_err =
+        [&](const std::string &locations, const std::string &archives)
+    { return Resolve(locations, archives, 0, 2, {0}, &paths, true); };
+    CHECK(!url_err("S3://b/p,s3://b/p", "a0,a1").empty());
+    CHECK(!url_err("s3://logs/p,gs://logs/p", "a0,a1").empty());
+    CHECK(!url_err("s3://logs//p,s3://logs/p/", "a0,a1").empty());
+    CHECK(!url_err("http://Host:9000/b/p,https://host:9000/b/p/x", "a0,a1")
                .empty());
+    // A group's archive path lives in its location's bucket.
+    CHECK(!url_err("s3://b/p0,s3://b/p1", "a,a").empty());
+    // An invalid URL in a list.
+    CHECK(!url_err("s3://b/p,nope", "a0,a1").empty());
     CHECK(paths.empty());
 
     // Siblings that share a name prefix are fine.
     CHECK(Resolve("p,p_g1", "", 0, 2, {0, 1}, &paths).empty());
-    // Object paths differing only in case are different locations.
-    CHECK(Resolve("s3://b/P,s3://b/p", "a0,a1", 0, 2, {0, 1}, &paths).empty());
+    // Object paths differing only in case are different locations, and so
+    // are other buckets and endpoints; archive paths in different buckets
+    // may be spelled alike.
+    CHECK(Resolve("s3://b/P,s3://b/p", "a0,a1", 0, 2, {0, 1}, &paths, true)
+              .empty());
+    CHECK(Resolve("s3://b1/p,s3://b2/p", "a0,a1", 0, 2, {0, 1}, &paths, true)
+              .empty());
+    CHECK(Resolve("s3://b/p,http://minio:9000/b/p",
+                  "a0,a1",
+                  0,
+                  2,
+                  {0, 1},
+                  &paths,
+                  true)
+              .empty());
+    CHECK(Resolve("s3://b1/p0,s3://b2/p1", "a,a", 0, 2, {0, 1}, &paths, true)
+              .empty());
 
     // A hosted group outside the deployment's id range.
     CHECK(!Resolve("p0,p1", "", 0, 2, {2}, &paths).empty());

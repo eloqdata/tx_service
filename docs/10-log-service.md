@@ -43,24 +43,29 @@ its affected data spans several CC NGs. Consequently, recovery of one CC NG
 must inspect every log group: records relevant to that NG may have been written
 by transactions coordinated elsewhere.
 
-A log server process may host replicas of several log groups. Each group has
-its own raft and log-state directories (`<path>/<group id>`). A RocksDB Cloud
-log state also needs its own object path per group: only a group's leader
-uploads, but the leaders of different groups run at the same time and would
-write different DBs over each other's objects. A process hosting one group
-uses the single configured object path (or OSS URL) and archive path. A process
-hosting several needs a comma-separated list with one entry per log group, in
-group id order and the same on every node; the archive paths follow the same
-shape and default to `<entry>_archives`. Entries must be distinct and none may
-lie inside another, because object-store listings are recursive.
-`AddLogReplicas` resolves these paths (`log_group_cloud_paths.h`) before it
-registers any group and refuses the configuration otherwise, so the server does
-not start. A standalone log server takes these and its other settings from
-launch_sv's flags and config file, or, when the control plane re-attaches it,
-from the config file named in the `AttachLog` request; both read the same
-`[local]`, `[rocksdb]` and `[rocksdb_cloud]` keys (`log_server_settings.h`). An
-attached server keeps its historical defaults, among them a bucket per start
-group id (`<bucket_prefix><start group id>-<bucket_name>`).
+A log server process may host replicas of several log groups. Each group has its
+own raft and log-state directories (`<path>/<group id>`). A RocksDB Cloud log
+state also needs its own object path per group: only a group's leader uploads,
+but the leaders of different groups run at the same time and would write
+different DBs over each other's objects. A process hosting one group uses the
+single configured object path (or OSS URL) and archive path. A process hosting
+several needs a comma-separated list with one entry per log group, in group id
+order and the same on every node; the archive paths follow the same shape and
+default to `<entry>_archives`. No two entries may name the same objects or lie
+inside one another, because object-store listings are recursive. Entries are
+compared by where they put objects, not by spelling: the endpoint, the bucket,
+and the object path without redundant slashes (`a//b`, `/a/` and `a/b`, `a` name
+the same objects); the URL scheme does not count, as a build has one cloud
+backend (`s3://b/p` and `gs://b/p` are the same). A group's archive path lives
+in its location's bucket. `AddLogReplicas` resolves these paths
+(`log_group_cloud_paths.h`) before it registers any group and refuses the
+configuration otherwise, so the server does not start. A standalone log server
+takes these and its other settings from launch_sv's flags and config file, or,
+when the control plane re-attaches it, from the config file named in the
+`AttachLog` request; both read the same `[local]`, `[rocksdb]` and
+`[rocksdb_cloud]` keys (`log_server_settings.h`). An attached server keeps its
+historical defaults, among them a bucket per start group id
+(`<bucket_prefix><start group id>-<bucket_name>`).
 
 ## Write and term fencing
 

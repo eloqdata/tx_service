@@ -147,6 +147,7 @@ public:
         const std::string cloud_err = ResolveGroupCloudPaths(
             by_url ? rocksdb_cloud_config.oss_url_
                    : rocksdb_cloud_config.object_path_,
+            by_url,
             rocksdb_cloud_config.archive_object_path_,
             start_log_group_id,
             static_cast<uint32_t>(log_raft_group_config.first.size()),
