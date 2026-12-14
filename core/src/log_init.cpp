@@ -231,10 +231,10 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
             }
         }
 
-        // Where each node group's tx node would run its log server, for the
-        // log group layout (the preferred leader of group i is the log node
-        // in node group i's tx process) and the log agent's rule. Node group
-        // i's tx node is its native node, node id i.
+        // Each tx node's log address (tx port + 2), indexed by the node group
+        // it leads: tx node i leads node group i (its native node group).
+        // The log group layout prefers tx node i's log server for group i, and
+        // the log agent's rule checks where the leaders run.
         std::vector<std::pair<std::string, uint16_t>> ng_log_addresses;
         for (const auto &[ng_id, members] : network_config_.ng_configs)
         {

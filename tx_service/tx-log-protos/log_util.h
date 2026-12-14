@@ -264,9 +264,9 @@ public:
      * node (the ring layout), so each node leads one group. Each group lists
      * its designated leader first, which makes it the preferred leader
      * (LogInstance::IsPreferLeader). In a tx process, with as many groups as
-     * node groups, group g prefers the log node in node group g's tx process
-     * (TxLogNodes); --txlog_node_zones and --txlog_leader_zone move leaders
-     * into a zone (the tx nodes' zone when no leader zone is named).
+     * tx nodes, group g prefers tx node g's log server (TxLogNodes);
+     * --txlog_node_zones and --txlog_leader_zone move leaders into a zone
+     * (the tx nodes' zone when no leader zone is named).
      *
      * Both the log agent and the log service call this, so the flags decide
      * the layout for both sides of a process at once. An invalid combination

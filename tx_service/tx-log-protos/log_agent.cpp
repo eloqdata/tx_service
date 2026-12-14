@@ -120,13 +120,14 @@ DEFINE_string(
     txlog_leader_zone,
     "",
     "Availability zone the log group leaders should run in; needs "
-    "--txlog_node_zones. Leave it empty when tx nodes run log servers in "
-    "process: the leader zone is then their zone, which they must share. "
-    "Group g is led by the log node in node group g's tx process if that "
-    "node is in the zone and there are as many log groups as node groups, "
-    "else by its start node if in the zone, else by one of its nodes in the "
-    "zone, spreading leaders as evenly as possible; a group with no node in "
-    "the zone keeps its start node. The same on every log and tx node. Do "
+    "--txlog_node_zones. A tx process may leave it empty when tx nodes run "
+    "log servers in process: the leader zone is then their zone, which they "
+    "must share. A standalone log server (launch_sv) cannot derive that "
+    "zone, so give it the leader zone whenever zones are given. Group g is "
+    "led by tx node g's log server if that node is in the zone and there are "
+    "as many log groups as tx nodes, else by its start node if in the zone, "
+    "else by one of its nodes in the zone, spreading leaders as evenly as "
+    "possible; a group with no node in the zone keeps its start node. Do "
     "not combine with the WITH_CLOUD_AZ_INFO prefer_zone/current_zone "
     "settings.");
 

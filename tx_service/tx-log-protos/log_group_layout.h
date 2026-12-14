@@ -30,7 +30,11 @@
  * is exchanged at runtime, so these inputs must be identical on every process
  * of a cluster and must not change after it is created. A standalone log
  * server knows no tx nodes; its own node list (with its start group id)
- * decides its groups and leaders, and must agree with the tx nodes' view.
+ * decides its groups and leaders, and must agree with the tx nodes' view. In
+ * a list that mixes the two it therefore needs the zones and the leader zone
+ * when zones are given, and, with as many log groups as tx nodes, a list in
+ * which tx node g's log node is the start node of group g, so that its step 3
+ * picks the node step 2 picks in a tx process.
  *
  * Group g replicates the R consecutive nodes from its start node, wrapping past
  * the end of the list. With N nodes there are at least ceil(N / R) groups, so
@@ -46,7 +50,7 @@
  * A group's first node is its designated (preferred) leader: braft's election
  * and the log service's leader transfer bring leadership back to it. The
  * candidates of group g are its nodes in the leader zone, or all its nodes
- * without one; tx node g is node group g's tx node. Group g is led by
+ * without one; tx node g is the leader of node group g. Group g is led by
  * 1. its start node, if it has no candidate;
  * 2. else the log node in tx node g's process, if that node is a candidate;
  * 3. else its start node, if that is a candidate not chosen in step 2;
@@ -62,8 +66,8 @@
  * leaders in that zone and their followers in others. When zones are given,
  * the log nodes in tx processes must therefore share one zone, and the leader
  * zone defaults to it. --txlog_leader_zone overrides it (a warning when it
- * differs); a separate log service, with no log node in a tx process, must
- * name it.
+ * differs); a separate log service, with no log node in a tx process, and a
+ * standalone log server in a mixed list must name it.
  *
  * Kept free of brpc, braft and gflags so the rules can be tested on their own.
  */

@@ -79,20 +79,38 @@ tx process, names the zone. A group's candidates are its nodes in the leader
 zone, or all of its nodes without one, and group g is led by:
 
 1. its start node, if it has no candidate;
-2. else the log node in node group g's tx process, if that node is a
-   candidate;
+2. else tx node g's log server, if it is a candidate;
 3. else its start node, if that is a candidate not chosen in step 2;
 4. else the candidate that makes the largest number of groups one node leads
    as small as possible, counting steps 2 and 3 (ties to the lower node).
 
-Step 2 applies only when there are as many log groups as node groups, because
-only then does group g serve node group g (the node group rule below); under the
-hash rule the start node keeps leading, as it always has. Only tx processes know
-where the tx nodes run (`LogUtil::SetNodeGroupLogAddresses`, set by
-`log_init.cpp`); a standalone log server derives its groups and leaders from its
-own node list and start group id, which must agree with the tx nodes' view.
-These flags are set identically on every log and tx node when the cluster is
-created. The older `WITH_CLOUD_AZ_INFO` build option (each node's
+Tx node g is the leader of node group g. Step 2 applies only when there are as
+many log groups as tx nodes, because only then does group g serve node group g
+(the node group rule below); under the hash rule the start node keeps leading,
+as it always has. Steps 2 to 4 can move a group's leader off its start node,
+and with fewer leader-zone nodes than groups one node leads several groups.
+
+A standalone log server is not given the tx node list
+(`LogUtil::SetNodeGroupLogAddresses`, set by `log_init.cpp`): it skips step 2
+and cannot default the leader zone to the tx nodes' zone. In a list that mixes
+standalone servers with log servers in tx processes, every process must still
+compute the same leaders, so whoever creates the cluster, knowing both lists,
+sets up the standalone servers to match:
+
+- with zones, give every standalone server the same `--txlog_node_zones` and
+  name the leader zone with `--txlog_leader_zone`; a tx process may leave it
+  empty, which means the tx nodes' zone;
+- with as many log groups as tx nodes, order the log node list so that tx node
+  g's log server is the start node of log group g. Step 3 on a standalone
+  server then picks the node step 2 picks in a tx process.
+
+Otherwise a standalone replica can take another node for the preferred leader;
+the groups and the transaction rule are unaffected, but after a failover the
+leadership can stay on that replica, as a leader transfer resolves the
+preferred leader in the receiving server's own order. `--txlog_group_count` and
+`--txlog_node_zones` are set identically on every log and tx node, and all
+three flags only when the cluster is created. The older `WITH_CLOUD_AZ_INFO`
+build option (each node's
 `prefer_zone`/`current_zone`, with every preferred-zone node racing for
 leadership) is separate; do not combine the two.
 
@@ -112,8 +130,7 @@ which `LogAgent::Init` chooses from configuration every node shares:
   the coordinator's node group, modulo the group count (a node group added at
   runtime, before log groups can be added with it, still finds a group). A
   coordinator's commit record then goes to the log leader in its own process
-  whenever step 2 placed it there. A node group is added together with its log
-  group.
+  whenever step 2 placed it there.
 - otherwise the hash rule: the group at index `number % G`. Only this rule
   lets tx nodes and log nodes scale independently.
 
@@ -123,6 +140,15 @@ restart after adding a node group under the node group rule, which then finds
 more node groups than log groups and picks the hash rule. Code that decodes a
 node group from a number goes through the `tx_number.h` helpers, which skip the
 pin bit.
+
+Binaries from before the pin bit read bit 63 as part of the node group id. While
+such binaries run next to current ones, during an upgrade or a downgrade, do not
+scale the cluster, migrate data, or pause or resume the cluster gate, and finish
+a cluster-scale operation started on a current binary before a downgrade. Those
+binaries pinned a transaction by choosing a number that maps to log group 0
+under the hash rule; a cluster-scale operation left unfinished across an upgrade
+keeps such a number, so finish it before an upgrade that switches to the node
+group rule.
 
 In a tx node's config file the three layout settings sit under `[cluster]`,
 next to `txlog_service_list` and `txlog_group_replica_num`, under their gflag
