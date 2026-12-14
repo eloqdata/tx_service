@@ -165,6 +165,11 @@ TEST_CASE("The cloud config follows the settings", "[log-server-settings]")
         // A single URL is validated too: no object path.
         settings.oss_url = "s3://logs";
         CHECK_FALSE(txlog::BuildRocksDBCloudConfig(settings, &config).empty());
+        // A single URL's archives follow the path in the URL, not the
+        // object_path setting.
+        settings.oss_url = "s3://logs/p";
+        REQUIRE(txlog::BuildRocksDBCloudConfig(settings, &config).empty());
+        CHECK(config.archive_object_path_ == "p_archives");
     }
 
     SECTION("A bad purger schedule is refused")
@@ -191,6 +196,14 @@ TEST_CASE("The cloud config follows the settings", "[log-server-settings]")
         CHECK(config.bucket_prefix_ == "pre-3-");
         CHECK(config.object_path_.empty());
         CHECK(config.archive_object_path_ == "pre-3-logs_archives");
+
+        // With an OSS URL, an attached server's archives follow the URL's
+        // path, as at startup.
+        txlog::LogServerSettings with_url = txlog::AttachLogDefaults();
+        with_url.oss_url = "s3://logs/p";
+        REQUIRE(txlog::BuildRocksDBCloudConfig(with_url, &config).empty());
+        txlog::AttachedBucketLayout(with_url, &config);
+        CHECK(config.archive_object_path_ == "p_archives");
 
         // With an object path list, the archives follow the paths.
         settings.object_path = "g0,g1";

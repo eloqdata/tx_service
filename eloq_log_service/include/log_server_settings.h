@@ -312,8 +312,9 @@ inline std::string ParseLogNodeList(const std::string &conf,
  *
  * Every OSS URL, single or in a list, is validated here (each group's log
  * state parses its own URL again when it opens). Without an archive path,
- * each entry of a location list gets <object path>_archives, the object path
- * of an OSS URL included.
+ * each location entry gets <object path>_archives, where an OSS URL's object
+ * path is the path in the URL (s3://logs/p gives p_archives), as in a tx
+ * node.
  *
  * @param settings The settings.
  * @param[out] config Receives the config; per-group lists are kept as lists
@@ -357,10 +358,7 @@ inline std::string BuildRocksDBCloudConfig(const LogServerSettings &settings,
         {
             return "invalid oss_url: " + url_err;
         }
-        if (settings.oss_url.find(',') != std::string::npos)
-        {
-            location_object_paths = url_object_paths;
-        }
+        location_object_paths = url_object_paths;
     }
     config->archive_object_path_ =
         settings.archive_object_path.empty()
