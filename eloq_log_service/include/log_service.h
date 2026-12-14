@@ -338,11 +338,15 @@ public:
                 }
                 if (status == Status::DETACHED)
                 {
-                    response->set_err_code(
-                        ::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR);
+                    // The failed attach stored its code before the status,
+                    // which this load of the status acquires.
+                    const ::txlog::AttachLogErrorCode code =
+                        last_attach_error_.load(std::memory_order_relaxed);
+                    response->set_err_code(code);
                     response->set_err_msg(
-                        "A concurrent AttachLog failed; see the log service "
-                        "log");
+                        "A concurrent AttachLog failed with " +
+                        ::txlog::AttachLogErrorCode_Name(code) +
+                        "; see the log service log");
                 }
                 else
                 {
@@ -368,6 +372,7 @@ public:
                                        const std::string &err_msg)
         {
             LOG(ERROR) << "AttachLog: " << err_msg;
+            last_attach_error_.store(code, std::memory_order_relaxed);
             service_status_.store(Status::DETACHED, std::memory_order_release);
             response->set_err_code(code);
             response->set_err_msg(err_msg);
@@ -544,6 +549,9 @@ public:
                 std::lock_guard<std::mutex> lk(replicas_mutex_);
                 log_replicas_.clear();
             }
+            last_attach_error_.store(
+                ::txlog::AttachLogErrorCode::INSTANCE_INIT_ERROR,
+                std::memory_order_relaxed);
             service_status_.store(Status::DETACHED, std::memory_order_release);
             response->set_err_code(
                 ::txlog::AttachLogErrorCode::INSTANCE_INIT_ERROR);
@@ -1024,6 +1032,13 @@ private:
     }
 
     std::atomic<Status> service_status_{Status::ATTACHED};
+    /**
+     * The error code of the last AttachLog that failed. It is stored before
+     * that attach sets service_status_ back to DETACHED, so an AttachLog that
+     * waited on it reports the same code.
+     */
+    std::atomic<::txlog::AttachLogErrorCode> last_attach_error_{
+        ::txlog::AttachLogErrorCode::NO_ERROR};
 
     /**
      * @brief Guards log_replicas_ insertions and clears (AttachLog, DetachLog)
