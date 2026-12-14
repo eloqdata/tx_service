@@ -51,8 +51,6 @@ using txlog::ResolveGroupCloudPaths;
  * @param hosted Groups with a replica on the node.
  * @param[out] paths Receives the resolved paths.
  * @param urls Whether locations are OSS URLs.
- * @param uses_endpoint Whether the backend uses an http(s) endpoint (S3
- * does, GCS does not).
  * @return The error message; empty on success.
  */
 std::string Resolve(const std::string &locations,
@@ -61,17 +59,10 @@ std::string Resolve(const std::string &locations,
                     uint32_t group_count,
                     const std::vector<uint32_t> &hosted,
                     std::unordered_map<uint32_t, GroupCloudPaths> *paths,
-                    bool urls = false,
-                    bool uses_endpoint = true)
+                    bool urls = false)
 {
-    return ResolveGroupCloudPaths(locations,
-                                  urls,
-                                  archives,
-                                  start,
-                                  group_count,
-                                  hosted,
-                                  paths,
-                                  uses_endpoint);
+    return ResolveGroupCloudPaths(
+        locations, urls, archives, start, group_count, hosted, paths);
 }
 }  // namespace
 
@@ -191,9 +182,9 @@ TEST_CASE("Malformed per-group lists are refused", "[log-cloud-paths]")
     CHECK(!Resolve("/,x", "", 0, 2, {0}, &paths).empty());
     CHECK(!Resolve("p0,p1", "a,/a", 0, 2, {0}, &paths).empty());
 
-    // OSS URLs compare by endpoint, bucket and path. The scheme and an
-    // http(s) host are case-blind; s3:// and gs:// both use the build's one
-    // cloud backend; http and https reach the same host.
+    // OSS URLs compare by bucket and path. Neither the scheme counts, as
+    // s3:// and gs:// both use the build's one cloud backend, nor the
+    // endpoint (see "Endpoints never tell two locations apart").
     auto url_err =
         [&](const std::string &locations, const std::string &archives)
     { return Resolve(locations, archives, 0, 2, {0}, &paths, true); };
@@ -213,19 +204,11 @@ TEST_CASE("Malformed per-group lists are refused", "[log-cloud-paths]")
     // Siblings that share a name prefix are fine.
     CHECK(Resolve("p,p_g1", "", 0, 2, {0, 1}, &paths).empty());
     // Object paths differing only in case are different locations, and so
-    // are other buckets and endpoints; archive paths in different buckets
-    // may be spelled alike.
+    // are other buckets; archive paths in different buckets may be spelled
+    // alike.
     CHECK(Resolve("s3://b/P,s3://b/p", "a0,a1", 0, 2, {0, 1}, &paths, true)
               .empty());
     CHECK(Resolve("s3://b1/p,s3://b2/p", "a0,a1", 0, 2, {0, 1}, &paths, true)
-              .empty());
-    CHECK(Resolve("s3://b/p,http://minio:9000/b/p",
-                  "a0,a1",
-                  0,
-                  2,
-                  {0, 1},
-                  &paths,
-                  true)
               .empty());
     CHECK(Resolve("s3://b1/p0,s3://b2/p1", "a,a", 0, 2, {0, 1}, &paths, true)
               .empty());
@@ -280,24 +263,29 @@ TEST_CASE("Live and archive locations cannot touch each other's objects",
     CHECK(Resolve("p0,p1", "", 0, 2, {0, 1}, &paths).empty());
 }
 
-TEST_CASE("Endpoints compare as the backend uses them", "[log-cloud-paths]")
+TEST_CASE("Endpoints never tell two locations apart", "[log-cloud-paths]")
 {
     std::unordered_map<uint32_t, GroupCloudPaths> paths;
-    auto s3 = [&](const std::string &locations)
-    { return Resolve(locations, "a0,a1", 0, 2, {0, 1}, &paths, true, true); };
-    auto gcs = [&](const std::string &locations)
-    { return Resolve(locations, "a0,a1", 0, 2, {0, 1}, &paths, true, false); };
+    auto urls = [&](const std::string &locations)
+    { return Resolve(locations, "a0,a1", 0, 2, {0, 1}, &paths, true); };
 
-    // The S3 backend sends requests to the endpoint; the scheme's default
-    // port is the same as none.
-    CHECK(!s3("https://store.example/logs/p,https://store.example:443/logs/p")
+    // Implicit and explicit endpoints, ports, hosts and the GCS backend (which
+    // ignores endpoints) can all reach one store: the same bucket and path
+    // are refused whatever the endpoints.
+    CHECK(
+        !urls("s3://logs/p,https://s3.us-east-1.amazonaws.com/logs/p").empty());
+    CHECK(!urls("http://store.example:09000/logs/p,"
+                "http://store.example:9000/logs/p")
                .empty());
-    CHECK(!s3("http://h/logs/p,http://h:80/logs/p").empty());
-    CHECK(s3("http://h:9000/logs/p,http://h:9001/logs/p").empty());
-    CHECK(s3("https://a.example/logs/p,https://b.example/logs/p").empty());
+    CHECK(!urls("https://store.example/logs/p,https://store.example:443/logs/p")
+               .empty());
+    CHECK(!urls("gs://logs/p,https://storage.googleapis.com/logs/p").empty());
+    CHECK(!urls("https://a.example/logs/p,https://b.example/logs/p").empty());
+    // Bucket names are lower case: no two spellings of one bucket.
+    CHECK(!urls("s3://Logs/p,s3://logs/p").empty());
 
-    // The GCS backend ignores the endpoint: only the bucket and path count.
-    CHECK(!gcs("gs://logs/p,https://storage.googleapis.com/logs/p").empty());
-    CHECK(!gcs("https://a.example/logs/p,https://b.example/logs/p").empty());
-    CHECK(gcs("gs://logs/p,https://storage.googleapis.com/logs/q").empty());
+    // Another path, or another bucket, is another location.
+    CHECK(urls("https://a.example/logs/p,https://b.example/logs/q").empty());
+    CHECK(
+        urls("s3://logs/p,https://s3.us-east-1.amazonaws.com/other/p").empty());
 }
