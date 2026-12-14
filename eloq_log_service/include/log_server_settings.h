@@ -310,9 +310,10 @@ inline std::string ParseLogNodeList(const std::string &conf,
 /**
  * @brief Builds the RocksDB Cloud config from the settings.
  *
- * An OSS URL list is validated here (each group's log state parses its own
- * URL when it opens). Without an archive path, each location entry gets
- * <object path>_archives, the object path of an OSS URL included.
+ * Every OSS URL, single or in a list, is validated here (each group's log
+ * state parses its own URL again when it opens). Without an archive path,
+ * each entry of a location list gets <object path>_archives, the object path
+ * of an OSS URL included.
  *
  * @param settings The settings.
  * @param[out] config Receives the config; per-group lists are kept as lists
@@ -344,14 +345,21 @@ inline std::string BuildRocksDBCloudConfig(const LogServerSettings &settings,
     config->archive_move_interval_seconds_ =
         settings.archive_move_interval_seconds;
 
+    // Every OSS URL is validated here, a single one included, so that a bad
+    // URL fails the configuration instead of the cloud open later.
     std::string location_object_paths = settings.object_path;
-    if (settings.oss_url.find(',') != std::string::npos)
+    if (!settings.oss_url.empty())
     {
+        std::string url_object_paths;
         const std::string url_err =
-            ObjectPathsOfOssUrls(settings.oss_url, &location_object_paths);
+            ObjectPathsOfOssUrls(settings.oss_url, &url_object_paths);
         if (!url_err.empty())
         {
-            return "invalid oss_url list: " + url_err;
+            return "invalid oss_url: " + url_err;
+        }
+        if (settings.oss_url.find(',') != std::string::npos)
+        {
+            location_object_paths = url_object_paths;
         }
     }
     config->archive_object_path_ =

@@ -162,6 +162,9 @@ TEST_CASE("The cloud config follows the settings", "[log-server-settings]")
         CHECK(config.archive_object_path_ == "p0_archives,p1_archives");
         settings.oss_url = "s3://b/p0,nope";
         CHECK_FALSE(txlog::BuildRocksDBCloudConfig(settings, &config).empty());
+        // A single URL is validated too: no object path.
+        settings.oss_url = "s3://logs";
+        CHECK_FALSE(txlog::BuildRocksDBCloudConfig(settings, &config).empty());
     }
 
     SECTION("A bad purger schedule is refused")

@@ -191,6 +191,8 @@ TEST_CASE("Malformed per-group lists are refused", "[log-cloud-paths]")
     CHECK(!url_err("s3://b/p0,s3://b/p1", "a,a").empty());
     // An invalid URL in a list.
     CHECK(!url_err("s3://b/p,nope", "a0,a1").empty());
+    // A single invalid URL is refused before any replica is registered.
+    CHECK(!Resolve("s3://logs", "", 0, 1, {0}, &paths, true).empty());
     CHECK(paths.empty());
 
     // Siblings that share a name prefix are fine.
