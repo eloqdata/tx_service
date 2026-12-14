@@ -73,15 +73,17 @@ created. The older `WITH_CLOUD_AZ_INFO` build option (each node's
 `prefer_zone`/`current_zone`, with every preferred-zone node racing for
 leadership) is separate; do not combine the two.
 
-A transaction's log group is its number modulo the group count. With
-`--txlog_group_by_node_group`, `CcShard::NewTx` picks, for a transaction that
-does not ask for a group, a number that maps to a group of its coordinator's
-node (`TxLog::DefaultLogGroupOfNodeGroup`): node group i is taken to run on
-log node i, and uses the lowest-id group that node leads, else the lowest-id
-group it replicates. With the ring layout the commit record then goes to the
-log leader on the coordinator's own node. It is off by default: with separate
-log nodes, spreading transactions by number balances the loggers. Recovery is
-unaffected, as it reads every group anyway.
+A transaction's log group is a function of its number alone
+(`TxLog::GetLogGroupId`, `LogAgent::LogGroupIdOfTx`), the same on every node:
+orphan lock recovery asks that group whether the transaction committed, and a
+group without the transaction's record answers that it did not. The number is
+`(global core id << 32) | identity`, with the coordinator's node group in bits
+42-62 and its core in bits 32-41 (`tx_number.h`). A transaction pinned to log
+group 0 carries bit 63 and always maps to log group 0; cluster-scale, data
+migration and cluster gate transactions are pinned, because their progress
+lives in log group 0's state. Any other number maps to the group at index
+`number % G`. Code that decodes a node group from a number goes through the
+`tx_number.h` helpers, which skip the pin bit.
 
 A host that does not parse gflags from its own command line, such as EloqSQL's
 server, sets these and any other gflag through `name = value` lines under
@@ -286,7 +288,7 @@ replica and `cdc_scan_parked_requests` on the leader, labelled by `lg_id`.
 | WAL, replay, checkpoint, recovery, and staged-operation wire contracts are defined in protobuf | `tx_service/tx-log-protos/log.proto` |
 | Replay records are selected and shipped back to tx recovery services | `eloq_log_service/include/log_shipping_agent.h`; `eloq_log_service/src/log_instance.cpp`; `tx_service/src/fault/log_replay_service.cpp` |
 | Startup selects in-process or external log-service deployment | `core/src/log_init.cpp`; `build_eloq_log_service.cmake`; `CMakeLists.txt` |
-| Log group count, start nodes and zone leaders; topology-aligned steering | `tx_service/tx-log-protos/log_group_layout.h`; `tx_service/tx-log-protos/log_util.h`; `tx_service/tx-log-protos/log_agent.cpp`; `tx_service/src/cc/cc_shard.cpp`; `tx_service/tests/LogGroupLayout-Test.cpp` |
+| Log group count, start nodes and zone leaders; a transaction number's log group and the log group 0 pin | `tx_service/tx-log-protos/log_group_layout.h`; `tx_service/tx-log-protos/log_util.h`; `tx_service/tx-log-protos/log_agent.cpp`; `tx_service/tx-log-protos/tx_number.h`; `tx_service/src/cc/local_cc_handler.cpp`; `tx_service/tests/LogGroupLayout-Test.cpp` |
 | The config file's [gflags] section sets process gflags | `core/src/data_substrate.cpp`; `tx_service/tests/GflagsConfigSection-Test.cpp` |
 | `CdcScan` merges data and DDL records up to the arrival-complete timestamp, with continuations | `eloq_log_service/include/cdc_scan.h`; `eloq_log_service/src/cdc_scan.cpp`; `eloq_log_service/src/log_instance.cpp`; `eloq_log_service/include/log_service.h` |
 | Idle scans park until the checkpoint advances, a deadline, cancellation or leader stop | `eloq_log_service/include/cdc_long_poll.h`; `eloq_log_service/src/cdc_long_poll.cpp` |

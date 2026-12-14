@@ -41,6 +41,7 @@
 
 #include "log.pb.h"
 #include "log_util.h"
+#include "tx_number.h"
 
 DEFINE_bool(
     txlog_bundle_data_logs,
@@ -124,25 +125,6 @@ DEFINE_string(
     "zone keeps its start node. The same on every log and tx node. Do not "
     "combine with the WITH_CLOUD_AZ_INFO prefer_zone/current_zone settings.");
 
-/**
- * @brief Topology-aligned logging: a coordinator's transactions use the log
- * group its node leads.
- *
- * In a co-located deployment every node leads one log group, and a
- * coordinator should append to the logger on its own node. Off by default:
- * with separate log nodes, spreading transactions over all log groups by
- * transaction number is what balances the loggers.
- */
-DEFINE_bool(
-    txlog_group_by_node_group,
-    false,
-    "Steer each transaction that does not ask for a log group to a log group "
-    "of its coordinator's node: node group i is taken to run on log node i "
-    "(modulo the node count), and uses the lowest-id group that node leads, "
-    "else the lowest-id group it replicates. Without it transactions spread "
-    "over all log groups by transaction number. Pair it with a co-located "
-    "log service, e.g. --txlog_group_count equal to the node count.");
-
 namespace txlog
 {
 static const uint32_t RefreshThreshold = 5;
@@ -181,32 +163,6 @@ void LogAgent::Init(std::vector<std::string> &ip_list,
         bundled_group_ids.push_back(group.first);
     }
     AddBundlers(bundled_group_ids);
-
-    // Steering target of each log node, for DefaultLogGroupOfNodeGroup(): the
-    // lowest-id group the node leads (listed first), else the lowest-id group
-    // it replicates. Groups are visited in id order so that every process
-    // picks the same one.
-    std::sort(bundled_group_ids.begin(), bundled_group_ids.end());
-    steer_group_of_node_.assign(ip_list.size(), UINT32_MAX);
-    for (bool leaders_only : {true, false})
-    {
-        for (uint32_t log_group_id : bundled_group_ids)
-        {
-            const std::vector<uint32_t> &nodes =
-                log_raft_group_config.first.at(log_group_id).group_nodes_;
-            for (size_t idx = 0; idx < nodes.size(); ++idx)
-            {
-                if (leaders_only && idx > 0)
-                {
-                    break;
-                }
-                if (steer_group_of_node_.at(nodes[idx]) == UINT32_MAX)
-                {
-                    steer_group_of_node_.at(nodes[idx]) = log_group_id;
-                }
-            }
-        }
-    }
 
     for (auto &[log_group_id, raft_group_config] : log_raft_group_config.first)
     {
@@ -280,18 +236,16 @@ void LogAgent::Init(std::vector<std::string> &ip_list,
     }
 }
 
-uint32_t LogAgent::DefaultLogGroupOfNodeGroup(uint32_t ng_id)
+uint32_t LogAgent::LogGroupIdOfTx(uint64_t tx_number)
 {
-    if (!FLAGS_txlog_group_by_node_group)
-    {
-        return UINT32_MAX;
-    }
     std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
-    if (steer_group_of_node_.empty())
+    assert(!log_group_ids_.empty());
+    if (TxNumberPinnedToLogGroup0(tx_number))
     {
-        return UINT32_MAX;
+        return *std::min_element(log_group_ids_.begin(), log_group_ids_.end());
     }
-    return steer_group_of_node_[ng_id % steer_group_of_node_.size()];
+    assert(log_group_cnt_ <= log_group_ids_.size());
+    return log_group_ids_[tx_number % log_group_cnt_];
 }
 
 std::shared_ptr<brpc::Channel> LogAgent::GetChannel(uint32_t log_group_id)

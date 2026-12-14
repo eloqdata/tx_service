@@ -260,18 +260,18 @@ public:
     }
 
     /**
-     * @brief The log group a node group's transactions are steered to.
+     * @brief The log group a transaction writes its log to.
      *
-     * With --txlog_group_by_node_group, node group i is taken to run on log
-     * node i (modulo the node count) and uses the lowest-id group that node
-     * leads, else the lowest-id group it replicates. In a co-located
-     * deployment where every node leads a group, a transaction's commit
-     * record then stays on its coordinator's node.
-     * @param ng_id node group of the transaction's coordinator
-     * @return the log group id, or UINT32_MAX when the flag is off or the
-     * node replicates no group
+     * A number pinned to log group 0 (bit 63, tx_number.h) maps to the
+     * lowest group id, log group 0 in every cluster; any other number to the
+     * group at index tx_number % LogGroupCount(). Every process maps a
+     * number the same way, and orphan lock recovery relies on it: RecoverTx
+     * asks this group whether the transaction committed, and a group without
+     * the transaction's record answers that it did not.
+     * @param tx_number The transaction number.
+     * @return The log group id.
      */
-    uint32_t DefaultLogGroupOfNodeGroup(uint32_t ng_id);
+    uint32_t LogGroupIdOfTx(uint64_t tx_number);
 
     /**
      * @brief The number of log group replica. Default value is 3, which is
@@ -575,12 +575,6 @@ private:
     uint32_t log_group_cnt_;
     uint32_t log_group_replica_num_;
     std::vector<uint32_t> log_group_ids_;
-    /**
-     * @brief For each log node, the group DefaultLogGroupOfNodeGroup() steers
-     * its node group to (UINT32_MAX if the node replicates no group). Set by
-     * Init() from the layout.
-     */
-    std::vector<uint32_t> steer_group_of_node_;
     std::unordered_map<uint32_t, LogUtil::RaftGroupConfig>
         log_group_config_map_;
 

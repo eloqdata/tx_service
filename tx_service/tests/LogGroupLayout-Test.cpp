@@ -36,17 +36,15 @@
 
 #include "log_group_layout.h"
 #include "log_util.h"
+#include "tx_number.h"
 // clang-format on
-
-DECLARE_bool(txlog_group_by_node_group);
 
 /**
  * @file
  * @brief Log group layouts: the group count and start nodes
  * (txlog::ComputeLogGroupLayout), designated leaders by zone, the flags that
- * LogUtil::GenerateLogRaftGroupConfig reads, and the topology-aligned
- * steering of --txlog_group_by_node_group
- * (LogAgent::DefaultLogGroupOfNodeGroup).
+ * LogUtil::GenerateLogRaftGroupConfig reads, and how the log agent maps a
+ * transaction number to its log group (LogAgent::LogGroupIdOfTx).
  *
  * No log server runs; the agent only computes its groups from the node list.
  */
@@ -466,62 +464,47 @@ TEST_CASE("The log agent sees the same groups as the layout",
     CHECK(ids == std::vector<uint32_t>{5, 6, 7});
 }
 
-TEST_CASE("Steering sends a node group to the group its node leads",
+TEST_CASE("Tx number fields ignore the log group 0 pin", "[LogGroupLayout]")
+{
+    // Node group 5, core 3, identity 7.
+    const uint64_t plain = (uint64_t{(5u << 10) | 3u} << 32) | 7u;
+    const uint64_t pinned = plain | txlog::kTxNumberPinnedToLogGroup0;
+    CHECK_FALSE(txlog::TxNumberPinnedToLogGroup0(plain));
+    CHECK(txlog::TxNumberPinnedToLogGroup0(pinned));
+    for (uint64_t txn : {plain, pinned})
+    {
+        CHECK(txlog::TxNumberNodeGroup(txn) == 5);
+        CHECK(txlog::TxNumberGlobalCoreId(txn) == ((5u << 10) | 3u));
+        CHECK(txlog::GlobalCoreIdNodeGroup(static_cast<uint32_t>(txn >> 32)) ==
+              5);
+    }
+    // The largest node group id still decodes.
+    const uint64_t top_ng = uint64_t{(1u << 21) - 1} << 42;
+    CHECK(txlog::TxNumberNodeGroup(
+              top_ng | txlog::kTxNumberPinnedToLogGroup0) == (1u << 21) - 1);
+}
+
+TEST_CASE("The agent maps a transaction number to one log group",
           "[LogGroupLayout]")
 {
     GFLAGS_NAMESPACE::FlagSaver saver;
+    FLAGS_txlog_group_count = 3;
+    std::vector<std::string> ips(3, "127.0.0.1");
+    std::vector<uint16_t> ports = {1, 2, 3};
+    txlog::LogAgent agent;
+    agent.Init(ips, ports, 5, 3);
 
-    SECTION("Ring layout: node i leads group i")
+    for (uint64_t txn : {uint64_t{0},
+                         uint64_t{1},
+                         uint64_t{2},
+                         (uint64_t{7} << 42) | 11,
+                         (uint64_t{2} << 42) | (uint64_t{3} << 32) | 4})
     {
-        FLAGS_txlog_group_count = 3;
-        std::vector<std::string> ips(3, "127.0.0.1");
-        std::vector<uint16_t> ports = {1, 2, 3};
-        txlog::LogAgent agent;
-        agent.Init(ips, ports, 5, 3);
-
-        // Off by default: transactions are not steered.
-        FLAGS_txlog_group_by_node_group = false;
-        CHECK(agent.DefaultLogGroupOfNodeGroup(0) == UINT32_MAX);
-
-        FLAGS_txlog_group_by_node_group = true;
-        CHECK(agent.DefaultLogGroupOfNodeGroup(0) == 5);
-        CHECK(agent.DefaultLogGroupOfNodeGroup(1) == 6);
-        CHECK(agent.DefaultLogGroupOfNodeGroup(2) == 7);
-        // More node groups than log nodes wrap around.
-        CHECK(agent.DefaultLogGroupOfNodeGroup(3) == 5);
-    }
-
-    SECTION(
-        "Default layout: a node that leads nothing uses a group it "
-        "replicates")
-    {
-        // Four nodes: lg5 = (0,1,2), lg6 = (3,0,1).
-        std::vector<std::string> ips(4, "127.0.0.1");
-        std::vector<uint16_t> ports = {1, 2, 3, 4};
-        txlog::LogAgent agent;
-        agent.Init(ips, ports, 5, 3);
-        FLAGS_txlog_group_by_node_group = true;
-        CHECK(agent.DefaultLogGroupOfNodeGroup(0) == 5);
-        CHECK(agent.DefaultLogGroupOfNodeGroup(1) == 5);
-        CHECK(agent.DefaultLogGroupOfNodeGroup(2) == 5);
-        CHECK(agent.DefaultLogGroupOfNodeGroup(3) == 6);
-    }
-
-    SECTION("Zone leaders: the designated leader's node group")
-    {
-        // Ring of six in zones a,b,c,a,b,c with leader zone a: node 0 leads
-        // groups 0, 4 and 5, node 3 groups 1, 2 and 3.
-        FLAGS_txlog_group_count = 6;
-        FLAGS_txlog_node_zones = "a,b,c,a,b,c";
-        FLAGS_txlog_leader_zone = "a";
-        std::vector<std::string> ips(6, "127.0.0.1");
-        std::vector<uint16_t> ports = {1, 2, 3, 4, 5, 6};
-        txlog::LogAgent agent;
-        agent.Init(ips, ports, 0, 3);
-        FLAGS_txlog_group_by_node_group = true;
-        CHECK(agent.DefaultLogGroupOfNodeGroup(0) == 0);
-        CHECK(agent.DefaultLogGroupOfNodeGroup(3) == 1);
-        // Node 1 leads nothing; its lowest-id group is group 0.
-        CHECK(agent.DefaultLogGroupOfNodeGroup(1) == 0);
+        CAPTURE(txn);
+        // Unpinned: the group at index number % count.
+        CHECK(agent.LogGroupIdOfTx(txn) == agent.LogGroupId(txn % 3));
+        // Pinned: log group 0, the lowest id (5 here), whatever the number.
+        CHECK(agent.LogGroupIdOfTx(txn | txlog::kTxNumberPinnedToLogGroup0) ==
+              5);
     }
 }

@@ -171,13 +171,21 @@ public:
 
     virtual uint32_t LogGroupReplicaNum() = 0;
 
+    /**
+     * @brief The log group a transaction writes its log to.
+     *
+     * A pure function of the transaction number, identical on every node:
+     * orphan lock recovery asks this group whether the transaction
+     * committed, and a group without its record answers that it did not. A
+     * number pinned to log group 0 (bit 63, tx_number.h) maps to log group 0.
+     * @param tx_number The transaction number.
+     * @return The log group id.
+     */
     virtual uint32_t GetLogGroupId(uint64_t tx_number) = 0;
 
     /**
-     * @brief Id of the log group at an index.
-     *
-     * GetLogGroupId() sends a transaction to the group at index
-     * tx_number % LogGroupCount(); this names that group.
+     * @brief Id of the log group at an index, for walking all groups (e.g.
+     * per-group metrics).
      * @param log_group_idx index in [0, LogGroupCount())
      * @return the log group's id; the index itself unless log group ids are
      * offset (EloqLogAgent)
@@ -185,23 +193,6 @@ public:
     virtual uint32_t LogGroupIdAt(uint32_t log_group_idx)
     {
         return log_group_idx;
-    }
-
-    /**
-     * @brief The log group a node group's transactions are steered to when
-     * they do not ask for one.
-     *
-     * CcShard::NewTx picks a transaction number that GetLogGroupId() maps to
-     * the returned group. This places a transaction's commit record in the
-     * log group whose leader shares the coordinator's node (topology-aligned
-     * logging) instead of spreading transactions over all log groups.
-     * @param ng_id node group of the transaction's coordinator
-     * @return a log group id, or UINT32_MAX to leave the transaction number,
-     * and so its log group, unsteered (the default)
-     */
-    virtual uint32_t DefaultLogGroupOfNodeGroup(uint32_t ng_id)
-    {
-        return UINT32_MAX;
     }
 
     virtual void RefreshLeader(uint32_t log_group_id) = 0;
