@@ -216,3 +216,49 @@ TEST_CASE("Malformed per-group lists are refused", "[log-cloud-paths]")
     // A hosted group outside the deployment's id range.
     CHECK(!Resolve("p0,p1", "", 0, 2, {2}, &paths).empty());
 }
+
+TEST_CASE("Live and archive locations cannot touch each other's objects",
+          "[log-cloud-paths]")
+{
+    std::unordered_map<uint32_t, GroupCloudPaths> paths;
+
+    // Group 0's archive purger lists everything under "archives" and would
+    // read group 1's live "archives/1_g1/000123.sst" as an archived file.
+    CHECK(Resolve("p0,archives/1_g1", "archives,keep", 0, 2, {0}, &paths)
+              .find("different log groups") != std::string::npos);
+    // The same through the default archive paths: group 0's "p_archives" is
+    // group 1's live path.
+    CHECK(!Resolve("p,p_archives",
+                   txlog::DefaultArchivePaths("p,p_archives"),
+                   0,
+                   2,
+                   {0},
+                   &paths)
+               .empty());
+    // A live path holding another group's archive path.
+    CHECK(!Resolve("p,q", "q_a,p/a", 0, 2, {0}, &paths).empty());
+    // Across OSS URLs, within one bucket only.
+    CHECK(!Resolve("s3://b/p0,s3://b/p1", "p1,x", 0, 2, {0}, &paths, true)
+               .empty());
+    CHECK(Resolve("s3://b0/p0,s3://b1/p1", "p1,p0", 0, 2, {0}, &paths, true)
+              .empty());
+
+    // One group: its archive path may not equal or hold its live path...
+    CHECK(Resolve("p", "p", 0, 1, {0}, &paths).find("same log group") !=
+          std::string::npos);
+    CHECK(!Resolve("a/db", "a", 0, 1, {0}, &paths).empty());
+    CHECK(!Resolve("s3://b/a/db", "a", 0, 1, {0}, &paths, true).empty());
+    // ...but its live path may hold its archive path: an attached server's DB
+    // sits at the bucket root next to its archive path.
+    CHECK(Resolve("", "pre-3-logs_archives", 3, 1, {3}, &paths).empty());
+    CHECK(Resolve("p", "p/archive", 0, 1, {0}, &paths).empty());
+    // The defaults are siblings, and an empty archive path disables archiving.
+    CHECK(Resolve("eloqkv_txlog",
+                  txlog::DefaultArchivePaths("eloqkv_txlog"),
+                  0,
+                  1,
+                  {0},
+                  &paths)
+              .empty());
+    CHECK(Resolve("p0,p1", "", 0, 2, {0, 1}, &paths).empty());
+}

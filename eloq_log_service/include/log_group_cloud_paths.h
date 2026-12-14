@@ -305,52 +305,91 @@ inline std::string ResolveCloudLocation(const std::string &entry,
 }
 
 /**
- * @brief Whether two locations share objects: the same endpoint and bucket,
- * and one path equal to or inside the other (the root holds every path).
+ * @brief Whether one location holds the other's objects: the same endpoint
+ * and bucket, and the inner path equal to or inside the outer one (the root
+ * holds every path).
+ *
+ * @param outer The location that would list the objects.
+ * @param inner The location whose objects it would list.
+ * @return true if a listing of outer, which is recursive in object stores,
+ * returns inner's objects.
+ */
+inline bool CloudLocationHolds(const CloudLocation &outer,
+                               const CloudLocation &inner)
+{
+    return outer.store == inner.store &&
+           (outer.path.empty() || inner.path == outer.path ||
+            inner.path.compare(0, outer.path.size() + 1, outer.path + "/") ==
+                0);
+}
+
+/**
+ * @brief Whether two locations share objects either way.
  *
  * @param a One location.
  * @param b The other.
- * @return true if a DB at one would list, and could purge, the other's
- * objects; object-store listings are recursive.
+ * @return true if either holds the other's objects.
  */
 inline bool CloudLocationsOverlap(const CloudLocation &a,
                                   const CloudLocation &b)
 {
-    if (a.store != b.store)
-    {
-        return false;
-    }
-    auto holds = [](const std::string &outer, const std::string &inner)
-    {
-        return outer.empty() || inner == outer ||
-               inner.compare(0, outer.size() + 1, outer + "/") == 0;
-    };
-    return holds(a.path, b.path) || holds(b.path, a.path);
+    return CloudLocationHolds(a, b) || CloudLocationHolds(b, a);
 }
 
-/**
- * @brief Checks that no two groups' locations share objects.
- *
- * @param entries The entries as configured, one per group, for the message.
- * @param locations Where each entry puts objects, in the same order.
- * @param what Name of the setting, for the error message.
- * @return An error message; empty when no two locations overlap.
- */
-inline std::string CheckDisjointCloudPaths(
-    const std::vector<std::string> &entries,
-    const std::vector<CloudLocation> &locations,
-    const std::string &what)
+/** @brief One location a configuration gives a log group, for checking. */
+struct NamedCloudLocation
 {
-    for (size_t i = 0; i < locations.size(); ++i)
+    std::string label;    ///< How the configuration names it, for messages.
+    CloudLocation where;  ///< Where it puts objects.
+    size_t group;         ///< Index of the log group it belongs to.
+    bool archive;         ///< Whether it is the group's archive path.
+};
+
+/**
+ * @brief Checks that the log groups' live and archive locations cannot touch
+ * each other's objects.
+ *
+ * Object-store listings are recursive, and a group's archive purger deletes
+ * every object under its archive path whose name starts with a timestamp and
+ * an underscore; a live DB under it, e.g. "archives/1_g1/000123.sst", would
+ * be deleted. So locations of different groups may not overlap at all, and a
+ * group's archive path may not equal or hold its own live path. A group's
+ * live path may hold its own archive path: an attached server's DB has
+ * always sat at its bucket's root, next to its archive path.
+ *
+ * @param named Every live and archive location of the configuration,
+ * archive defaults included.
+ * @return An error naming two clashing locations; empty if none clash.
+ */
+inline std::string CheckCloudLocations(
+    const std::vector<NamedCloudLocation> &named)
+{
+    for (size_t i = 0; i < named.size(); ++i)
     {
-        for (size_t j = i + 1; j < locations.size(); ++j)
+        for (size_t j = i + 1; j < named.size(); ++j)
         {
-            if (CloudLocationsOverlap(locations[i], locations[j]))
+            const NamedCloudLocation &a = named[i];
+            const NamedCloudLocation &b = named[j];
+            if (a.group != b.group)
             {
-                return what + " entries \"" + entries[i] + "\" and \"" +
-                       entries[j] +
-                       "\" name the same objects or one lies inside the "
-                       "other; every log group needs its own path";
+                if (CloudLocationsOverlap(a.where, b.where))
+                {
+                    return a.label + " and " + b.label +
+                           ", of different log groups, name the same "
+                           "objects or one lies inside the other; every log "
+                           "group needs paths of its own";
+                }
+            }
+            else if (a.archive != b.archive)
+            {
+                const NamedCloudLocation &archive = a.archive ? a : b;
+                const NamedCloudLocation &live = a.archive ? b : a;
+                if (CloudLocationHolds(archive.where, live.where))
+                {
+                    return archive.label + " holds " + live.label +
+                           " of the same log group; its archive purger would "
+                           "delete the live files";
+                }
             }
         }
     }
@@ -366,9 +405,10 @@ inline std::string CheckDisjointCloudPaths(
  *   hosts one group (an empty archive path disables archiving and may be
  *   shared);
  * - a list: it must have one entry per log group of the deployment, entry i
- *   for group start_log_group_id + i, the same list on every node; no two
- *   entries may share objects (CloudLocationsOverlap). A group's archive path
- *   lives in the bucket of its location.
+ *   for group start_log_group_id + i, the same list on every node.
+ * The live and archive locations, archive defaults included, must not touch
+ * each other's objects (CheckCloudLocations); a group's archive path lives in
+ * the bucket of its location.
  * An archive path list goes with a location list: per-group locations with one
  * shared non-empty archive path would mix the groups' archives.
  *
@@ -429,8 +469,20 @@ inline std::string ResolveGroupCloudPaths(
                "object path names one location; give one archive path per log "
                "group, or leave it unset for <object path>_archives";
     }
-    // Where each location entry puts objects; a single entry serves every
-    // group's archive path as its bucket.
+    // A single location belongs to the one group this node hosts.
+    size_t single_group = 0;
+    if (!per_group_locations && hosted_group_ids.size() == 1 &&
+        hosted_group_ids[0] >= start_log_group_id &&
+        hosted_group_ids[0] - start_log_group_id < group_count)
+    {
+        single_group = hosted_group_ids[0] - start_log_group_id;
+    }
+    const std::string location_kind =
+        locations_are_urls ? "OSS URL" : "object path";
+
+    // Every live and archive location this configuration names. The caller
+    // has filled in the default archive paths, so they are checked too.
+    std::vector<NamedCloudLocation> named;
     std::vector<CloudLocation> location_ids(location_list.size());
     for (size_t i = 0; i < location_list.size(); ++i)
     {
@@ -438,44 +490,39 @@ inline std::string ResolveGroupCloudPaths(
         {
             return "the object path (or OSS URL) list has an empty entry";
         }
-        if (per_group_locations || per_group_archives)
-        {
-            std::string err = ResolveCloudLocation(
-                location_list[i], locations_are_urls, &location_ids[i]);
-            if (!err.empty())
-            {
-                return "the OSS URL " + err;
-            }
-        }
-    }
-    if (per_group_locations)
-    {
-        std::string err = CheckDisjointCloudPaths(
-            location_list, location_ids, "object path (or OSS URL)");
+        std::string err = ResolveCloudLocation(
+            location_list[i], locations_are_urls, &location_ids[i]);
         if (!err.empty())
         {
-            return err;
+            return "the OSS URL " + err;
         }
+        named.push_back({location_kind + " \"" + location_list[i] + "\"",
+                         location_ids[i],
+                         per_group_locations ? i : single_group,
+                         false});
     }
-    if (per_group_archives)
+    for (size_t i = 0; i < archive_list.size(); ++i)
     {
-        std::vector<CloudLocation> archive_ids(archive_list.size());
-        for (size_t i = 0; i < archive_list.size(); ++i)
+        if (per_group_archives && archive_list[i].empty())
         {
-            if (archive_list[i].empty())
-            {
-                return "the archive object path list has an empty entry";
-            }
-            archive_ids[i].store =
-                location_ids[per_group_locations ? i : 0].store;
-            archive_ids[i].path = NormalizeObjectPath(archive_list[i]);
+            return "the archive object path list has an empty entry";
         }
-        std::string err = CheckDisjointCloudPaths(
-            archive_list, archive_ids, "archive object path");
-        if (!err.empty())
+        if (archive_list[i].empty())
         {
-            return err;
+            continue;  // archiving disabled
         }
+        CloudLocation where;
+        where.store = location_ids[per_group_locations ? i : 0].store;
+        where.path = NormalizeObjectPath(archive_list[i]);
+        named.push_back({"archive path \"" + archive_list[i] + "\"",
+                         where,
+                         per_group_archives ? i : single_group,
+                         true});
+    }
+    std::string err = CheckCloudLocations(named);
+    if (!err.empty())
+    {
+        return err;
     }
 
     for (uint32_t group_id : hosted_group_ids)
