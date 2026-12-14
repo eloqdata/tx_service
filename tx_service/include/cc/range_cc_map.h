@@ -37,6 +37,7 @@
 #include "range_slice.h"
 #include "statistics.h"
 #include "template_cc_map.h"
+#include "tx_number.h"
 #include "tx_operation.h"
 #include "tx_serialize.h"
 #include "type.h"
@@ -887,7 +888,7 @@ public:
         ::txlog::SplitRangeOpMessage_Stage stage =
             ds_split_range_op_msg.stage();
 
-        uint32_t tx_node_id = (req.Txn() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(req.Txn());
         int64_t tx_candidate_term =
             Sharder::Instance().CandidateLeaderTerm(tx_node_id);
         bool is_coordinator =

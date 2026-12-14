@@ -42,6 +42,7 @@
 #include "remote/remote_type.h"
 #include "sharder.h"
 #include "sk_generator.h"
+#include "tx_number.h"
 #include "tx_operation_result.h"
 #include "tx_request.h"
 #include "tx_service.h"
@@ -302,7 +303,7 @@ void CcNodeService::CheckTxStatus(::google::protobuf::RpcController *controller,
     TxNumber tx_number = request->tx_number();
     // The higher 4 bytes represent the global core ID, which is a
     // combination of node ID and local core ID.
-    uint32_t global_core_id = tx_number >> 32L;
+    uint32_t global_core_id = txlog::TxNumberGlobalCoreId(tx_number);
     uint32_t tx_ng = global_core_id >> 10;
 
     if (!Sharder::Instance().CheckLeaderTerm(tx_ng, request->tx_term()))

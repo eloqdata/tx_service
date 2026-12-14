@@ -48,6 +48,7 @@
 #include "sharder.h"  // Sharder
 #include "store/data_store_handler.h"
 #include "tx_id.h"
+#include "tx_number.h"
 #include "tx_object.h"
 #include "tx_service_common.h"
 #include "tx_start_ts_collector.h"
@@ -1515,7 +1516,7 @@ bool CcShard::CheckRecoverTx(TxNumber lock_holding_txn,
         return true;
     }
 
-    uint32_t tx_node_group = lock_holding_txn >> 42L;
+    uint32_t tx_node_group = txlog::TxNumberNodeGroup(lock_holding_txn);
 
     CODE_FAULT_INJECTOR("recover_local_txn", { tx_node_group = 12345; })
 
@@ -1535,9 +1536,8 @@ bool CcShard::CheckRecoverTx(TxNumber lock_holding_txn,
                          lk_info.tx_coord_term_,
                          lk_info.wlock_ts_,
                          core_id_);
-            Enqueue(core_id_,
-                    static_cast<uint32_t>(lock_holding_txn >> 32L),
-                    probe);
+            Enqueue(
+                core_id_, txlog::TxNumberGlobalCoreId(lock_holding_txn), probe);
         }
         return false;
     }

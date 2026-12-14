@@ -26,6 +26,7 @@
 #include "log.pb.h"
 #include "template_cc_map.h"
 #include "tx_key.h"
+#include "tx_number.h"
 #include "tx_record.h"
 #include "tx_service.h"
 #include "tx_service_metrics.h"
@@ -328,7 +329,7 @@ public:
         scale_op_msg.ParseFromArray(content.data(), content.length());
         TxNumber cluster_scale_txn = req.Txn();
         bool is_coordinator =
-            ((cluster_scale_txn >> 32L) >> 10) == req.NodeGroupId();
+            txlog::TxNumberNodeGroup(cluster_scale_txn) == req.NodeGroupId();
         bool dm_started = false, dm_finished = true;
 
         auto &migrate_process =
@@ -643,7 +644,7 @@ private:
                   << req.CommitTs() << ", txn: " << req.Txn();
 
         const TxNumber gate_txn = req.Txn();
-        if (((gate_txn >> 32L) >> 10) == req.NodeGroupId())
+        if (txlog::TxNumberNodeGroup(gate_txn) == req.NodeGroupId())
         {
             LOG(INFO) << "Recovering cluster gate tx, txn: " << gate_txn
                       << ", term: "

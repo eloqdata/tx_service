@@ -39,6 +39,7 @@
 #include "sharder.h"
 #include "store/snapshot_manager.h"
 #include "tx_execution.h"
+#include "tx_number.h"
 #include "tx_operation_result.h"
 #include "tx_trace.h"
 
@@ -385,7 +386,7 @@ void CcStreamReceiver::PreProcessScanResp(
     CODE_FAULT_INJECTOR("before_mark_remote_received",
                         { bthread_usleep(15000000); });
     CcHandlerResult<RangeScanSliceResult> *hd_res = nullptr;
-    uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+    uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
     int64_t tx_term = msg->tx_term();
     TransactionExecution *txm = nullptr;
 
@@ -511,7 +512,7 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
         CcHandlerResult<std::vector<AcquireKeyResult>> *hd_res = nullptr;
         TransactionExecution *txm = nullptr;
 
-        uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
         int64_t tx_term = msg->tx_term();
         if (!Sharder::Instance().CheckLeaderTerm(tx_node_id, tx_term))
         {
@@ -624,7 +625,7 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
         CcHandlerResult<AcquireAllResult> *hd_res = nullptr;
         TransactionExecution *txm = nullptr;
 
-        uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
         int64_t tx_term = msg->tx_term();
         if (!Sharder::Instance().CheckLeaderTerm(tx_node_id, tx_term))
         {
@@ -767,7 +768,7 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
         CcHandlerResult<PostProcessResult> *hd_res = nullptr;
         TransactionExecution *txm = nullptr;
 
-        uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
         int64_t tx_term = msg->tx_term();
         if (!Sharder::Instance().CheckLeaderTerm(tx_node_id, tx_term))
         {
@@ -824,7 +825,7 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
         CcHandlerResult<PostProcessResult> *hd_res = nullptr;
         TransactionExecution *txm = nullptr;
 
-        uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
         int64_t tx_term = msg->tx_term();
         if (!Sharder::Instance().CheckLeaderTerm(tx_node_id, tx_term))
         {
@@ -898,7 +899,7 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
         CcHandlerResult<ReadKeyResult> *hd_res = nullptr;
         TransactionExecution *txm = nullptr;
 
-        uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
         int64_t tx_term = msg->tx_term();
         if (!Sharder::Instance().CheckLeaderTerm(tx_node_id, tx_term))
         {
@@ -1116,7 +1117,7 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
 
         CcHandlerResult<ScanNextResult> *hd_res = nullptr;
         TransactionExecution *txm = nullptr;
-        uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
         int64_t tx_term = msg->tx_term();
         if (!Sharder::Instance().CheckLeaderTerm(tx_node_id, tx_term))
         {
@@ -1329,7 +1330,7 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
 
         CcHandlerResult<Void> *hd_res = nullptr;
         TransactionExecution *txm = nullptr;
-        uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
         int64_t tx_term = msg->tx_term();
         if (!Sharder::Instance().CheckLeaderTerm(tx_node_id, tx_term))
         {
@@ -1387,7 +1388,7 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
     {
         assert(msg->has_fault_inject_resp());
 
-        uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
 
         int64_t tx_term = msg->tx_term();
         if (!Sharder::Instance().CheckLeaderTerm(tx_node_id, tx_term))
@@ -1448,7 +1449,7 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
         CcHandlerResult<Void> *hd_res = nullptr;
         TransactionExecution *txm = nullptr;
 
-        uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
         int64_t tx_term = msg->tx_term();
         if (!Sharder::Instance().CheckLeaderTerm(tx_node_id, tx_term))
         {
@@ -1509,7 +1510,7 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
     {
         assert(msg->has_clean_cc_entry_resp());
 
-        uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
 
         int64_t tx_term = msg->tx_term();
         if (!Sharder::Instance().CheckLeaderTerm(tx_node_id, tx_term))
@@ -1658,7 +1659,7 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
         CcMessage_MessageType_BlockedCcReqCheckResponse:
     {
         assert(msg->has_blocked_check_resp());
-        uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
         int64_t tx_term = msg->tx_term();
         if (!Sharder::Instance().CheckLeaderTerm(tx_node_id, tx_term))
         {
@@ -1797,7 +1798,7 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
         TransactionExecution *txm = nullptr;
         // Firstly, check whether the tx coordinator node is healthy, and
         // the original tx is healthy, if not, throw away this ccmessage.
-        uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
         int64_t tx_term = msg->tx_term();
         if (!Sharder::Instance().CheckLeaderTerm(tx_node_id, tx_term))
         {
@@ -1864,7 +1865,7 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
         CcHandlerResult<ObjectCommandResult> *hd_res = nullptr;
         TransactionExecution *txm = nullptr;
 
-        uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
         int64_t tx_term = msg->tx_term();
         if (!Sharder::Instance().CheckLeaderTerm(tx_node_id, tx_term))
         {
@@ -2004,7 +2005,7 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
         CcHandlerResult<Void> *hd_res = nullptr;
         TransactionExecution *txm = nullptr;
 
-        uint32_t tx_node_id = (msg->tx_number() >> 32L) >> 10;
+        uint32_t tx_node_id = txlog::TxNumberNodeGroup(msg->tx_number());
         int64_t tx_term = msg->tx_term();
         if (!Sharder::Instance().CheckLeaderTerm(tx_node_id, tx_term))
         {
