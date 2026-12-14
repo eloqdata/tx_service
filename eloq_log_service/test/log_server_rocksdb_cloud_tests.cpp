@@ -35,6 +35,7 @@
 #include "log.pb.h"
 #include "log_agent.h"
 #include "log_server.h"
+#include "rocksdb/cloud/cloud_storage_provider.h"
 #include "rocksdb/convenience.h"
 #include "rocksdb/rocksdb_namespace.h"
 #include "rocksdb/sst_file_reader.h"
@@ -2338,6 +2339,175 @@ CATCH_TEST_CASE("test_cdc_ddl_history_cloud_state",
     follower_term.store(-1);
     follower.StopRocksDB();
     DropBucket(FLAGS_region, bucket_prefix, bucket_name);
+}
+
+/**
+ * A storage provider that answers every listing with one object and counts
+ * the listings and deletions it is asked for; nothing else is supported.
+ */
+class CountingStorageProvider : public rocksdb::CloudStorageProvider
+{
+public:
+    /**
+     * @param listed The object every listing returns, relative to the listed
+     * path.
+     */
+    explicit CountingStorageProvider(std::string listed)
+        : listed_(std::move(listed))
+    {
+    }
+
+    const char *Name() const override
+    {
+        return "counting";
+    }
+    rocksdb::IOStatus CreateBucket(const std::string &) override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+    rocksdb::IOStatus ExistsBucket(const std::string &) override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+    rocksdb::IOStatus EmptyBucket(const std::string &,
+                                  const std::string &) override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+    rocksdb::IOStatus DeleteCloudObject(const std::string &,
+                                        const std::string &object_path) override
+    {
+        deleted.push_back(object_path);
+        return rocksdb::IOStatus::OK();
+    }
+    rocksdb::IOStatus ListCloudObjects(const std::string &,
+                                       const std::string &,
+                                       std::vector<std::string> *) override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+    rocksdb::IOStatus ListCloudObjects(
+        const std::string &,
+        const std::string &,
+        std::vector<std::pair<std::string, rocksdb::CloudObjectInformation>> *)
+        override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+    rocksdb::IOStatus ListCloudObjectsWithPrefix(
+        const std::string &,
+        const std::string &object_path,
+        const std::string &,
+        std::vector<std::string> *path_names) override
+    {
+        listed_paths.push_back(object_path);
+        path_names->push_back(listed_);
+        return rocksdb::IOStatus::OK();
+    }
+    rocksdb::IOStatus ExistsCloudObject(const std::string &,
+                                        const std::string &) override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+    rocksdb::IOStatus GetCloudObjectSize(const std::string &,
+                                         const std::string &,
+                                         uint64_t *) override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+    rocksdb::IOStatus GetCloudObjectModificationTime(const std::string &,
+                                                     const std::string &,
+                                                     uint64_t *) override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+    rocksdb::IOStatus GetCloudObjectMetadata(
+        const std::string &,
+        const std::string &,
+        rocksdb::CloudObjectInformation *) override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+    rocksdb::IOStatus CopyCloudObject(const std::string &,
+                                      const std::string &,
+                                      const std::string &,
+                                      const std::string &) override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+    rocksdb::IOStatus GetCloudObject(const std::string &,
+                                     const std::string &,
+                                     const std::string &) override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+    rocksdb::IOStatus PutCloudObject(const std::string &,
+                                     const std::string &,
+                                     const std::string &) override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+    rocksdb::IOStatus PutCloudObjectMetadata(
+        const std::string &,
+        const std::string &,
+        const std::unordered_map<std::string, std::string> &) override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+    rocksdb::IOStatus NewCloudWritableFile(
+        const std::string &,
+        const std::string &,
+        const std::string &,
+        const rocksdb::FileOptions &,
+        std::unique_ptr<rocksdb::CloudStorageWritableFile> *,
+        rocksdb::IODebugContext *) override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+    rocksdb::IOStatus NewCloudReadableFile(
+        const std::string &,
+        const std::string &,
+        const rocksdb::FileOptions &,
+        std::unique_ptr<rocksdb::CloudStorageReadableFile> *,
+        rocksdb::IODebugContext *) override
+    {
+        return rocksdb::IOStatus::NotSupported();
+    }
+
+    std::vector<std::string> listed_paths;  ///< Paths listed, in order.
+    std::vector<std::string> deleted;       ///< Objects deleted, in order.
+
+private:
+    const std::string listed_;
+};
+
+/**
+ * With archiving disabled (an empty archive path) the archive purger neither
+ * lists nor deletes: listing the empty path would cover the whole bucket, and
+ * a live SST such as 1_g1/000123.sst-abc looks like an archived file stamped
+ * 1. With an archive path, the same provider sees the purge.
+ */
+CATCH_TEST_CASE("test_disabled_archive_purges_nothing",
+                "[log_server_rocksdb_cloud_tests]")
+{
+    LOG(INFO) << "TEST_CASE: test_disabled_archive_purges_nothing";
+    txlog::RocksDBCloudConfig cloud_config{};
+    cloud_config.bucket_name_ = "logs";
+
+    CountingStorageProvider disabled("1_g1/000123.sst-abc");
+    cloud_config.archive_object_path_ = "";
+    txlog::LogStateRocksDBCloudImpl::PurgeArchiveFiles(
+        &disabled, 0, cloud_config);
+    CATCH_CHECK(disabled.listed_paths.empty());
+    CATCH_CHECK(disabled.deleted.empty());
+
+    CountingStorageProvider enabled("1_000123.sst-abc");
+    cloud_config.archive_object_path_ = "archives";
+    txlog::LogStateRocksDBCloudImpl::PurgeArchiveFiles(
+        &enabled, 0, cloud_config);
+    CATCH_CHECK(enabled.listed_paths == std::vector<std::string>{"archives"});
+    CATCH_CHECK(enabled.deleted ==
+                std::vector<std::string>{"archives/1_000123.sst-abc"});
 }
 
 /**
