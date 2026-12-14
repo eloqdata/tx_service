@@ -177,20 +177,19 @@ public:
     static bool Init(const std::string &config_file_path);
 
     /**
-     * @brief Applies the [gflags] section of the config file as gflags.
+     * @brief Applies the log group layout settings of the config file.
      *
-     * A host that does not parse gflags from its own command line (EloqSQL's
-     * mariadbd) can still set any gflag of the process, e.g. the log
-     * service's --txlog_group_count, through `name = value` lines under
-     * [gflags]. A flag already set (on the command line, or earlier) keeps
-     * its value, as for every other config-file setting. Init() calls it
-     * before it reads any other setting.
+     * txlog_group_count, txlog_node_zones and txlog_leader_zone are read
+     * under [cluster], under their gflag names, and set those gflags, which
+     * the log service and the log agent read. A flag already set (on the
+     * command line, or earlier) keeps its value, as for every other
+     * config-file setting. Init() calls it before it reads any other setting.
      *
-     * @param config_file_path The config file; empty means no file.
-     * @return false if a key names no gflag or its value is invalid for the
-     * flag; the flags before it in the section have been applied then.
+     * @param config_reader The parsed config file.
+     * @return false if a value is invalid for its flag; the settings before
+     * it have been applied then.
      */
-    static bool ApplyGflagsSection(const std::string &config_file_path);
+    static bool ApplyLogGroupLayoutSettings(const INIReader &config_reader);
 
     // Complete initialization by starting all services
     // Must be called after Init() and all engines have registered

@@ -124,10 +124,10 @@ more node groups than log groups and picks the hash rule. Code that decodes a
 node group from a number goes through the `tx_number.h` helpers, which skip the
 pin bit.
 
-A host that does not parse gflags from its own command line, such as EloqSQL's
-server, sets these and any other gflag through `name = value` lines under
-`[gflags]` in the config file (`DataSubstrate::ApplyGflagsSection`); a flag
-already set on the command line keeps that value.
+In a tx node's config file the three layout settings sit under `[cluster]`,
+next to `txlog_service_list` and `txlog_group_replica_num`, under their gflag
+names (`DataSubstrate::ApplyLogGroupLayoutSettings`); a flag set on the command
+line keeps its value. A standalone log server takes them as flags.
 
 A log server process may host replicas of several log groups. Each group has its
 own raft and log-state directories (`<path>/<group id>`). A RocksDB Cloud log
@@ -328,7 +328,7 @@ replica and `cdc_scan_parked_requests` on the leader, labelled by `lg_id`.
 | Replay records are selected and shipped back to tx recovery services | `eloq_log_service/include/log_shipping_agent.h`; `eloq_log_service/src/log_instance.cpp`; `tx_service/src/fault/log_replay_service.cpp` |
 | Startup selects in-process, external or mixed log-service deployment | `core/src/log_init.cpp`; `build_eloq_log_service.cmake`; `CMakeLists.txt` |
 | Log group count, start nodes and zone leaders; a transaction number's log group and the log group 0 pin | `tx_service/tx-log-protos/log_group_layout.h`; `tx_service/tx-log-protos/log_util.h`; `tx_service/tx-log-protos/log_agent.cpp`; `tx_service/tx-log-protos/tx_number.h`; `tx_service/src/cc/local_cc_handler.cpp`; `tx_service/tests/LogGroupLayout-Test.cpp` |
-| The config file's [gflags] section sets process gflags | `core/src/data_substrate.cpp`; `tx_service/tests/GflagsConfigSection-Test.cpp` |
+| The log group layout settings are read under [cluster] | `core/src/data_substrate.cpp`; `tx_service/tests/LogGroupLayoutConfig-Test.cpp` |
 | `CdcScan` merges data and DDL records up to the arrival-complete timestamp, with continuations | `eloq_log_service/include/cdc_scan.h`; `eloq_log_service/src/cdc_scan.cpp`; `eloq_log_service/src/log_instance.cpp`; `eloq_log_service/include/log_service.h` |
 | Idle scans park until the checkpoint advances, a deadline, cancellation or leader stop | `eloq_log_service/include/cdc_long_poll.h`; `eloq_log_service/src/cdc_long_poll.cpp` |
 | The DDL history, the CDC retention floor and the cluster gate slot live in the log state and its snapshot | `eloq_log_service/include/log_state.h`; `eloq_log_service/src/log_state_rocksdb_impl.cpp`; `eloq_log_service/src/log_state_rocksdb_cloud_impl.cpp` |

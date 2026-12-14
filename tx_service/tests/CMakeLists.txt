@@ -89,7 +89,7 @@ set(CATCH_MAIN_TESTS
     Rcu-Test
     RcuReclaim-Test
     LogGroupLayout-Test
-    GflagsConfigSection-Test
+    LogGroupLayoutConfig-Test
 )
 
 if(WITH_DATA_STORE STREQUAL "ELOQDSS_ROCKSDB" OR

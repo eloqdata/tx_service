@@ -24,15 +24,13 @@
 #include <gflags/gflags.h>
 #include <sys/sysinfo.h>
 
+#include <cassert>
 #include <filesystem>
 #include <iostream>
 #include <mutex>
-#include <string_view>
-#include <utility>
-#include <vector>
+#include <string>
 
 #include "INIReader.h"
-#include "ini.h"
 // clang-format off
 #include "tx_service.h"
 // clang-format on
@@ -133,61 +131,41 @@ DataSubstrate &DataSubstrate::Instance()
 namespace
 {
 /**
- * @brief inih callback that collects the name = value pairs of [gflags].
- *
- * @param user The std::vector<std::pair<std::string, std::string>> that
- * receives the pairs, in file order.
- * @param section Section of the pair.
- * @param name Key of the pair.
- * @param value Value of the pair.
- * @return 1, so that parsing continues.
+ * @brief The log group layout settings, read from [cluster] under their gflag
+ * names: they decide the log groups, so every node must give the same values.
  */
-int CollectGflagsSection(void *user,
-                         const char *section,
-                         const char *name,
-                         const char *value)
-{
-    if (std::string_view(section) == "gflags")
-    {
-        static_cast<std::vector<std::pair<std::string, std::string>> *>(user)
-            ->emplace_back(name, value);
-    }
-    return 1;
-}
+constexpr const char *kLogGroupLayoutSettings[] = {
+    "txlog_group_count", "txlog_node_zones", "txlog_leader_zone"};
 }  // namespace
 
-bool DataSubstrate::ApplyGflagsSection(const std::string &config_file_path)
+bool DataSubstrate::ApplyLogGroupLayoutSettings(const INIReader &config_reader)
 {
-    if (config_file_path.empty())
+    for (const char *name : kLogGroupLayoutSettings)
     {
-        return true;
-    }
-    std::vector<std::pair<std::string, std::string>> pairs;
-    ini_parse(config_file_path.c_str(), CollectGflagsSection, &pairs);
-    for (const auto &[name, value] : pairs)
-    {
-        GFLAGS_NAMESPACE::CommandLineFlagInfo info;
-        if (!GFLAGS_NAMESPACE::GetCommandLineFlagInfo(name.c_str(), &info))
+        if (!config_reader.HasValue("cluster", name))
         {
-            LOG(ERROR) << "[gflags] in " << config_file_path
-                       << ": no gflag named " << name;
-            return false;
+            continue;
         }
+        GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+        const bool defined =
+            GFLAGS_NAMESPACE::GetCommandLineFlagInfo(name, &info);
+        assert(defined);  // log_agent.cpp defines them
+        (void) defined;
         if (!info.is_default)
         {
-            LOG(INFO) << "[gflags] " << name
+            LOG(INFO) << "[cluster] " << name
                       << ": keeping the command-line value "
                       << info.current_value;
             continue;
         }
-        if (GFLAGS_NAMESPACE::SetCommandLineOption(name.c_str(), value.c_str())
-                .empty())
+        const std::string value = config_reader.GetString("cluster", name, "");
+        if (GFLAGS_NAMESPACE::SetCommandLineOption(name, value.c_str()).empty())
         {
-            LOG(ERROR) << "[gflags] in " << config_file_path << ": invalid "
-                       << "value \"" << value << "\" for " << name;
+            LOG(ERROR) << "[cluster] " << name << ": invalid value \"" << value
+                       << "\"";
             return false;
         }
-        LOG(INFO) << "[gflags] " << name << " = " << value;
+        LOG(INFO) << "[cluster] " << name << " = " << value;
     }
     return true;
 }
@@ -215,9 +193,9 @@ bool DataSubstrate::Init(const std::string &config_file_path)
         return false;
     }
 
-    // Before any other setting is read: [gflags] may set flags that the
-    // configuration below and the services started later depend on.
-    if (!ApplyGflagsSection(config_file_path))
+    // The log group layout settings are read through their gflags (by the
+    // log service and the log agent alike), so apply them first.
+    if (!ApplyLogGroupLayoutSettings(config_file_reader))
     {
         instance.init_state_ = InitState::NotInitialized;
         return false;
