@@ -248,8 +248,11 @@ static txlog::LogServerSettings SettingsFromFlags()
  *
  * @param settings The log server settings.
  * @param rocksdb_cloud_config The RocksDB Cloud config built from them.
+ * @return false if the log server did not start (a bad node list, or a
+ * configuration the server refuses, such as one cloud path for several log
+ * groups); it does not return while the server runs.
  */
-void launch(const txlog::LogServerSettings &settings
+bool launch(const txlog::LogServerSettings &settings
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
             ,
             const txlog::RocksDBCloudConfig &rocksdb_cloud_config
@@ -267,7 +270,7 @@ void launch(const txlog::LogServerSettings &settings
         {
             std::cout << "Failed to start LogServer: " << conf_err << std::endl;
         }
-        return;
+        return false;
     }
 
     uint64_t notify_checkpointer_threshold_size =
@@ -322,7 +325,7 @@ void launch(const txlog::LogServerSettings &settings
                          "details."
                       << std::endl;
         }
-        return;
+        return false;
     }
     if (!FLAGS_alsologtostderr)
     {
@@ -334,7 +337,7 @@ void launch(const txlog::LogServerSettings &settings
     {
         sleep(100);
     }
-    return;
+    return true;
 }
 
 void PrintHelloText()
@@ -433,9 +436,9 @@ int main(int argc, char *argv[])
 #if defined(LOG_STATE_TYPE_RKDB_S3)
     aws_init();
 #endif
-    launch(settings, rocksdb_cloud_config);
+    const bool started = launch(settings, rocksdb_cloud_config);
 #else
-    launch(settings);
+    const bool started = launch(settings);
 #endif
 
 #if defined(LOG_STATE_TYPE_RKDB_S3)
@@ -447,5 +450,7 @@ int main(int argc, char *argv[])
         std::cout << "LogServer Stopped." << std::endl;
     }
 
-    return 0;
+    // A failed start exits with a failure status, so that a supervisor sees
+    // it as one.
+    return started ? 0 : 1;
 }
