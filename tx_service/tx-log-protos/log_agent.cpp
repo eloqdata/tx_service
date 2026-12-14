@@ -109,8 +109,9 @@ DEFINE_uint32(
 DEFINE_string(txlog_node_zones,
               "",
               "Availability zone of each log node: a comma-separated list in "
-              "log node order, the same on every log and tx node. Only used "
-              "with --txlog_leader_zone.");
+              "log node order, the same on every log and tx node. Leaders go "
+              "to the leader zone: --txlog_leader_zone, or else the zone of "
+              "the log nodes that run in tx processes.");
 
 /**
  * @brief The availability zone the log groups' leaders should run in.
@@ -119,11 +120,15 @@ DEFINE_string(
     txlog_leader_zone,
     "",
     "Availability zone the log group leaders should run in; needs "
-    "--txlog_node_zones. A group is led by its start node if that node is in "
-    "the zone, otherwise by one of its nodes in the zone, spreading leaders as "
-    "evenly as possible over the zone's nodes; a group with no node in the "
-    "zone keeps its start node. The same on every log and tx node. Do not "
-    "combine with the WITH_CLOUD_AZ_INFO prefer_zone/current_zone settings.");
+    "--txlog_node_zones. Leave it empty when tx nodes run log servers in "
+    "process: the leader zone is then their zone, which they must share. "
+    "Group g is led by the log node in node group g's tx process if that "
+    "node is in the zone and there are as many log groups as node groups, "
+    "else by its start node if in the zone, else by one of its nodes in the "
+    "zone, spreading leaders as evenly as possible; a group with no node in "
+    "the zone keeps its start node. The same on every log and tx node. Do "
+    "not combine with the WITH_CLOUD_AZ_INFO prefer_zone/current_zone "
+    "settings.");
 
 namespace txlog
 {
@@ -163,6 +168,33 @@ void LogAgent::Init(std::vector<std::string> &ip_list,
         bundled_group_ids.push_back(group.first);
     }
     AddBundlers(bundled_group_ids);
+
+    // The rule for unpinned transaction numbers. The node group rule needs a
+    // log group per node group, each led from inside a tx process, so that a
+    // coordinator's commit record can stay in its own process. Every input
+    // is configuration all nodes share, so every node picks the same rule.
+    const std::vector<uint32_t> tx_log_nodes =
+        LogUtil::TxLogNodes(ip_list, port_list);
+    bool node_group_rule =
+        !tx_log_nodes.empty() && tx_log_nodes.size() == log_group_cnt_;
+    for (const auto &[log_group_id, raft_group_config] :
+         log_raft_group_config.first)
+    {
+        const uint32_t leader = raft_group_config.group_nodes_.front();
+        node_group_rule =
+            node_group_rule &&
+            std::find(tx_log_nodes.begin(), tx_log_nodes.end(), leader) !=
+                tx_log_nodes.end();
+    }
+    {
+        std::unique_lock<std::shared_mutex> lock(config_map_mutex_);
+        node_group_rule_ = node_group_rule;
+        first_log_group_id_ = start_log_group_id;
+    }
+    LOG(INFO) << "Log agent: " << log_group_cnt_ << " log groups for "
+              << tx_log_nodes.size() << " node groups; a transaction logs to "
+              << (node_group_rule ? "the log group of its node group"
+                                  : "log group (transaction number % count)");
 
     for (auto &[log_group_id, raft_group_config] : log_raft_group_config.first)
     {
@@ -239,12 +271,20 @@ void LogAgent::Init(std::vector<std::string> &ip_list,
 uint32_t LogAgent::LogGroupIdOfTx(uint64_t tx_number)
 {
     std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
-    assert(!log_group_ids_.empty());
+    assert(log_group_cnt_ > 0 && log_group_cnt_ <= log_group_ids_.size());
     if (TxNumberPinnedToLogGroup0(tx_number))
     {
-        return *std::min_element(log_group_ids_.begin(), log_group_ids_.end());
+        return first_log_group_id_;
     }
-    assert(log_group_cnt_ <= log_group_ids_.size());
+    if (node_group_rule_)
+    {
+        // The node group id is the log group id, modulo the group count: a
+        // node group added at runtime, before log groups can be added with
+        // it, still finds an existing group, the same one on every node.
+        // Group ids run from first_log_group_id_.
+        const uint32_t ng = TxNumberNodeGroup(tx_number);
+        return first_log_group_id_ + ng % log_group_cnt_;
+    }
     return log_group_ids_[tx_number % log_group_cnt_];
 }
 

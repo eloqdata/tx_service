@@ -32,6 +32,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "log_group_layout.h"
@@ -42,9 +43,9 @@
 /**
  * @file
  * @brief Log group layouts: the group count and start nodes
- * (txlog::ComputeLogGroupLayout), designated leaders by zone, the flags that
- * LogUtil::GenerateLogRaftGroupConfig reads, and how the log agent maps a
- * transaction number to its log group (LogAgent::LogGroupIdOfTx).
+ * (txlog::ComputeLogGroupLayout), designated leaders by zone and tx node, the
+ * inputs LogUtil::GenerateLogRaftGroupConfig reads, and how the log agent maps
+ * a transaction number to its log group (LogAgent::LogGroupIdOfTx).
  *
  * No log server runs; the agent only computes its groups from the node list.
  */
@@ -86,6 +87,7 @@ std::pair<std::unordered_map<uint32_t, std::vector<uint32_t>>, uint32_t> Layout(
  * @param count Number of groups; 0 for the default.
  * @param zones Each node's zone, or empty.
  * @param leader_zone The leader zone, or empty.
+ * @param tx_log_nodes Per node group, the log node in its tx process.
  * @return The groups in order.
  */
 std::vector<txlog::LogGroupPlacement> Placements(
@@ -93,14 +95,61 @@ std::vector<txlog::LogGroupPlacement> Placements(
     uint32_t replicas,
     uint32_t count,
     const std::vector<std::string> &zones = {},
-    const std::string &leader_zone = "")
+    const std::string &leader_zone = "",
+    const std::vector<uint32_t> &tx_log_nodes = {})
 {
     std::vector<txlog::LogGroupPlacement> groups;
     const std::string err = txlog::ComputeLogGroupLayout(
-        nodes, replicas, count, zones, leader_zone, &groups);
+        nodes, replicas, count, zones, leader_zone, tx_log_nodes, &groups);
     REQUIRE(err.empty());
     return groups;
 }
+
+/**
+ * @brief The error a layout gives, empty if it is valid.
+ *
+ * @param nodes Number of log nodes.
+ * @param zones Each node's zone, or empty.
+ * @param leader_zone The leader zone, or empty.
+ * @param tx_log_nodes Per node group, the log node in its tx process.
+ * @return The error message.
+ */
+std::string LayoutError(uint32_t nodes,
+                        const std::vector<std::string> &zones,
+                        const std::string &leader_zone,
+                        const std::vector<uint32_t> &tx_log_nodes)
+{
+    std::vector<txlog::LogGroupPlacement> groups;
+    return txlog::ComputeLogGroupLayout(
+        nodes, nodes, 0, zones, leader_zone, tx_log_nodes, &groups);
+}
+
+/**
+ * @brief Sets the node group log addresses for one test and clears them
+ * afterwards, as they are process-wide.
+ */
+struct NodeGroupLogAddresses
+{
+    /**
+     * @brief Records the addresses.
+     * @param ports Per node group, the log port of its tx node on 127.0.0.1;
+     * 0 for a node group without one.
+     */
+    explicit NodeGroupLogAddresses(const std::vector<uint16_t> &ports)
+    {
+        std::vector<std::pair<std::string, uint16_t>> addresses;
+        for (uint16_t port : ports)
+        {
+            addresses.emplace_back(port == 0 ? "" : "127.0.0.1", port);
+        }
+        txlog::LogUtil::SetNodeGroupLogAddresses(std::move(addresses));
+    }
+
+    ~NodeGroupLogAddresses()
+    {
+        txlog::LogUtil::SetNodeGroupLogAddresses({});
+    }
+};
 
 /**
  * @brief How many groups list each node.
@@ -124,39 +173,61 @@ std::vector<size_t> Hosted(const std::vector<txlog::LogGroupPlacement> &groups,
 }
 
 /**
- * @brief Smallest possible largest number of groups one leader-zone node
- * leads, by trying every choice for the groups rule 2 places.
+ * @brief Smallest possible largest number of groups one candidate node leads,
+ * by trying every choice for the groups step 4 places.
+ *
+ * Steps 1-3 are applied here independently of ComputeLogGroupLayout.
  *
  * @param groups The layout; only start nodes and membership are used.
  * @param zones Each node's zone.
  * @param leader_zone The leader zone.
- * @return The optimum, counting the start nodes rule 1 fixes.
+ * @param tx_log_nodes Per node group, the log node in its tx process.
+ * @return The optimum, counting the leaders steps 2 and 3 fix.
  */
 size_t BruteForceMaxLoad(const std::vector<txlog::LogGroupPlacement> &groups,
                          const std::vector<std::string> &zones,
-                         const std::string &leader_zone)
+                         const std::string &leader_zone,
+                         const std::vector<uint32_t> &tx_log_nodes)
 {
     std::vector<size_t> load(zones.size(), 0);
-    std::vector<std::vector<uint32_t>> choices;
-    for (const txlog::LogGroupPlacement &group : groups)
+    std::vector<std::vector<uint32_t>> in_zone(groups.size());
+    std::vector<bool> fixed(groups.size(), false);
+    for (size_t g = 0; g < groups.size(); ++g)
     {
-        if (zones[group.start_node] == leader_zone)
-        {
-            ++load[group.start_node];
-            continue;
-        }
-        std::vector<uint32_t> in_zone;
-        for (uint32_t n : group.nodes)
+        for (uint32_t n : groups[g].nodes)
         {
             if (zones[n] == leader_zone)
             {
-                in_zone.push_back(n);
+                in_zone[g].push_back(n);
             }
         }
-        if (!in_zone.empty())
+        const uint32_t tx_node =
+            g < tx_log_nodes.size() ? tx_log_nodes[g] : UINT32_MAX;
+        if (in_zone[g].empty())
         {
-            choices.push_back(in_zone);
+            fixed[g] = true;  // step 1
         }
+        else if (std::find(in_zone[g].begin(), in_zone[g].end(), tx_node) !=
+                 in_zone[g].end())
+        {
+            ++load[tx_node];  // step 2
+            fixed[g] = true;
+        }
+    }
+    std::vector<std::vector<uint32_t>> choices;
+    for (size_t g = 0; g < groups.size(); ++g)
+    {
+        if (fixed[g])
+        {
+            continue;
+        }
+        const uint32_t start = groups[g].start_node;
+        if (load[start] == 0 && zones[start] == leader_zone)
+        {
+            ++load[start];  // step 3
+            continue;
+        }
+        choices.push_back(in_zone[g]);
     }
     size_t best = SIZE_MAX;
     std::vector<size_t> pick(choices.size(), 0);
@@ -309,20 +380,28 @@ TEST_CASE("Every count gives distinct starts and an even spread",
 TEST_CASE("Invalid layouts are refused", "[LogGroupLayout]")
 {
     std::vector<txlog::LogGroupPlacement> groups;
-    CHECK_FALSE(txlog::ComputeLogGroupLayout(4, 3, 5, {}, "", &groups).empty());
-    CHECK_FALSE(txlog::ComputeLogGroupLayout(4, 0, 0, {}, "", &groups).empty());
-    CHECK_FALSE(txlog::ComputeLogGroupLayout(4, 5, 0, {}, "", &groups).empty());
+    CHECK_FALSE(
+        txlog::ComputeLogGroupLayout(4, 3, 5, {}, "", {}, &groups).empty());
+    CHECK_FALSE(
+        txlog::ComputeLogGroupLayout(4, 0, 0, {}, "", {}, &groups).empty());
+    CHECK_FALSE(
+        txlog::ComputeLogGroupLayout(4, 5, 0, {}, "", {}, &groups).empty());
     // A zone per node, no empty entry, and a leader zone some node is in.
-    CHECK_FALSE(txlog::ComputeLogGroupLayout(3, 3, 0, {"a", "b"}, "a", &groups)
-                    .empty());
     CHECK_FALSE(
-        txlog::ComputeLogGroupLayout(2, 2, 0, {"a", ""}, "a", &groups).empty());
+        txlog::ComputeLogGroupLayout(3, 3, 0, {"a", "b"}, "a", {}, &groups)
+            .empty());
     CHECK_FALSE(
-        txlog::ComputeLogGroupLayout(2, 2, 0, {}, "a", &groups).empty());
-    CHECK_FALSE(txlog::ComputeLogGroupLayout(2, 2, 0, {"a", "b"}, "c", &groups)
-                    .empty());
+        txlog::ComputeLogGroupLayout(2, 2, 0, {"a", ""}, "a", {}, &groups)
+            .empty());
+    CHECK_FALSE(
+        txlog::ComputeLogGroupLayout(2, 2, 0, {}, "a", {}, &groups).empty());
+    CHECK_FALSE(
+        txlog::ComputeLogGroupLayout(2, 2, 0, {"a", "b"}, "c", {}, &groups)
+            .empty());
+    // A tx node's log node must be in the list.
+    CHECK_FALSE(LayoutError(2, {}, "", {0, 2}).empty());
     // No nodes: no groups.
-    CHECK(txlog::ComputeLogGroupLayout(0, 0, 0, {}, "", &groups).empty());
+    CHECK(txlog::ComputeLogGroupLayout(0, 0, 0, {}, "", {}, &groups).empty());
     CHECK(groups.empty());
 
     CHECK(txlog::SplitLogNodeZones("") == std::vector<std::string>{});
@@ -375,56 +454,185 @@ TEST_CASE("Zone leaders follow the rules and spread optimally",
     {
         for (uint32_t replicas = 1; replicas <= std::min(nodes, 3u); ++replicas)
         {
+            const uint32_t default_count = (nodes + replicas - 1) / replicas;
             for (uint32_t count = 1; count <= nodes; ++count)
             {
+                const uint32_t in_effect = std::max(count, default_count);
                 for (uint32_t mask = 1; mask < (1u << nodes); ++mask)
                 {
                     std::vector<std::string> zones;
+                    std::vector<uint32_t> zone_a;
                     for (uint32_t n = 0; n < nodes; ++n)
                     {
                         zones.push_back((mask >> n) & 1 ? "a" : "b");
+                        if ((mask >> n) & 1)
+                        {
+                            zone_a.push_back(n);
+                        }
                     }
-                    CAPTURE(nodes, replicas, count, mask);
-                    auto groups =
-                        Placements(nodes, replicas, count, zones, "a");
-                    std::vector<size_t> led(nodes, 0);
-                    for (const auto &group : groups)
+                    // Tx nodes on zone-a log nodes (they share one zone), in
+                    // both orders, padded with node groups whose tx node runs
+                    // no log server: one per log group, where step 2
+                    // applies, and one more, where it does not.
+                    std::vector<std::vector<uint32_t>> tx_variants{{}};
+                    for (bool reverse : {false, true})
                     {
-                        const uint32_t leader = group.nodes.front();
-                        // The members are the run, reordered.
-                        std::vector<uint32_t> run;
-                        for (uint32_t i = 0; i < replicas; ++i)
+                        std::vector<uint32_t> order = zone_a;
+                        if (reverse)
                         {
-                            run.push_back((group.start_node + i) % nodes);
+                            std::reverse(order.begin(), order.end());
                         }
-                        std::vector<uint32_t> members = group.nodes;
-                        std::sort(run.begin(), run.end());
-                        std::sort(members.begin(), members.end());
-                        CHECK(members == run);
-                        bool has_zone_node = false;
-                        for (uint32_t n : group.nodes)
+                        for (uint32_t size : {in_effect, in_effect + 1})
                         {
-                            has_zone_node = has_zone_node || zones[n] == "a";
-                        }
-                        if (zones[group.start_node] == "a" || !has_zone_node)
-                        {
-                            CHECK(leader == group.start_node);
-                        }
-                        else
-                        {
-                            CHECK(zones[leader] == "a");
-                        }
-                        if (zones[leader] == "a")
-                        {
-                            ++led[leader];
+                            std::vector<uint32_t> tx(size, UINT32_MAX);
+                            for (uint32_t i = 0; i < size && i < order.size();
+                                 ++i)
+                            {
+                                tx[i] = order[i];
+                            }
+                            tx_variants.push_back(tx);
                         }
                     }
-                    CHECK(*std::max_element(led.begin(), led.end()) ==
-                          BruteForceMaxLoad(groups, zones, "a"));
+                    for (const std::vector<uint32_t> &tx_log_nodes :
+                         tx_variants)
+                    {
+                        CAPTURE(nodes, replicas, count, mask, tx_log_nodes);
+                        auto groups = Placements(
+                            nodes, replicas, count, zones, "a", tx_log_nodes);
+                        REQUIRE(groups.size() == in_effect);
+                        const bool prefer = tx_log_nodes.size() == in_effect;
+                        std::vector<size_t> led(nodes, 0);
+                        std::vector<bool> led_by_tx_node(nodes, false);
+                        for (uint32_t g = 0; g < groups.size(); ++g)
+                        {
+                            const auto &group = groups[g];
+                            const uint32_t leader = group.nodes.front();
+                            // The members are the run, reordered.
+                            std::vector<uint32_t> run;
+                            for (uint32_t i = 0; i < replicas; ++i)
+                            {
+                                run.push_back((group.start_node + i) % nodes);
+                            }
+                            std::vector<uint32_t> members = group.nodes;
+                            std::sort(run.begin(), run.end());
+                            std::sort(members.begin(), members.end());
+                            CHECK(members == run);
+                            bool has_zone_node = false;
+                            for (uint32_t n : group.nodes)
+                            {
+                                has_zone_node =
+                                    has_zone_node || zones[n] == "a";
+                            }
+                            const uint32_t tx_node = g < tx_log_nodes.size()
+                                                         ? tx_log_nodes[g]
+                                                         : UINT32_MAX;
+                            const bool tx_node_in_group =
+                                std::find(group.nodes.begin(),
+                                          group.nodes.end(),
+                                          tx_node) != group.nodes.end();
+                            if (!has_zone_node)
+                            {
+                                CHECK(leader == group.start_node);
+                            }
+                            else if (prefer && tx_node_in_group)
+                            {
+                                CHECK(leader == tx_node);
+                                led_by_tx_node[tx_node] = true;
+                            }
+                            else
+                            {
+                                CHECK(zones[leader] == "a");
+                            }
+                            if (zones[leader] == "a")
+                            {
+                                ++led[leader];
+                            }
+                        }
+                        // Step 3: an in-zone start node leads its group
+                        // unless step 2 chose another leader for it, or chose
+                        // the start node for another group.
+                        for (uint32_t g = 0; g < groups.size(); ++g)
+                        {
+                            const auto &group = groups[g];
+                            if (zones[group.start_node] == "a" &&
+                                !led_by_tx_node[group.start_node] &&
+                                group.nodes.front() != group.start_node)
+                            {
+                                CHECK(prefer);
+                                CHECK(group.nodes.front() == tx_log_nodes[g]);
+                            }
+                        }
+                        CHECK(*std::max_element(led.begin(), led.end()) ==
+                              BruteForceMaxLoad(groups,
+                                                zones,
+                                                "a",
+                                                prefer
+                                                    ? tx_log_nodes
+                                                    : std::vector<uint32_t>{}));
+                    }
                 }
             }
         }
     }
+}
+
+TEST_CASE("Tx nodes lead their node group's log group", "[LogGroupLayout]")
+{
+    // Fewer log groups than node groups (the hash rule): group g does not
+    // serve node group g, and the start nodes keep leading. Four nodes and
+    // four node groups: lg1 = (3,0,1) stays led by node 3, although tx node 1
+    // runs node 1.
+    auto kept = Placements(4, 3, 0, {}, "", {0, 1, 2, 3});
+    CHECK(kept[0].nodes == std::vector<uint32_t>{0, 1, 2});
+    CHECK(kept[1].nodes == std::vector<uint32_t>{3, 0, 1});
+
+    // The ring with tx node i on log node i+1: group i = (i, i+1, i+2) is
+    // led by node i+1.
+    auto shifted = Placements(6, 3, 6, {}, "", {1, 2, 3, 4, 5, 0});
+    for (uint32_t g = 0; g < 6; ++g)
+    {
+        CHECK(shifted[g].nodes.front() == (g + 1) % 6);
+    }
+
+    // The multi-zone deployment: tx nodes T0-T2 in zone a run log servers;
+    // log-only nodes in zones b and c. Listed T0,B0,C0,T1,B1,C1,T2,B2,C2,
+    // each group is one node per zone, and with no leader zone named it is
+    // the tx nodes' zone.
+    const std::vector<std::string> zones{
+        "a", "b", "c", "a", "b", "c", "a", "b", "c"};
+    auto multi_zone = Placements(9, 3, 3, zones, "", {0, 3, 6});
+    CHECK(multi_zone[0].nodes == std::vector<uint32_t>{0, 1, 2});
+    CHECK(multi_zone[1].nodes == std::vector<uint32_t>{3, 4, 5});
+    CHECK(multi_zone[2].nodes == std::vector<uint32_t>{6, 7, 8});
+    // Listed so that a tx node is not a group's start node, the group's tx
+    // node still leads: B0,T0,C0,...
+    const std::vector<std::string> zones_shifted{
+        "b", "a", "c", "b", "a", "c", "b", "a", "c"};
+    auto tx_led = Placements(9, 3, 3, zones_shifted, "", {1, 4, 7});
+    CHECK(tx_led[0].nodes == std::vector<uint32_t>{1, 0, 2});
+    CHECK(tx_led[1].nodes == std::vector<uint32_t>{4, 3, 5});
+    CHECK(tx_led[2].nodes == std::vector<uint32_t>{7, 6, 8});
+
+    // A named leader zone wins over the tx nodes' zone, with a warning.
+    auto named = Placements(9, 3, 3, zones, "b", {0, 3, 6});
+    CHECK(named[0].nodes.front() == 1);
+    std::vector<txlog::LogGroupPlacement> groups;
+    std::string warning;
+    CHECK(txlog::ComputeLogGroupLayout(
+              9, 3, 3, zones, "b", {0, 3, 6}, &groups, &warning)
+              .empty());
+    CHECK_FALSE(warning.empty());
+    CHECK(txlog::ComputeLogGroupLayout(
+              9, 3, 3, zones, "a", {0, 3, 6}, &groups, &warning)
+              .empty());
+    CHECK(warning.empty());
+
+    // Tx nodes in two zones are refused, leader zone named or not; zones
+    // without tx nodes or a leader zone change nothing.
+    CHECK_FALSE(LayoutError(3, {"a", "b", "c"}, "", {0, 1}).empty());
+    CHECK_FALSE(LayoutError(3, {"a", "b", "c"}, "a", {0, 1}).empty());
+    CHECK(LayoutError(3, {"a", "b", "c"}, "", {}).empty());
+    CHECK(LayoutError(3, {"a", "b", "c"}, "", {0, UINT32_MAX}).empty());
 }
 
 TEST_CASE("The flags reach the generated group configs", "[LogGroupLayout]")
@@ -506,5 +714,87 @@ TEST_CASE("The agent maps a transaction number to one log group",
         // Pinned: log group 0, the lowest id (5 here), whatever the number.
         CHECK(agent.LogGroupIdOfTx(txn | txlog::kTxNumberPinnedToLogGroup0) ==
               5);
+    }
+}
+
+TEST_CASE("Tx node addresses reach the generated group configs",
+          "[LogGroupLayout]")
+{
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    FLAGS_txlog_group_count = 3;
+    // Node group 0's tx node runs log node 1, node group 1's log node 2 and
+    // node group 2's log node 0.
+    NodeGroupLogAddresses addresses({2, 3, 1});
+
+    std::vector<std::string> ips(3, "127.0.0.1");
+    std::vector<uint16_t> ports = {1, 2, 3};
+    CHECK(txlog::LogUtil::TxLogNodes(ips, ports) ==
+          std::vector<uint32_t>{1, 2, 0});
+    auto config = txlog::LogUtil::GenerateLogRaftGroupConfig(ips, ports, 0, 3);
+    REQUIRE(config.first.size() == 3);
+    // Ring group 0 is (0,1,2); tx node 0's log node 1 leads it.
+    CHECK(config.first.at(0).group_conf_ ==
+          "127.0.0.1:2:0,127.0.0.1:1:0,127.0.0.1:3:0");
+    CHECK(config.first.at(1).group_nodes_.front() == 2);
+    CHECK(config.first.at(2).group_nodes_.front() == 0);
+}
+
+TEST_CASE("The agent picks the node group rule when tx nodes lead every group",
+          "[LogGroupLayout]")
+{
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    std::vector<std::string> ips(3, "127.0.0.1");
+    std::vector<uint16_t> ports = {1, 2, 3};
+    /** A number coordinated by a node group. */
+    auto txn_of = [](uint64_t ng) { return (ng << 42) | (uint64_t{1} << 32); };
+
+    SECTION("One log group per node group, each led in a tx process")
+    {
+        FLAGS_txlog_group_count = 3;
+        NodeGroupLogAddresses addresses({1, 2, 3});
+        txlog::LogAgent agent;
+        agent.Init(ips, ports, 0, 3);
+        CHECK(agent.MapsByNodeGroup());
+        for (uint64_t ng = 0; ng < 3; ++ng)
+        {
+            CHECK(agent.LogGroupIdOfTx(txn_of(ng)) == ng);
+            CHECK(agent.LogGroupIdOfTx(txn_of(ng) + 1) == ng);
+            CHECK(agent.LogGroupIdOfTx(txn_of(ng) |
+                                       txlog::kTxNumberPinnedToLogGroup0) == 0);
+        }
+        // A node group without a log group of its id falls back to the
+        // modulo.
+        CHECK(agent.LogGroupIdOfTx(txn_of(4)) == 1);
+    }
+
+    SECTION("A group led outside a tx process keeps the hash rule")
+    {
+        FLAGS_txlog_group_count = 3;
+        // Node group 2 has no tx node address: ring group 2 is led by its
+        // start node, log node 2, which runs in no tx process.
+        NodeGroupLogAddresses addresses({1, 2, 0});
+        txlog::LogAgent agent;
+        agent.Init(ips, ports, 0, 3);
+        CHECK_FALSE(agent.MapsByNodeGroup());
+        CHECK(agent.LogGroupIdOfTx(txn_of(2)) ==
+              agent.LogGroupId(txn_of(2) % 3));
+    }
+
+    SECTION("Fewer log groups than node groups keep the hash rule")
+    {
+        // The default layout: one group of three for three node groups.
+        NodeGroupLogAddresses addresses({1, 2, 3});
+        txlog::LogAgent agent;
+        agent.Init(ips, ports, 0, 3);
+        CHECK(agent.LogGroupCount() == 1);
+        CHECK_FALSE(agent.MapsByNodeGroup());
+    }
+
+    SECTION("No tx node addresses: the hash rule")
+    {
+        FLAGS_txlog_group_count = 3;
+        txlog::LogAgent agent;
+        agent.Init(ips, ports, 0, 3);
+        CHECK_FALSE(agent.MapsByNodeGroup());
     }
 }

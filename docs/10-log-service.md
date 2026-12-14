@@ -34,9 +34,15 @@ checkpoint, replay, transaction-recovery, and membership operations through the
 
 The log service may be started in process by Data Substrate or reached through
 configured external endpoints. Both modes use the same protobuf and `LogAgent`
-boundary. A log group is an independent braft replication group and therefore
-an independent availability and throughput unit. The in-process service also
-maintains recovery metadata when transaction WAL is disabled.
+boundary. Without `txlog_service_list` the log nodes are the tx nodes, each
+running a log server at its tx port + 2. With the list, a tx node runs a log
+server in process exactly when its address (tx port + 2) is in the list, with
+its index as the log node id; the other entries are standalone log servers
+(`launch_sv`). A list may therefore mix the two, e.g. leaders inside the tx
+processes of one zone and followers on log-only nodes in other zones. A log
+group is an independent braft replication group and therefore an independent
+availability and throughput unit. The in-process service also maintains
+recovery metadata when transaction WAL is disabled.
 
 Each transaction writes its durable record to one selected log group, even when
 its affected data spans several CC NGs. Consequently, recovery of one CC NG
@@ -62,13 +68,30 @@ that differ by at most one. G cannot exceed N.
 
 Each group lists its designated leader first, which makes it the preferred
 leader that braft's election and the leader transfer return leadership to
-(`LogInstance::IsPreferLeader`). Without zones that is the start node.
-`--txlog_node_zones` gives every node's availability zone, in node order, and
-`--txlog_leader_zone` the zone leaders should run in. A group is then led by its
-start node if that node is in the leader zone; otherwise by one of its nodes in
-the zone, chosen to make the largest number of groups one zone node leads as
-small as possible; a group with no node in the zone keeps its start node. These
-three flags are set identically on every log and tx node when the cluster is
+(`LogInstance::IsPreferLeader`). `--txlog_node_zones` gives every node's
+availability zone, in node order, and `--txlog_leader_zone` the zone leaders
+should run in. Zones assume that the tx nodes run in one zone, with the log
+groups' leaders there and their followers in other zones. When zones are given,
+the log nodes in tx processes must share one zone (otherwise the node refuses to
+start), and the leader zone defaults to it; a named leader zone overrides it,
+with a warning when they differ. A separate log service, with no log node in a
+tx process, names the zone. A group's candidates are its nodes in the leader
+zone, or all of its nodes without one, and group g is led by:
+
+1. its start node, if it has no candidate;
+2. else the log node in node group g's tx process, if that node is a
+   candidate;
+3. else its start node, if that is a candidate not chosen in step 2;
+4. else the candidate that makes the largest number of groups one node leads
+   as small as possible, counting steps 2 and 3 (ties to the lower node).
+
+Step 2 applies only when there are as many log groups as node groups, because
+only then does group g serve node group g (the node group rule below); under the
+hash rule the start node keeps leading, as it always has. Only tx processes know
+where the tx nodes run (`LogUtil::SetNodeGroupLogAddresses`, set by
+`log_init.cpp`); a standalone log server derives its groups and leaders from its
+own node list and start group id, which must agree with the tx nodes' view.
+These flags are set identically on every log and tx node when the cluster is
 created. The older `WITH_CLOUD_AZ_INFO` build option (each node's
 `prefer_zone`/`current_zone`, with every preferred-zone node racing for
 leadership) is separate; do not combine the two.
@@ -81,9 +104,25 @@ group without the transaction's record answers that it did not. The number is
 42-62 and its core in bits 32-41 (`tx_number.h`). A transaction pinned to log
 group 0 carries bit 63 and always maps to log group 0; cluster-scale, data
 migration and cluster gate transactions are pinned, because their progress
-lives in log group 0's state. Any other number maps to the group at index
-`number % G`. Code that decodes a node group from a number goes through the
-`tx_number.h` helpers, which skip the pin bit.
+lives in log group 0's state. Any other number follows one of two rules,
+which `LogAgent::Init` chooses from configuration every node shares:
+
+- the node group rule, when there are as many log groups as node groups and
+  every group's designated leader runs in a tx process: the group whose id is
+  the coordinator's node group, modulo the group count (a node group added at
+  runtime, before log groups can be added with it, still finds a group). A
+  coordinator's commit record then goes to the log leader in its own process
+  whenever step 2 placed it there. A node group is added together with its log
+  group.
+- otherwise the hash rule: the group at index `number % G`. Only this rule
+  lets tx nodes and log nodes scale independently.
+
+Switching rules changes where unfinished transactions' records are looked up, so
+it needs a full-cluster restart, never a rolling one; that includes the first
+restart after adding a node group under the node group rule, which then finds
+more node groups than log groups and picks the hash rule. Code that decodes a
+node group from a number goes through the `tx_number.h` helpers, which skip the
+pin bit.
 
 A host that does not parse gflags from its own command line, such as EloqSQL's
 server, sets these and any other gflag through `name = value` lines under
@@ -287,7 +326,7 @@ replica and `cdc_scan_parked_requests` on the leader, labelled by `lg_id`.
 | `LogAgent` implements the tx-side `TxLog` client boundary and leader refresh | `tx_service/include/txlog.h`; `tx_service/tx-log-protos/log_agent.h`; `tx_service/tx-log-protos/log_agent.cpp` |
 | WAL, replay, checkpoint, recovery, and staged-operation wire contracts are defined in protobuf | `tx_service/tx-log-protos/log.proto` |
 | Replay records are selected and shipped back to tx recovery services | `eloq_log_service/include/log_shipping_agent.h`; `eloq_log_service/src/log_instance.cpp`; `tx_service/src/fault/log_replay_service.cpp` |
-| Startup selects in-process or external log-service deployment | `core/src/log_init.cpp`; `build_eloq_log_service.cmake`; `CMakeLists.txt` |
+| Startup selects in-process, external or mixed log-service deployment | `core/src/log_init.cpp`; `build_eloq_log_service.cmake`; `CMakeLists.txt` |
 | Log group count, start nodes and zone leaders; a transaction number's log group and the log group 0 pin | `tx_service/tx-log-protos/log_group_layout.h`; `tx_service/tx-log-protos/log_util.h`; `tx_service/tx-log-protos/log_agent.cpp`; `tx_service/tx-log-protos/tx_number.h`; `tx_service/src/cc/local_cc_handler.cpp`; `tx_service/tests/LogGroupLayout-Test.cpp` |
 | The config file's [gflags] section sets process gflags | `core/src/data_substrate.cpp`; `tx_service/tests/GflagsConfigSection-Test.cpp` |
 | `CdcScan` merges data and DDL records up to the arrival-complete timestamp, with continuations | `eloq_log_service/include/cdc_scan.h`; `eloq_log_service/src/cdc_scan.cpp`; `eloq_log_service/src/log_instance.cpp`; `eloq_log_service/include/log_service.h` |

@@ -24,10 +24,13 @@
  * @brief Which log nodes replicate each log group, and which of them leads.
  *
  * Every log node and every tx node computes the layout on its own from the
- * same inputs: the log node list, the replica count R, the group count G and,
- * optionally, each node's availability zone and the zone leaders should run
- * in. Nothing is exchanged at runtime, so these inputs must be identical on
- * every process of a cluster and must not change after it is created.
+ * same inputs: the log node list, the replica count R, the group count G,
+ * optionally each node's availability zone and the zone leaders should run
+ * in, and, in a tx process, which log nodes run inside tx processes. Nothing
+ * is exchanged at runtime, so these inputs must be identical on every process
+ * of a cluster and must not change after it is created. A standalone log
+ * server knows no tx nodes; its own node list (with its start group id)
+ * decides its groups and leaders, and must agree with the tx nodes' view.
  *
  * Group g replicates the R consecutive nodes from its start node, wrapping past
  * the end of the list. With N nodes there are at least ceil(N / R) groups, so
@@ -41,19 +44,32 @@
  * most one between any two nodes.
  *
  * A group's first node is its designated (preferred) leader: braft's election
- * and the log service's leader transfer bring leadership back to it. Without
- * zones that is the start node. With a leader zone it is chosen as follows:
- * 1. the start node, if it is in the leader zone;
- * 2. else one of the group's nodes in the leader zone, chosen so that the
- *    largest number of groups any leader-zone node leads is as small as it
- *    can be (leaders spread over the zone's nodes, stacking only when the zone
- *    has too few);
- * 3. else, with no node of the group in the leader zone, the start node.
+ * and the log service's leader transfer bring leadership back to it. The
+ * candidates of group g are its nodes in the leader zone, or all its nodes
+ * without one; tx node g is node group g's tx node. Group g is led by
+ * 1. its start node, if it has no candidate;
+ * 2. else the log node in tx node g's process, if that node is a candidate;
+ * 3. else its start node, if that is a candidate not chosen in step 2;
+ * 4. else one of its candidates, chosen so that the largest number of groups
+ *    one node leads, counting steps 2 and 3, is as small as it can be (ties
+ *    to the lower node index).
+ * Step 2 applies only when there are as many log groups as node groups: only
+ * then does group g serve node group g (the node group rule, log_agent.h).
+ * Under the hash rule every node group writes to every group, and the start
+ * node keeps leading, as it always has.
+ *
+ * Zones assume that the tx nodes run in one zone, with the log groups'
+ * leaders in that zone and their followers in others. When zones are given,
+ * the log nodes in tx processes must therefore share one zone, and the leader
+ * zone defaults to it. --txlog_leader_zone overrides it (a warning when it
+ * differs); a separate log service, with no log node in a tx process, must
+ * name it.
  *
  * Kept free of brpc, braft and gflags so the rules can be tested on their own.
  */
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -113,7 +129,7 @@ namespace detail
  * groups' leaders along augmenting paths (Kuhn's matching) when needed.
  *
  * @param group The group to place.
- * @param candidates Leader-zone nodes of each group, in run order.
+ * @param candidates Leader candidates of each group, by node index.
  * @param capacity Groups each node may still lead within the current cap.
  * @param[in,out] led_by_node Groups this pass assigned to each node.
  * @param[in,out] visited Nodes already tried on this augmenting path.
@@ -163,9 +179,15 @@ inline bool AssignLeader(uint32_t group,
  * @param group_count Number of groups (G), at most N; below ceil(N / R),
  * including 0, it means ceil(N / R).
  * @param node_zones Each node's zone in node order, or empty for no zones.
- * @param leader_zone The zone leaders should run in, or empty for none.
+ * @param leader_zone_setting The zone leaders should run in, or empty to
+ * derive it from the tx nodes' zone (or for none).
+ * @param tx_log_nodes For each node group (index), the log node in its tx
+ * node's process, or UINT32_MAX if that process runs none; empty outside a tx
+ * process.
  * @param[out] groups Receives the groups in order; its size is the group
  * count in effect.
+ * @param[out] warning If not null, receives a warning for a valid but
+ * questionable setting; empty if there is none.
  * @return An error message; empty on success.
  */
 inline std::string ComputeLogGroupLayout(
@@ -173,10 +195,16 @@ inline std::string ComputeLogGroupLayout(
     uint32_t replica_num,
     uint32_t group_count,
     const std::vector<std::string> &node_zones,
-    const std::string &leader_zone,
-    std::vector<LogGroupPlacement> *groups)
+    const std::string &leader_zone_setting,
+    const std::vector<uint32_t> &tx_log_nodes,
+    std::vector<LogGroupPlacement> *groups,
+    std::string *warning = nullptr)
 {
     groups->clear();
+    if (warning != nullptr)
+    {
+        warning->clear();
+    }
     if (node_count == 0)
     {
         return "";
@@ -209,6 +237,47 @@ inline std::string ComputeLogGroupLayout(
         {
             return "the node zone list has an empty entry";
         }
+    }
+    for (uint32_t node : tx_log_nodes)
+    {
+        if (node != UINT32_MAX && node >= node_count)
+        {
+            return "a tx node's log node " + std::to_string(node) +
+                   " is not in the log node list";
+        }
+    }
+    // The zone of the log nodes in tx processes, which must share one.
+    std::string tx_zone;
+    if (!node_zones.empty())
+    {
+        for (uint32_t node : tx_log_nodes)
+        {
+            if (node == UINT32_MAX)
+            {
+                continue;
+            }
+            if (tx_zone.empty())
+            {
+                tx_zone = node_zones[node];
+            }
+            else if (node_zones[node] != tx_zone)
+            {
+                return "the log nodes in tx processes span zones " + tx_zone +
+                       " and " + node_zones[node] +
+                       "; zones assume all tx nodes run in one zone";
+            }
+        }
+    }
+    std::string leader_zone = leader_zone_setting;
+    if (leader_zone.empty())
+    {
+        leader_zone = tx_zone;
+    }
+    else if (!tx_zone.empty() && leader_zone != tx_zone && warning != nullptr)
+    {
+        *warning = "the leader zone " + leader_zone +
+                   " is not the tx nodes' zone " + tx_zone +
+                   "; log group leaders run away from the tx nodes";
     }
     const bool by_zone = !leader_zone.empty();
     if (by_zone)
@@ -243,44 +312,62 @@ inline std::string ComputeLogGroupLayout(
             group.nodes.push_back((group.start_node + i) % node_count);
         }
     }
-    if (!by_zone)
-    {
-        // The start node is first already.
-        return "";
-    }
-
-    // Rule 1 fixes the start nodes in the leader zone; rule 2 places the
-    // groups with another leader-zone node, under the smallest cap on the
-    // groups one node leads that admits them all; rule 3 keeps the rest on
-    // their start nodes.
+    // Steps 1-3 fix some leaders; step 4 places the rest under the smallest
+    // cap on the groups one node leads that admits them all.
+    // Group g serves node group g only under the node group rule, which needs
+    // as many log groups as node groups.
+    const bool prefer_tx_node = count == tx_log_nodes.size();
     std::vector<uint32_t> leader(count, UINT32_MAX);
     std::vector<size_t> preload(node_count, 0);
     std::vector<std::vector<uint32_t>> candidates(count);
-    std::vector<uint32_t> pending;
     for (uint32_t g = 0; g < count; ++g)
     {
-        const LogGroupPlacement &group = (*groups)[g];
-        if (node_zones[group.start_node] == leader_zone)
+        for (uint32_t node : (*groups)[g].nodes)
         {
-            leader[g] = group.start_node;
-            ++preload[group.start_node];
-            continue;
-        }
-        for (uint32_t node : group.nodes)
-        {
-            if (node_zones[node] == leader_zone)
+            if (!by_zone || node_zones[node] == leader_zone)
             {
                 candidates[g].push_back(node);
             }
         }
         if (candidates[g].empty())
         {
-            leader[g] = group.start_node;
+            leader[g] = (*groups)[g].start_node;  // step 1
+            continue;
+        }
+        const uint32_t tx_node =
+            g < tx_log_nodes.size() ? tx_log_nodes[g] : UINT32_MAX;
+        if (prefer_tx_node &&
+            std::find(candidates[g].begin(), candidates[g].end(), tx_node) !=
+                candidates[g].end())
+        {
+            leader[g] = tx_node;  // step 2
+            ++preload[tx_node];
+        }
+    }
+    std::vector<uint32_t> pending;
+    for (uint32_t g = 0; g < count; ++g)
+    {
+        if (leader[g] != UINT32_MAX)
+        {
+            continue;
+        }
+        const uint32_t start = (*groups)[g].start_node;
+        if (preload[start] == 0 &&
+            std::find(candidates[g].begin(), candidates[g].end(), start) !=
+                candidates[g].end())
+        {
+            leader[g] = start;  // step 3
+            ++preload[start];
         }
         else
         {
             pending.push_back(g);
         }
+    }
+    for (std::vector<uint32_t> &group_candidates : candidates)
+    {
+        // Lower node indexes first, so that ties go to them.
+        std::sort(group_candidates.begin(), group_candidates.end());
     }
     for (size_t cap = 1; !pending.empty(); ++cap)
     {

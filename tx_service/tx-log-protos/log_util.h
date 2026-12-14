@@ -28,6 +28,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -195,6 +196,62 @@ public:
     };
 
     /**
+     * @brief Records, for each node group, the address a log server inside
+     * its tx node's process listens on: the node group's primary tx node's
+     * host and tx port + 2.
+     *
+     * Data Substrate calls this once at startup, before it creates the log
+     * server or the log agent; both then compute the layout with it
+     * (TxLogNodes). A log server outside a tx process (launch_sv) never sets
+     * it.
+     *
+     * @param addresses Host and port per node group, indexed by node group
+     * id; an empty host for a node group without a known tx node.
+     */
+    static void SetNodeGroupLogAddresses(
+        std::vector<std::pair<std::string, uint16_t>> addresses)
+    {
+        std::lock_guard<std::mutex> lock(NodeGroupLogAddressMutex());
+        NodeGroupLogAddressStore() = std::move(addresses);
+    }
+
+    /**
+     * @brief For each node group, the log node that runs in its tx node's
+     * process.
+     *
+     * A tx node runs a log server in process when its log address (tx port +
+     * 2, see SetNodeGroupLogAddresses) is in the log node list; addresses are
+     * compared as written.
+     *
+     * @param ip_list Log node hosts, in node id order.
+     * @param port_list Log node ports, parallel to ip_list.
+     * @return Per node group, the log node's index in the list, or UINT32_MAX
+     * if its tx node runs none; empty when no addresses were set.
+     */
+    static std::vector<uint32_t> TxLogNodes(
+        const std::vector<std::string> &ip_list,
+        const std::vector<uint16_t> &port_list)
+    {
+        std::lock_guard<std::mutex> lock(NodeGroupLogAddressMutex());
+        const auto &addresses = NodeGroupLogAddressStore();
+        std::vector<uint32_t> nodes(addresses.size(), UINT32_MAX);
+        for (size_t ng = 0; ng < addresses.size(); ++ng)
+        {
+            for (size_t node = 0; node < ip_list.size(); ++node)
+            {
+                if (!addresses[ng].first.empty() &&
+                    ip_list[node] == addresses[ng].first &&
+                    port_list.at(node) == addresses[ng].second)
+                {
+                    nodes[ng] = static_cast<uint32_t>(node);
+                    break;
+                }
+            }
+        }
+        return nodes;
+    }
+
+    /**
      * @brief Get log group configuration from the log service ip/port list
      * return a pair of a map of log group raft config and the log group
      * replicate number
@@ -206,8 +263,10 @@ public:
      * --txlog_group_count equal to the node count starts a group on every
      * node (the ring layout), so each node leads one group. Each group lists
      * its designated leader first, which makes it the preferred leader
-     * (LogInstance::IsPreferLeader);
-     * --txlog_node_zones and --txlog_leader_zone move that leader into a zone.
+     * (LogInstance::IsPreferLeader). In a tx process, with as many groups as
+     * node groups, group g prefers the log node in node group g's tx process
+     * (TxLogNodes); --txlog_node_zones and --txlog_leader_zone move leaders
+     * into a zone (the tx nodes' zone when no leader zone is named).
      *
      * Both the log agent and the log service call this, so the flags decide
      * the layout for both sides of a process at once. An invalid combination
@@ -232,18 +291,25 @@ public:
         }
 
         std::vector<LogGroupPlacement> placements;
+        std::string layout_warning;
         const std::string layout_err =
             ComputeLogGroupLayout(static_cast<uint32_t>(ip_list.size()),
                                   log_group_replica_num,
                                   FLAGS_txlog_group_count,
                                   SplitLogNodeZones(FLAGS_txlog_node_zones),
                                   FLAGS_txlog_leader_zone,
-                                  &placements);
+                                  TxLogNodes(ip_list, port_list),
+                                  &placements,
+                                  &layout_warning);
         if (!layout_err.empty())
         {
             LOG(FATAL) << "Invalid log group layout (--txlog_group_count, "
                           "--txlog_node_zones, --txlog_leader_zone): "
                        << layout_err;
+        }
+        if (!layout_warning.empty())
+        {
+            LOG(WARNING) << "Log group layout: " << layout_warning;
         }
         if (FLAGS_txlog_group_count != 0 && !placements.empty() &&
             placements.size() != FLAGS_txlog_group_count)
@@ -298,6 +364,29 @@ public:
                               log_group_replica_num);
     }
 
+private:
+    /** @brief Guards NodeGroupLogAddressStore(). */
+    static std::mutex &NodeGroupLogAddressMutex()
+    {
+        static std::mutex mutex;
+        return mutex;
+    }
+
+    /**
+     * @brief The addresses SetNodeGroupLogAddresses() recorded.
+     *
+     * Allocated once and never freed: a static vector's destructor could run
+     * at exit while another thread still reads it.
+     */
+    static std::vector<std::pair<std::string, uint16_t>> &
+    NodeGroupLogAddressStore()
+    {
+        static auto *const addresses =
+            new std::vector<std::pair<std::string, uint16_t>>();
+        return *addresses;
+    }
+
+public:
     static void DumpLogRaftGroupConfig(
         std::pair<std::unordered_map<uint32_t, RaftGroupConfig>, uint32_t>
             &config)

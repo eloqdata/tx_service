@@ -263,8 +263,11 @@ public:
      * @brief The log group a transaction writes its log to.
      *
      * A number pinned to log group 0 (bit 63, tx_number.h) maps to the
-     * lowest group id, log group 0 in every cluster; any other number to the
-     * group at index tx_number % LogGroupCount(). Every process maps a
+     * lowest group id, log group 0 in every cluster. Any other number
+     * follows the rule Init() chose: under the node group rule, the group
+     * whose id is the coordinator's node group, modulo LogGroupCount() (so a
+     * node group added at runtime still finds a group); under the hash rule,
+     * the group at index tx_number % LogGroupCount(). Every process maps a
      * number the same way, and orphan lock recovery relies on it: RecoverTx
      * asks this group whether the transaction committed, and a group without
      * the transaction's record answers that it did not.
@@ -272,6 +275,16 @@ public:
      * @return The log group id.
      */
     uint32_t LogGroupIdOfTx(uint64_t tx_number);
+
+    /**
+     * @brief Whether Init() chose the node group rule (see Init()).
+     * @return true for the node group rule, false for the hash rule.
+     */
+    bool MapsByNodeGroup()
+    {
+        std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
+        return node_group_rule_;
+    }
 
     /**
      * @brief The number of log group replica. Default value is 3, which is
@@ -575,6 +588,17 @@ private:
     uint32_t log_group_cnt_;
     uint32_t log_group_replica_num_;
     std::vector<uint32_t> log_group_ids_;
+    /** Lowest log group id: log group 0, and node group 0's group. */
+    uint32_t first_log_group_id_{0};
+    /**
+     * True for the node group rule: there are as many log groups as node
+     * groups, and every group's designated leader runs in a tx process. Then
+     * an unpinned transaction logs to the group whose id is its node group
+     * (modulo the group count).
+     * False for the hash rule (tx_number % group count). Chosen by Init()
+     * from configuration every node shares, so every node chooses the same.
+     */
+    bool node_group_rule_{false};
     std::unordered_map<uint32_t, LogUtil::RaftGroupConfig>
         log_group_config_map_;
 

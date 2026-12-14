@@ -1,4 +1,7 @@
 #include <string>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "INIReader.h"
 #include "data_substrate.h"
@@ -156,8 +159,6 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
         log_path.append(log_service_data_path);
     }
     log_path.append("/log_service");
-    // parse standalone txlog_service_list
-    bool is_standalone_txlog_service = false;
     log_service_config_.txlog_group_replica_num = txlog_group_replica_num;
     std::vector<std::string> &txlog_ips = log_service_config_.txlog_ips;
     std::vector<uint16_t> &txlog_ports = log_service_config_.txlog_ports;
@@ -167,7 +168,6 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
     txlog_ports.clear();
     if (!txlog_service.empty())
     {
-        is_standalone_txlog_service = true;
         std::string token;
         std::istringstream txlog_ip_port_list_stream(txlog_service);
         while (std::getline(txlog_ip_port_list_stream, token, ','))
@@ -182,43 +182,80 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
         }
     }
 #if defined(WITH_LOG_SERVICE)
-    else
     {
+        // A tx node runs a log server in its own process when its log address
+        // (tx port + 2) is a log node: always when the log node list is
+        // derived from the tx nodes (no txlog_service_list), and otherwise
+        // when the list names it. Its log node id is its index in the list.
         uint32_t txlog_node_id = 0;
-        uint32_t next_txlog_node_id = 0;
+        bool host_log_server = false;
         uint16_t log_server_port = network_config_.local_port + 2;
-        std::unordered_set<uint32_t> tx_node_ids;
-        for (uint32_t ng = 0; ng < network_config_.ng_configs.size(); ng++)
+        if (txlog_service.empty())
         {
-            for (uint32_t nidx = 0;
-                 nidx < network_config_.ng_configs[ng].size();
-                 nidx++)
+            uint32_t next_txlog_node_id = 0;
+            std::unordered_set<uint32_t> tx_node_ids;
+            for (uint32_t ng = 0; ng < network_config_.ng_configs.size(); ng++)
             {
-                if (tx_node_ids.count(
-                        network_config_.ng_configs[ng][nidx].node_id_) == 0)
+                const std::vector<txservice::NodeConfig> &members =
+                    network_config_.ng_configs.at(ng);
+                for (const txservice::NodeConfig &member : members)
                 {
-                    tx_node_ids.insert(
-                        network_config_.ng_configs[ng][nidx].node_id_);
-                    if (network_config_.ng_configs[ng][nidx].port_ ==
-                            network_config_.local_port &&
-                        network_config_.ng_configs[ng][nidx].host_name_ ==
-                            network_config_.local_ip)
+                    if (tx_node_ids.count(member.node_id_) == 0)
                     {
-                        // is local node, set txlog_node_id
-                        txlog_node_id = next_txlog_node_id;
+                        tx_node_ids.insert(member.node_id_);
+                        if (member.port_ == network_config_.local_port &&
+                            member.host_name_ == network_config_.local_ip)
+                        {
+                            // is local node, set txlog_node_id
+                            txlog_node_id = next_txlog_node_id;
+                        }
+                        next_txlog_node_id++;
+                        txlog_ports.emplace_back(member.port_ + 2);
+                        txlog_ips.emplace_back(member.host_name_);
                     }
-                    next_txlog_node_id++;
-                    txlog_ports.emplace_back(
-                        network_config_.ng_configs[ng][nidx].port_ + 2);
-                    txlog_ips.emplace_back(
-                        network_config_.ng_configs[ng][nidx].host_name_);
+                }
+            }
+            host_log_server = true;
+        }
+        else
+        {
+            for (uint32_t idx = 0; idx < txlog_ips.size(); ++idx)
+            {
+                if (txlog_ips[idx] == network_config_.local_ip &&
+                    txlog_ports[idx] == log_server_port)
+                {
+                    txlog_node_id = idx;
+                    host_log_server = true;
+                    break;
                 }
             }
         }
 
-        // Init local txlog service if it is not standalone txlog service
+        // Where each node group's tx node would run its log server, for the
+        // log group layout (the preferred leader of group i is the log node
+        // in node group i's tx process) and the log agent's rule. Node group
+        // i's tx node is its native node, node id i.
+        std::vector<std::pair<std::string, uint16_t>> ng_log_addresses;
+        for (const auto &[ng_id, members] : network_config_.ng_configs)
+        {
+            if (ng_id >= ng_log_addresses.size())
+            {
+                ng_log_addresses.resize(ng_id + 1);
+            }
+            for (const txservice::NodeConfig &member : members)
+            {
+                if (member.node_id_ == ng_id)
+                {
+                    ng_log_addresses.at(ng_id) = {
+                        member.host_name_,
+                        static_cast<uint16_t>(member.port_ + 2)};
+                }
+            }
+        }
+        ::txlog::LogUtil::SetNodeGroupLogAddresses(std::move(ng_log_addresses));
+
         // Init before store handler so they can init in parallel
-        if (!is_standalone_txlog_service)
+        if (host_log_server)
         {
             if (txlog_ips.empty() || txlog_ports.empty())
             {
