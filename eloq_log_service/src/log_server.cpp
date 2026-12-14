@@ -84,38 +84,45 @@ LogServer::LogServer(uint32_t node_id,
         std::abort();
     }
 
-    raft_log_service_.AddLogReplicas(node_id,
-                                     ip_list,
-                                     port_list,
-                                     storage_path,
-                                     start_log_group_id,
-                                     log_group_replica_num,
+    group_cloud_paths_valid_ = raft_log_service_.AddLogReplicas(
+        node_id,
+        ip_list,
+        port_list,
+        storage_path,
+        start_log_group_id,
+        log_group_replica_num,
 #ifdef WITH_CLOUD_AZ_INFO
-                                     prefer_zone,
-                                     current_zone,
+        prefer_zone,
+        current_zone,
 #endif
 #if defined(LOG_STATE_TYPE_RKDB_ALL)
-                                     rocksdb_storage_path,
-                                     rocksdb_scan_threads,
+        rocksdb_storage_path,
+        rocksdb_scan_threads,
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-                                     rocksdb_cloud_config,
-                                     in_mem_data_log_queue_size_high_watermark,
+        rocksdb_cloud_config,
+        in_mem_data_log_queue_size_high_watermark,
 #else
-                                     sst_files_size_limit,
+        sst_files_size_limit,
 #endif
-                                     rocksdb_max_write_buffer_number,
-                                     rocksdb_max_background_jobs,
-                                     rocksdb_target_file_size_base,
+        rocksdb_max_write_buffer_number,
+        rocksdb_max_background_jobs,
+        rocksdb_target_file_size_base,
 #endif
-                                     snapshot_interval,
-                                     enable_request_checkpoint,
-                                     check_replay_log_size_interval_sec,
-                                     notify_checkpointer_threshold_size,
-                                     cdc_retention_seconds);
+        snapshot_interval,
+        enable_request_checkpoint,
+        check_replay_log_size_interval_sec,
+        notify_checkpointer_threshold_size,
+        cdc_retention_seconds);
 }
 
 int LogServer::Start(bool enable_brpc_builtin_services)
 {
+    if (!group_cloud_paths_valid_)
+    {
+        LOG(ERROR) << "Log server not started: invalid RocksDB Cloud paths "
+                      "for its log groups";
+        return -1;
+    }
     SetCommandLineOptions();
 
     // Add log service into RPC server. SERVER_DOESNT_OWN_SERVICE means

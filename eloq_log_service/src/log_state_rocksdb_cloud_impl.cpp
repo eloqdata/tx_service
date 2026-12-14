@@ -564,6 +564,22 @@ void LogStateRocksDBCloudImpl::PurgeArchiveFiles(
             << "Storage provider is not available, cannot purge archive files";
         return;
     }
+    PurgeArchiveFiles(storage_provider.get(), log_retention_days, cloud_config);
+}
+
+void LogStateRocksDBCloudImpl::PurgeArchiveFiles(
+    rocksdb::CloudStorageProvider *storage_provider,
+    uint32_t log_retention_days,
+    const RocksDBCloudConfig &cloud_config)
+{
+    // An empty archive path disables archiving. Listing it would list the
+    // whole bucket, and every live SST whose path starts with digits and an
+    // underscore (e.g. 1_g1/000123.sst) would look like an expired archived
+    // file.
+    if (cloud_config.archive_object_path_.empty())
+    {
+        return;
+    }
 
     // Calculate cutoff time: current time - log_retention_days
     std::chrono::system_clock::time_point current =

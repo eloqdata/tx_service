@@ -155,7 +155,8 @@ set_tests_properties(RangeScanMemory-Test PROPERTIES
 # logservice library, not the tx-service harness.
 set(LOG_SERVICE_TESTS_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../../eloq_log_service/test)
 foreach(name CdcScan-Test CdcLongPoll-Test LogStateSchemaOp-Test LogBundleFraming-Test
-             LogStateClusterGate-Test)
+             LogStateClusterGate-Test LogGroupCloudPaths-Test
+             LogServerSettings-Test)
     add_executable(${name} ${LOG_SERVICE_TESTS_DIR}/${name}.cpp)
     target_link_libraries(${name} PRIVATE logservice Catch2::Catch2WithMain)
     set_property(TARGET ${name} PROPERTY CXX_STANDARD 20)

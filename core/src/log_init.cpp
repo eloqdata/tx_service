@@ -1,3 +1,5 @@
+#include <string>
+
 #include "INIReader.h"
 #include "data_substrate.h"
 #include "log_server.h"
@@ -53,7 +55,9 @@ DEFINE_string(txlog_rocksdb_cloud_bucket_prefix,
 DEFINE_string(txlog_rocksdb_cloud_object_path,
               "eloqkv_txlog",
               "Cloud storage object path, if not set, will use bucket name and "
-              "prefix");
+              "prefix. A node that hosts replicas of several log groups needs "
+              "one path per log group: a comma-separated list in log group id "
+              "order, the same on every node.");
 DEFINE_uint32(
     txlog_rocksdb_cloud_ready_timeout,
     10,
@@ -86,12 +90,14 @@ DEFINE_string(
     "Object Store Service URL for txlog RocksDB Cloud storage. Format: "
     "s3://{bucket}/{path}, gs://{bucket}/{path}, or "
     "http(s)://{host}:{port}/{bucket}/{path}. "
-    "Takes precedence over legacy config if provided.");
+    "Takes precedence over legacy config if provided. A comma-separated list "
+    "gives one URL per log group, in log group id order.");
 DEFINE_string(txlog_rocksdb_cloud_archive_object_path,
               "",
               "S3 object path (prefix) for archiving old log state SST files. "
               "If not set, defaults to txlog_rocksdb_cloud_object_path + "
-              "\"_archives\". ");
+              "\"_archives\" (for each entry of a per-group list). A "
+              "comma-separated list gives one path per log group.");
 DEFINE_uint32(txlog_rocksdb_cloud_archive_move_interval_seconds,
               600,
               "Interval in seconds for Stage 1 purger to move SST files from "
@@ -155,6 +161,10 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
     log_service_config_.txlog_group_replica_num = txlog_group_replica_num;
     std::vector<std::string> &txlog_ips = log_service_config_.txlog_ips;
     std::vector<uint16_t> &txlog_ports = log_service_config_.txlog_ports;
+    // Built anew on every attempt: a Start() retried after a refused one
+    // must not append the endpoints a second time.
+    txlog_ips.clear();
+    txlog_ports.clear();
     if (!txlog_service.empty())
     {
         is_standalone_txlog_service = true;
@@ -437,8 +447,42 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
                 txlog_rocksdb_cloud_config.log_purger_starting_second_ =
                     log_purger_tm.tm_sec;
             }
+            // A single OSS URL is used without surrounding blanks, as each
+            // entry of a list is (SplitCloudPathList), so that the URL parsed
+            // here is the one each log group opens.
+            if (txlog_rocksdb_cloud_config.oss_url_.find(',') ==
+                std::string::npos)
+            {
+                txlog_rocksdb_cloud_config.oss_url_ =
+                    txlog::SplitCloudPathList(
+                        txlog_rocksdb_cloud_config.oss_url_)
+                        .front();
+            }
             // Parse OSS URL if provided (takes precedence over legacy config)
-            if (!txlog_rocksdb_cloud_config.oss_url_.empty())
+            if (txlog_rocksdb_cloud_config.oss_url_.find(',') !=
+                std::string::npos)
+            {
+                // One URL per log group: each group's log state parses its
+                // own URL when it opens; here they are only validated, and
+                // their object paths give the default archive paths.
+                std::string url_object_paths;
+                const std::string url_err = txlog::ObjectPathsOfOssUrls(
+                    txlog_rocksdb_cloud_config.oss_url_, &url_object_paths);
+                if (!url_err.empty())
+                {
+                    LOG(FATAL) << "Invalid "
+                                  "txlog_rocksdb_cloud_object_store_service_"
+                                  "url: "
+                               << url_err;
+                    return false;
+                }
+                txlog_rocksdb_cloud_config.bucket_prefix_ = "";
+                txlog_rocksdb_cloud_config.object_path_ = url_object_paths;
+                LOG(INFO) << "Using one Object Store Service URL per log "
+                             "group for txlog: "
+                          << txlog_rocksdb_cloud_config.oss_url_;
+            }
+            else if (!txlog_rocksdb_cloud_config.oss_url_.empty())
             {
                 txlog::S3UrlComponents url_components =
                     txlog::ParseS3Url(txlog_rocksdb_cloud_config.oss_url_);
@@ -490,8 +534,8 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
                     : config_reader.Get(
                           "local",
                           "txlog_rocksdb_cloud_archive_object_path",
-                          txlog_rocksdb_cloud_config.object_path_ +
-                              "_archives");
+                          txlog::DefaultArchivePaths(
+                              txlog_rocksdb_cloud_config.object_path_));
 
             txlog_rocksdb_cloud_config.archive_move_interval_seconds_ =
                 !CheckCommandLineFlagIsDefault(

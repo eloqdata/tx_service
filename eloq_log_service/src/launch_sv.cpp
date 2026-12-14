@@ -4,8 +4,11 @@
 
 #include <cassert>
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include "log_server.h"
+#include "log_server_settings.h"
 #include "log_utils.h"
 
 #if BRPC_WITH_GLOG
@@ -86,7 +89,9 @@ DEFINE_string(oss_url,
               "",
               "OSS URL. Format: s3://{bucket}/{path}, gs://{bucket}/{path}, or "
               "http(s)://{host}:{port}/{bucket}/{path}. "
-              "Takes precedence over legacy config if provided");
+              "Takes precedence over legacy config if provided. A "
+              "comma-separated list gives one URL per log group, in log group "
+              "id order.");
 DEFINE_string(region, "", "Cloud service regin");
 DEFINE_string(bucket_name,
               "",
@@ -98,7 +103,9 @@ DEFINE_string(
 DEFINE_string(object_path,
               "rocksdb_cloud",
               "Cloud storage object path, used to store the log files (legacy, "
-              "use oss_url instead)");
+              "use oss_url instead). A node that hosts replicas of several log "
+              "groups needs one path per log group: a comma-separated list in "
+              "log group id order, the same on every node.");
 DEFINE_string(sst_file_cache_size, "5GB", "Local sst cache size");
 DEFINE_uint32(sst_file_cache_num_shard_bits,
               5,
@@ -119,8 +126,11 @@ DEFINE_string(log_purger_schedule,
               "deleting logs older than log_retention_days.");
 DEFINE_string(archive_object_path,
               "",
-              "Cloud storage object path for archive files. Defaults to "
-              "object_path + '_archives' if not specified.");
+              "Cloud storage object path for archive files, in the bucket "
+              "of the log state. Not set: <object path>_archives for each "
+              "location entry (the path in an OSS URL). Set empty: archiving "
+              "is disabled. A comma-separated list gives one path per log "
+              "group.");
 DEFINE_uint32(archive_move_interval_seconds,
               600,
               "Interval in seconds between archive move operations. Default: "
@@ -171,100 +181,143 @@ static bool CheckCommandLineFlagIsDefault(const char *name)
     return flag_info.is_default;
 }
 
-void launch(const std::string &tt_conf,
-            uint32_t node_id,
-            const std::string &storage_path
-#if defined(LOG_STATE_TYPE_RKDB_ALL)
-            ,
-            const std::string &rocksdb_storage_path
-#if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-            ,
-            txlog::RocksDBCloudConfig rocksdb_cloud_config
+/**
+ * @brief launch_sv's flags as log server settings.
+ *
+ * ReadLogServerSettings then takes from the config file every key whose flag
+ * was not set on the command line.
+ *
+ * @return The settings the flags give.
+ */
+static txlog::LogServerSettings SettingsFromFlags()
+{
+    txlog::LogServerSettings settings;
+    settings.start_log_group_id = FLAGS_start_log_group_id;
+    settings.conf = FLAGS_conf;
+    settings.node_id = FLAGS_node_id;
+    settings.snapshot_interval = FLAGS_snapshot_interval;
+    settings.storage_path = FLAGS_storage_path;
+    settings.rocksdb_storage_path = FLAGS_rocksdb_storage_path;
+    settings.log_group_replica_num = FLAGS_log_group_replica_num;
+    settings.enable_request_checkpoint = FLAGS_enable_request_checkpoint;
+    settings.check_replay_log_size_interval_sec =
+        FLAGS_check_replay_log_size_interval_sec;
+    settings.notify_checkpointer_threshold_size =
+        FLAGS_notify_checkpointer_threshold_size;
+    settings.txlog_cdc_retention_seconds = FLAGS_txlog_cdc_retention_seconds;
+    settings.rocksdb_max_write_buffer_number =
+        FLAGS_rocksdb_max_write_buffer_number;
+    settings.rocksdb_max_background_jobs = FLAGS_rocksdb_max_background_jobs;
+    settings.rocksdb_target_file_size_base =
+        FLAGS_rocksdb_target_file_size_base;
+    settings.rocksdb_sst_files_size_limit = FLAGS_rocksdb_sst_files_size_limit;
+    settings.rocksdb_scan_threads = FLAGS_rocksdb_scan_threads;
+    settings.in_mem_data_log_queue_size_high_watermark =
+        FLAGS_in_mem_data_log_queue_size_high_watermark;
+#if defined(LOG_STATE_TYPE_RKDB_S3)
+    settings.aws_access_key_id = FLAGS_aws_access_key_id;
+    settings.aws_secret_key = FLAGS_aws_secret_key;
 #endif
+#if defined(LOG_STATE_TYPE_RKDB_CLOUD)
+    settings.oss_url = FLAGS_oss_url;
+    settings.region = FLAGS_region;
+    settings.bucket_name = FLAGS_bucket_name;
+    settings.bucket_prefix = FLAGS_bucket_prefix;
+    settings.object_path = FLAGS_object_path;
+    settings.endpoint_url = FLAGS_endpoint_url;
+    settings.sst_file_cache_size = FLAGS_sst_file_cache_size;
+    settings.sst_file_cache_num_shard_bits =
+        FLAGS_sst_file_cache_num_shard_bits;
+    settings.rocksdb_cloud_ready_timeout = FLAGS_rocksdb_cloud_ready_timeout;
+    settings.rocksdb_cloud_file_deletion_delay =
+        FLAGS_rocksdb_cloud_file_deletion_delay;
+    settings.log_retention_days = FLAGS_log_retention_days;
+    settings.log_purger_schedule = FLAGS_log_purger_schedule;
+    settings.archive_object_path = FLAGS_archive_object_path;
+    // Set on the command line, even empty (which disables archiving).
+    settings.archive_object_path_given =
+        !CheckCommandLineFlagIsDefault("archive_object_path");
+    settings.archive_move_interval_seconds =
+        FLAGS_archive_move_interval_seconds;
 #endif
 #ifdef WITH_CLOUD_AZ_INFO
+    settings.prefer_zone = FLAGS_prefer_zone;
+    settings.current_zone = FLAGS_current_zone;
+#endif
+    return settings;
+}
+
+/**
+ * @brief Runs a log server with the settings until the process ends.
+ *
+ * @param settings The log server settings.
+ * @param rocksdb_cloud_config The RocksDB Cloud config built from them.
+ * @return false if the log server did not start (a bad node list, or a
+ * configuration the server refuses, such as one cloud path for several log
+ * groups); it does not return while the server runs.
+ */
+bool launch(const txlog::LogServerSettings &settings
+#if defined(LOG_STATE_TYPE_RKDB_CLOUD)
             ,
-            const std::string &prefer_zone,
-            const std::string &current_zone
+            const txlog::RocksDBCloudConfig &rocksdb_cloud_config
 #endif
 )
 {
     std::vector<std::string> ip_list;
     std::vector<uint16_t> port_list;
-    std::vector<std::string> ip_port_list = txlog::split(tt_conf, ",");
-    if (node_id >= ip_port_list.size())
+    const std::string conf_err = txlog::ParseLogNodeList(
+        settings.conf, settings.node_id, &ip_list, &port_list);
+    if (!conf_err.empty())
     {
-        LOG(ERROR) << "Invalid configuration: `node_id` must be less than node "
-                      "size, node id = "
-                   << node_id << ", node size = " << ip_port_list.size();
+        LOG(ERROR) << conf_err;
         if (!FLAGS_alsologtostderr)
         {
-            std::cout
-                << "Failed to start LogServer, invalid configuration of node_id"
-                << std::endl;
+            std::cout << "Failed to start LogServer: " << conf_err << std::endl;
         }
-        return;
-    }
-    for (const auto &ip_port : ip_port_list)
-    {
-        auto p = ip_port.find(':');
-        if (p == std::string::npos)
-        {
-            LOG(ERROR) << "Invalid configuration: expecting "
-                          "ip:port,ip:port,ip:port... in conf";
-            if (!FLAGS_alsologtostderr)
-            {
-                std::cout << "Failed to start LogServer, invalid configuration "
-                             ": conf"
-                          << std::endl;
-            }
-            return;
-        }
-        std::string ip = ip_port.substr(0, p), port = ip_port.substr(p + 1);
-        ip_list.push_back(ip);
-        port_list.emplace_back(std::stoi(port));
+        return false;
     }
 
     uint64_t notify_checkpointer_threshold_size =
-        txlog::parse_size(FLAGS_notify_checkpointer_threshold_size);
+        txlog::parse_size(settings.notify_checkpointer_threshold_size);
 #if defined(LOG_STATE_TYPE_RKDB_ALL)
     uint64_t rocksdb_target_file_size_base =
-        txlog::parse_size(FLAGS_rocksdb_target_file_size_base);
+        txlog::parse_size(settings.rocksdb_target_file_size_base);
 #if !defined(LOG_STATE_TYPE_RKDB_CLOUD)
     size_t rocksdb_sst_files_size_limit =
-        txlog::parse_size(FLAGS_rocksdb_sst_files_size_limit);
+        txlog::parse_size(settings.rocksdb_sst_files_size_limit);
 #endif
 #endif
+    const uint32_t node_id = static_cast<uint32_t>(settings.node_id);
     txlog::LogServer server(node_id,
                             port_list[node_id],
                             ip_list,
                             port_list,
-                            storage_path,
-                            FLAGS_start_log_group_id,
-                            FLAGS_log_group_replica_num,
+                            "local://" + settings.storage_path,
+                            settings.start_log_group_id,
+                            settings.log_group_replica_num,
 #ifdef WITH_CLOUD_AZ_INFO
-                            prefer_zone,
-                            current_zone,
+                            settings.prefer_zone,
+                            settings.current_zone,
 #endif
 
 #if defined(LOG_STATE_TYPE_RKDB_ALL)
-                            rocksdb_storage_path,
-                            FLAGS_rocksdb_scan_threads,
+                            txlog::LogStateStoragePath(settings),
+                            settings.rocksdb_scan_threads,
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
                             rocksdb_cloud_config,
-                            FLAGS_in_mem_data_log_queue_size_high_watermark,
+                            settings.in_mem_data_log_queue_size_high_watermark,
 #else
                             rocksdb_sst_files_size_limit,
 #endif
-                            FLAGS_rocksdb_max_write_buffer_number,
-                            FLAGS_rocksdb_max_background_jobs,
+                            settings.rocksdb_max_write_buffer_number,
+                            settings.rocksdb_max_background_jobs,
                             rocksdb_target_file_size_base,
 #endif
-                            FLAGS_snapshot_interval,
-                            FLAGS_enable_request_checkpoint,
-                            FLAGS_check_replay_log_size_interval_sec,
+                            settings.snapshot_interval,
+                            settings.enable_request_checkpoint,
+                            settings.check_replay_log_size_interval_sec,
                             notify_checkpointer_threshold_size,
-                            FLAGS_txlog_cdc_retention_seconds);
+                            settings.txlog_cdc_retention_seconds);
 
     int start_status = server.Start(FLAGS_enable_brpc_builtin_services);
     if (start_status != 0)
@@ -276,7 +329,7 @@ void launch(const std::string &tt_conf,
                          "details."
                       << std::endl;
         }
-        return;
+        return false;
     }
     if (!FLAGS_alsologtostderr)
     {
@@ -288,7 +341,7 @@ void launch(const std::string &tt_conf,
     {
         sleep(100);
     }
-    return;
+    return true;
 }
 
 void PrintHelloText()
@@ -335,319 +388,61 @@ int main(int argc, char *argv[])
             : config_reader.GetString(
                   "local", "log_file_name_prefix", FLAGS_log_file_name_prefix);
 
-    FLAGS_start_log_group_id =
-        !CheckCommandLineFlagIsDefault("start_log_group_id")
-            ? FLAGS_start_log_group_id
-            : config_reader.GetInteger(
-                  "local", "start_log_group_id", FLAGS_start_log_group_id);
-    FLAGS_conf = !CheckCommandLineFlagIsDefault("conf")
-                     ? FLAGS_conf
-                     : config_reader.GetString("local", "conf", FLAGS_conf);
-    FLAGS_node_id =
-        !CheckCommandLineFlagIsDefault("node_id")
-            ? FLAGS_node_id
-            : config_reader.GetInteger("local", "node_id", FLAGS_node_id);
-    FLAGS_snapshot_interval =
-        !CheckCommandLineFlagIsDefault("snapshot_interval")
-            ? FLAGS_snapshot_interval
-            : config_reader.GetInteger(
-                  "local", "snapshot_interval", FLAGS_snapshot_interval);
-    FLAGS_storage_path = !CheckCommandLineFlagIsDefault("storage_path")
-                             ? FLAGS_storage_path
-                             : config_reader.GetString(
-                                   "local", "storage_path", FLAGS_storage_path);
-#if defined(LOG_STATE_TYPE_RKDB_ALL)
-    FLAGS_rocksdb_storage_path =
-        !CheckCommandLineFlagIsDefault("rocksdb_storage_path")
-            ? FLAGS_rocksdb_storage_path
-            : config_reader.GetString(
-                  "local", "rocksdb_storage_path", FLAGS_rocksdb_storage_path);
-    // if rocksdb_storage_path is not set, use storage_path as default
-    if (FLAGS_rocksdb_storage_path.empty())
-    {
-        FLAGS_rocksdb_storage_path = FLAGS_storage_path + "/rocksdb";
-    }
-#endif
-
-    FLAGS_in_mem_data_log_queue_size_high_watermark =
-        !CheckCommandLineFlagIsDefault(
-            "in_mem_data_log_queue_size_high_watermark")
-            ? FLAGS_in_mem_data_log_queue_size_high_watermark
-            : config_reader.GetInteger(
-                  "rocksdb",
-                  "in_mem_data_log_queue_size_high_watermark",
-                  FLAGS_in_mem_data_log_queue_size_high_watermark);
-    FLAGS_log_group_replica_num =
-        !CheckCommandLineFlagIsDefault("log_group_replica_num")
-            ? FLAGS_log_group_replica_num
-            : config_reader.GetInteger("local",
-                                       "log_group_replica_num",
-                                       FLAGS_log_group_replica_num);
-    FLAGS_rocksdb_max_write_buffer_number =
-        !CheckCommandLineFlagIsDefault("rocksdb_max_write_buffer_number")
-            ? FLAGS_rocksdb_max_write_buffer_number
-            : config_reader.GetInteger("rocksdb",
-                                       "rocksdb_max_write_buffer_number",
-                                       FLAGS_rocksdb_max_write_buffer_number);
-    FLAGS_rocksdb_max_background_jobs =
-        !CheckCommandLineFlagIsDefault("rocksdb_max_background_jobs")
-            ? FLAGS_rocksdb_max_background_jobs
-            : config_reader.GetInteger("rocksdb",
-                                       "rocksdb_max_background_jobs",
-                                       FLAGS_rocksdb_max_background_jobs);
-    FLAGS_rocksdb_target_file_size_base =
-        !CheckCommandLineFlagIsDefault("rocksdb_target_file_size_base")
-            ? FLAGS_rocksdb_target_file_size_base
-            : config_reader.GetString("rocksdb",
-                                      "rocksdb_target_file_size_base",
-                                      FLAGS_rocksdb_target_file_size_base);
-    FLAGS_rocksdb_sst_files_size_limit =
-        !CheckCommandLineFlagIsDefault("rocksdb_sst_files_size_limit")
-            ? FLAGS_rocksdb_sst_files_size_limit
-            : config_reader.GetString("rocksdb",
-                                      "rocksdb_sst_files_size_limit",
-                                      FLAGS_rocksdb_sst_files_size_limit);
-    FLAGS_enable_request_checkpoint =
-        !CheckCommandLineFlagIsDefault("enable_request_checkpoint")
-            ? FLAGS_enable_request_checkpoint
-            : config_reader.GetBoolean("local",
-                                       "enable_request_checkpoint",
-                                       FLAGS_enable_request_checkpoint);
-    FLAGS_check_replay_log_size_interval_sec =
-        !CheckCommandLineFlagIsDefault("check_replay_log_size_interval_sec")
-            ? FLAGS_check_replay_log_size_interval_sec
-            : config_reader.GetInteger(
-                  "local",
-                  "check_replay_log_size_interval_sec",
-                  FLAGS_check_replay_log_size_interval_sec);
-    FLAGS_notify_checkpointer_threshold_size =
-        !CheckCommandLineFlagIsDefault("notify_checkpointer_threshold_size")
-            ? FLAGS_notify_checkpointer_threshold_size
-            : config_reader.GetString("local",
-                                      "notify_checkpointer_threshold_size",
-                                      FLAGS_notify_checkpointer_threshold_size);
-    FLAGS_txlog_cdc_retention_seconds =
-        !CheckCommandLineFlagIsDefault("txlog_cdc_retention_seconds")
-            ? FLAGS_txlog_cdc_retention_seconds
-            : config_reader.GetInteger("local",
-                                       "txlog_cdc_retention_seconds",
-                                       FLAGS_txlog_cdc_retention_seconds);
     FLAGS_enable_brpc_builtin_services =
         !CheckCommandLineFlagIsDefault("enable_brpc_builtin_services")
             ? FLAGS_enable_brpc_builtin_services
             : config_reader.GetBoolean("local",
                                        "enable_brpc_builtin_services",
                                        FLAGS_enable_brpc_builtin_services);
-    FLAGS_rocksdb_scan_threads =
-        !CheckCommandLineFlagIsDefault("rocksdb_scan_threads")
-            ? FLAGS_rocksdb_scan_threads
-            : config_reader.GetInteger("rocksdb",
-                                       "rocksdb_scan_threads",
-                                       FLAGS_rocksdb_scan_threads);
 
-#if defined(LOG_STATE_TYPE_RKDB_S3)
-    FLAGS_aws_access_key_id =
-        !CheckCommandLineFlagIsDefault("aws_access_key_id")
-            ? FLAGS_aws_access_key_id
-            : config_reader.GetString("rocksdb_cloud",
-                                      "aws_access_key_id",
-                                      FLAGS_aws_access_key_id);
-    FLAGS_aws_secret_key =
-        !CheckCommandLineFlagIsDefault("aws_secret_key")
-            ? FLAGS_aws_secret_key
-            : config_reader.GetString(
-                  "rocksdb_cloud", "aws_secret_key", FLAGS_aws_secret_key);
-#endif
-
-#if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-    FLAGS_oss_url = !CheckCommandLineFlagIsDefault("oss_url")
-                        ? FLAGS_oss_url
-                        : config_reader.GetString(
-                              "rocksdb_cloud", "oss_url", FLAGS_oss_url);
-    FLAGS_region =
-        !CheckCommandLineFlagIsDefault("region")
-            ? FLAGS_region
-            : config_reader.GetString("rocksdb_cloud", "region", FLAGS_region);
-    FLAGS_bucket_name =
-        !CheckCommandLineFlagIsDefault("bucket_name")
-            ? FLAGS_bucket_name
-            : config_reader.GetString(
-                  "rocksdb_cloud", "bucket_name", FLAGS_bucket_name);
-    FLAGS_bucket_prefix =
-        !CheckCommandLineFlagIsDefault("bucket_prefix")
-            ? FLAGS_bucket_prefix
-            : config_reader.GetString(
-                  "rocksdb_cloud", "bucket_prefix", FLAGS_bucket_prefix);
-    FLAGS_object_path =
-        !CheckCommandLineFlagIsDefault("object_path")
-            ? FLAGS_object_path
-            : config_reader.GetString(
-                  "rocksdb_cloud", "object_path", FLAGS_object_path);
-    FLAGS_sst_file_cache_size =
-        !CheckCommandLineFlagIsDefault("sst_file_cache_size")
-            ? FLAGS_sst_file_cache_size
-            : config_reader.GetString("rocksdb_cloud",
-                                      "sst_file_cache_size",
-                                      FLAGS_sst_file_cache_size);
-    FLAGS_sst_file_cache_num_shard_bits =
-        !CheckCommandLineFlagIsDefault("sst_file_cache_num_shard_bits")
-            ? FLAGS_sst_file_cache_num_shard_bits
-            : config_reader.GetInteger("rocksdb_cloud",
-                                       "sst_file_cache_num_shard_bits",
-                                       FLAGS_sst_file_cache_num_shard_bits);
-    FLAGS_endpoint_url =
-        !CheckCommandLineFlagIsDefault("endpoint_url")
-            ? FLAGS_endpoint_url
-            : config_reader.GetString(
-                  "rocksdb_cloud", "endpoint_url", FLAGS_endpoint_url);
-    FLAGS_rocksdb_cloud_ready_timeout =
-        !CheckCommandLineFlagIsDefault("rocksdb_cloud_ready_timeout")
-            ? FLAGS_rocksdb_cloud_ready_timeout
-            : config_reader.GetInteger("rocksdb_cloud",
-                                       "rocksdb_cloud_ready_timeout",
-                                       FLAGS_rocksdb_cloud_ready_timeout);
-    FLAGS_rocksdb_cloud_file_deletion_delay =
-        !CheckCommandLineFlagIsDefault("rocksdb_cloud_file_deletion_delay")
-            ? FLAGS_rocksdb_cloud_file_deletion_delay
-            : config_reader.GetInteger("rocksdb_cloud",
-                                       "rocksdb_cloud_file_deletion_delay",
-                                       FLAGS_rocksdb_cloud_file_deletion_delay);
-    FLAGS_log_retention_days =
-        !CheckCommandLineFlagIsDefault("log_retention_days")
-            ? FLAGS_log_retention_days
-            : config_reader.GetInteger("rocksdb_cloud",
-                                       "log_retention_days",
-                                       FLAGS_log_retention_days);
-    FLAGS_log_purger_schedule =
-        !CheckCommandLineFlagIsDefault("log_purger_schedule")
-            ? FLAGS_log_purger_schedule
-            : config_reader.GetString("rocksdb_cloud",
-                                      "log_purger_schedule",
-                                      FLAGS_log_purger_schedule);
-    FLAGS_archive_object_path =
-        !CheckCommandLineFlagIsDefault("archive_object_path")
-            ? FLAGS_archive_object_path
-            : config_reader.GetString("rocksdb_cloud",
-                                      "archive_object_path",
-                                      FLAGS_archive_object_path);
-    FLAGS_archive_move_interval_seconds =
-        !CheckCommandLineFlagIsDefault("archive_move_interval_seconds")
-            ? FLAGS_archive_move_interval_seconds
-            : config_reader.GetInteger("rocksdb_cloud",
-                                       "archive_move_interval_seconds",
-                                       FLAGS_archive_move_interval_seconds);
-#endif
-
-#ifdef WITH_CLOUD_AZ_INFO
-    FLAGS_prefer_zone =
-        !CheckCommandLineFlagIsDefault("prefer_zone")
-            ? FLAGS_prefer_zone
-            : config_reader.GetString(
-                  "rocksdb_cloud", "prefer_zone", FLAGS_prefer_zone);
-    FLAGS_current_zone =
-        !CheckCommandLineFlagIsDefault("current_zone")
-            ? FLAGS_current_zone
-            : config_reader.GetString(
-                  "rocksdb_cloud", "current_zone", FLAGS_current_zone);
-#endif
+    // The log server settings: a flag set on the command line wins, then the
+    // config file, then the flag's default. AttachLog reads the same keys.
+    txlog::LogServerSettings settings = SettingsFromFlags();
+    txlog::ReadLogServerSettings(
+        config_reader,
+        [](const std::string &key)
+        { return !CheckCommandLineFlagIsDefault(key.c_str()); },
+        &settings);
 
     if (!FLAGS_alsologtostderr)
     {
         PrintHelloText();
         std::cout << "Starting log server with follow configs ..."
-                  << "\n conf: " << FLAGS_conf << "; "
-                  << "start log group id: " << FLAGS_start_log_group_id << "; "
-                  << "node_id: " << FLAGS_node_id << "; "
-                  << "raft storage_path: " << FLAGS_storage_path << "; "
+                  << "\n conf: " << settings.conf << "; "
+                  << "start log group id: " << settings.start_log_group_id
+                  << "; "
+                  << "node_id: " << settings.node_id << "; "
+                  << "raft storage_path: " << settings.storage_path << "; "
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-                  << "log retention days: " << FLAGS_log_retention_days << "; "
+                  << "log retention days: " << settings.log_retention_days
+                  << "; "
 #endif
                   << std::endl;
     }
-    LOG(INFO) << "log server starting... conf: " << FLAGS_conf << "; "
-              << "start log group id: " << FLAGS_start_log_group_id << "; "
-              << "node_id: " << FLAGS_node_id << "; "
-              << "raft storage_path: " << FLAGS_storage_path << "; "
+    LOG(INFO) << "log server starting... conf: " << settings.conf << "; "
+              << "start log group id: " << settings.start_log_group_id << "; "
+              << "node_id: " << settings.node_id << "; "
+              << "raft storage_path: " << settings.storage_path << "; "
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-              << "log retention days: " << FLAGS_log_retention_days << "; "
+              << "log retention days: " << settings.log_retention_days << "; "
 #endif
               << std::endl;
 
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
     txlog::RocksDBCloudConfig rocksdb_cloud_config;
-
-#if defined(LOG_STATE_TYPE_RKDB_S3)
-    aws_init();
-    rocksdb_cloud_config.aws_access_key_id_ = FLAGS_aws_access_key_id;
-    rocksdb_cloud_config.aws_secret_key_ = FLAGS_aws_secret_key;
-#endif
-
-    rocksdb_cloud_config.oss_url_ = FLAGS_oss_url;
-    rocksdb_cloud_config.region_ = FLAGS_region;
-    rocksdb_cloud_config.bucket_name_ = FLAGS_bucket_name;
-    rocksdb_cloud_config.bucket_prefix_ = FLAGS_bucket_prefix;
-    rocksdb_cloud_config.object_path_ = FLAGS_object_path;
-    rocksdb_cloud_config.endpoint_url_ = FLAGS_endpoint_url;
-    rocksdb_cloud_config.sst_file_cache_size_ =
-        txlog::parse_size(FLAGS_sst_file_cache_size);
-    rocksdb_cloud_config.sst_file_cache_num_shard_bits_ =
-        FLAGS_sst_file_cache_num_shard_bits;
-    rocksdb_cloud_config.db_ready_timeout_us_ =
-        FLAGS_rocksdb_cloud_ready_timeout * 1000 * 1000;
-    rocksdb_cloud_config.db_file_deletion_delay_ =
-        FLAGS_rocksdb_cloud_file_deletion_delay;
-    rocksdb_cloud_config.log_retention_days_ = FLAGS_log_retention_days;
-
-    // Archive configuration
-    rocksdb_cloud_config.archive_object_path_ =
-        FLAGS_archive_object_path.empty() ? FLAGS_object_path + "_archives"
-                                          : FLAGS_archive_object_path;
-    rocksdb_cloud_config.archive_move_interval_seconds_ =
-        FLAGS_archive_move_interval_seconds;
-
-    std::tm log_purger_tm{};
-    std::istringstream iss(FLAGS_log_purger_schedule);
-    iss >> std::get_time(&log_purger_tm, "%H:%M:%S");
-
-    if (iss.fail())
+    const std::string cloud_err =
+        txlog::BuildRocksDBCloudConfig(settings, &rocksdb_cloud_config);
+    if (!cloud_err.empty())
     {
-        LOG(ERROR)
-            << "The argument `log_purger_schedule` has invalid time format. "
-               "expected: HH:MM:SS";
+        LOG(ERROR) << "Invalid RocksDB Cloud settings: " << cloud_err;
         return 1;
     }
-    else
-    {
-        rocksdb_cloud_config.log_purger_starting_hour_ = log_purger_tm.tm_hour;
-        rocksdb_cloud_config.log_purger_starting_minute_ = log_purger_tm.tm_min;
-        rocksdb_cloud_config.log_purger_starting_second_ = log_purger_tm.tm_sec;
-        launch(FLAGS_conf,
-               FLAGS_node_id,
-               "local://" + FLAGS_storage_path,
-               FLAGS_rocksdb_storage_path,
-               rocksdb_cloud_config
-#ifdef WITH_CLOUD_AZ_INFO
-               ,
-               FLAGS_prefer_zone,
-               FLAGS_current_zone
+#if defined(LOG_STATE_TYPE_RKDB_S3)
+    aws_init();
 #endif
-        );
-    }
-
+    const bool started = launch(settings, rocksdb_cloud_config);
 #else
-    launch(FLAGS_conf,
-           FLAGS_node_id,
-           "local://" + FLAGS_storage_path
-#if defined(LOG_STATE_TYPE_RKDB)
-           ,
-           FLAGS_rocksdb_storage_path
-#endif
-#ifdef WITH_CLOUD_AZ_INFO
-           ,
-           FLAGS_prefer_zone,
-           FLAGS_current_zone
-#endif
-    );
+    const bool started = launch(settings);
 #endif
 
 #if defined(LOG_STATE_TYPE_RKDB_S3)
@@ -659,5 +454,7 @@ int main(int argc, char *argv[])
         std::cout << "LogServer Stopped." << std::endl;
     }
 
-    return 0;
+    // A failed start exits with a failure status, so that a supervisor sees
+    // it as one.
+    return started ? 0 : 1;
 }

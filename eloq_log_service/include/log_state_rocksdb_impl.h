@@ -726,8 +726,33 @@ public:
         uint64_t purge_ts,
         const RocksDBCloudConfig &cloud_config);
 
+    /**
+     * @brief Deletes the archived files older than the retention window,
+     * through the container's storage provider.
+     *
+     * @param dbc_purge_archive The log state's DB container.
+     * @param log_retention_days How long archived files are kept.
+     * @param cloud_config The bucket and archive path.
+     */
     static void PurgeArchiveFiles(
         const std::shared_ptr<DBCloudContainer> &dbc_purge_archive,
+        uint32_t log_retention_days,
+        const RocksDBCloudConfig &cloud_config);
+
+    /**
+     * @brief Deletes the archived files older than the retention window.
+     *
+     * Lists the archive path, recursively, and deletes every SST whose name
+     * starts with a timestamp below the cutoff and an underscore. Does nothing
+     * when archiving is disabled (an empty archive path), as that listing
+     * would cover the whole bucket, live files included.
+     *
+     * @param storage_provider The bucket's storage provider.
+     * @param log_retention_days How long archived files are kept.
+     * @param cloud_config The bucket and archive path.
+     */
+    static void PurgeArchiveFiles(
+        rocksdb::CloudStorageProvider *storage_provider,
         uint32_t log_retention_days,
         const RocksDBCloudConfig &cloud_config);
 
