@@ -24,11 +24,9 @@
  * @file
  * @brief What DataSubstrate passes to the log group layout.
  *
- * - The config file's settings (ApplyLogGroupLayoutSettings):
- *   txlog_group_count, txlog_route_by_node_group, txlog_node_zones and
- *   txlog_leader_zone under [cluster] set their gflags, a flag already set
- *   keeps its value, and an invalid value fails initialization.
- *   ResetLogGroupLayoutSettings undoes them for bootstrap.
+ * - The layout settings, from the config file or the command line, which
+ *   ResetLogGroupLayoutSettings undoes for bootstrap. DataSubstrateConfigFile-
+ *   Test covers the config file itself.
  * - Each node group's tx node (NodeGroupLogAddresses), also where node ids
  *   and node group ids differ.
  */
@@ -49,7 +47,7 @@
 #include <utility>
 #include <vector>
 
-#include "INIReader.h"
+#include "config_file_flags.h"
 // clang-format on
 
 DECLARE_uint32(txlog_group_count);
@@ -57,82 +55,21 @@ DECLARE_bool(txlog_route_by_node_group);
 DECLARE_string(txlog_node_zones);
 DECLARE_string(txlog_leader_zone);
 
-namespace
-{
-/**
- * @brief Parses an INI text.
- *
- * @param text The file's contents.
- * @return The reader.
- */
-INIReader Parse(const std::string &text)
-{
-    return INIReader(text.data(), text.size());
-}
-}  // namespace
-
-TEST_CASE("[cluster] sets the log group layout gflags",
-          "[LogGroupLayoutConfig]")
-{
-    GFLAGS_NAMESPACE::FlagSaver saver;
-    INIReader reader = Parse(
-        "[local]\n"
-        "txlog_group_count = 99\n"
-        "[cluster]\n"
-        "txlog_group_count = 6\n"
-        "txlog_route_by_node_group = true\n"
-        "txlog_node_zones = a,b,c,a,b,c\n"
-        "txlog_leader_zone = a\n");
-    REQUIRE(reader.ParseError() == 0);
-    CHECK(DataSubstrate::ApplyLogGroupLayoutSettings(reader));
-    // Only [cluster] is read: the [local] line with the same name is ignored.
-    CHECK(FLAGS_txlog_group_count == 6);
-    CHECK(FLAGS_txlog_route_by_node_group);
-    CHECK(FLAGS_txlog_node_zones == "a,b,c,a,b,c");
-    CHECK(FLAGS_txlog_leader_zone == "a");
-}
-
-TEST_CASE("A layout gflag already set keeps its value",
-          "[LogGroupLayoutConfig]")
-{
-    GFLAGS_NAMESPACE::FlagSaver saver;
-    GFLAGS_NAMESPACE::SetCommandLineOption("txlog_group_count", "3");
-    INIReader reader = Parse(
-        "[cluster]\n"
-        "txlog_group_count = 6\n"
-        "txlog_leader_zone = b\n");
-    CHECK(DataSubstrate::ApplyLogGroupLayoutSettings(reader));
-    CHECK(FLAGS_txlog_group_count == 3);
-    CHECK(FLAGS_txlog_leader_zone == "b");
-}
-
-TEST_CASE("An invalid layout value is refused", "[LogGroupLayoutConfig]")
-{
-    GFLAGS_NAMESPACE::FlagSaver saver;
-    INIReader invalid = Parse("[cluster]\ntxlog_group_count = six\n");
-    CHECK_FALSE(DataSubstrate::ApplyLogGroupLayoutSettings(invalid));
-    CHECK(FLAGS_txlog_group_count == 0);
-
-    // No layout settings: nothing changes.
-    INIReader none = Parse("[cluster]\ntxlog_service_list = \n");
-    CHECK(DataSubstrate::ApplyLogGroupLayoutSettings(none));
-    CHECK(FLAGS_txlog_group_count == 0);
-    CHECK_FALSE(FLAGS_txlog_route_by_node_group);
-    CHECK(FLAGS_txlog_node_zones.empty());
-}
-
 TEST_CASE("The layout settings can be set back to their defaults",
           "[LogGroupLayoutConfig]")
 {
     // Whether a value came from the config file or the command line.
     GFLAGS_NAMESPACE::FlagSaver saver;
     GFLAGS_NAMESPACE::SetCommandLineOption("txlog_group_count", "3");
-    INIReader reader = Parse(
-        "[cluster]\n"
-        "txlog_route_by_node_group = true\n"
-        "txlog_node_zones = a,b,c\n"
-        "txlog_leader_zone = a\n");
-    REQUIRE(DataSubstrate::ApplyLogGroupLayoutSettings(reader));
+    txlog::ConfigFileValues file;
+    REQUIRE(txlog::ParseConfigText("[cluster]\n"
+                                   "txlog_route_by_node_group = true\n"
+                                   "txlog_node_zones = a,b,c\n"
+                                   "txlog_leader_zone = a\n",
+                                   &file)
+                .empty());
+    REQUIRE(DataSubstrate::ApplyConfigFile(file));
+    REQUIRE(FLAGS_txlog_route_by_node_group);
     DataSubstrate::ResetLogGroupLayoutSettings();
     CHECK(FLAGS_txlog_group_count == 0);
     CHECK_FALSE(FLAGS_txlog_route_by_node_group);

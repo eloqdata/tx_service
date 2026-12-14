@@ -406,7 +406,7 @@ public:
         // The keys launch_sv reads (log_server_settings.h), with the defaults
         // attached servers have always had.
         LogServerSettings settings = AttachLogDefaults();
-        ReadLogServerSettings(config_reader, nullptr, &settings);
+        ReadLogServerSettings(config_reader, &settings);
 
         LOG(INFO)
             << "Attach log service, new configuration: "

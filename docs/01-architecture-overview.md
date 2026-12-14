@@ -18,7 +18,7 @@ The proprietary host manager participates through RPC-visible topology and leade
 
 ## Lifecycle and data flow
 
-`DataSubstrate::Init` loads process and cluster configuration. API layers then call `RegisterEngine` with their catalog factory and prebuilt tables. `Start` initializes log, metrics and storage dependencies before constructing and starting the transaction service; an in-process log server starts before the metrics registry exists and is handed it afterwards (`LogServer::EnableMetrics`). Shutdown reverses ownership so transaction work cannot outlive its persistence dependencies.
+`DataSubstrate::Init` loads process and cluster configuration. Every setting is a gflag, and the config file gives it under the section that fits its meaning (`[cluster]`, `[local]`, `[store]`, `[metrics]`; the table in `data_substrate.cpp`) or, for a gflag without a natural section such as a braft or glog flag, at the top level under its name. `Init` applies the file to the gflags first (`DataSubstrate::ApplyConfigFile`, `config_file_flags.h`): a value set on the command line wins over the file, the file over the default, and the code then reads every setting from its flag. A top-level key that names no gflag, or one whose setting has a section, stops startup; keys inside sections are not checked, as host engines keep their own keys in the same sections. API layers then call `RegisterEngine` with their catalog factory and prebuilt tables. `Start` initializes log, metrics and storage dependencies before constructing and starting the transaction service; an in-process log server starts before the metrics registry exists and is handed it afterwards (`LogServer::EnableMetrics`). Shutdown reverses ownership so transaction work cannot outlive its persistence dependencies.
 
 A foreground request follows this path:
 
@@ -45,6 +45,7 @@ The engine is asynchronous: an operation that cannot progress yields and is resu
 | Claim | Repository source |
 |---|---|
 | Data Substrate lifecycle and integration construction | `core/include/data_substrate.h`, `core/src/data_substrate.cpp`, `core/src/log_init.cpp`, `core/src/storage_init.cpp`, `core/src/tx_service_init.cpp` |
+| Every setting is a gflag; the config file sets gflags by section or at the top level, below the command line | `tx_service/tx-log-protos/config_file_flags.h`, `core/src/data_substrate.cpp`, `eloq_log_service/include/log_server_settings.h`, `tx_service/tests/ConfigFileFlags-Test.cpp`, `tx_service/tests/DataSubstrateConfigFile-Test.cpp` |
 | Transaction service, processor and shard ownership | `tx_service/include/tx_service.h`, `tx_service/include/tx_service_common.h`, `tx_service/include/cc/cc_shard.h` |
 | Transaction state machine and request boundary | `tx_service/include/tx_request.h`, `tx_service/include/tx_execution.h`, `tx_service/include/tx_operation.h`, `tx_service/src/tx_execution.cpp` |
 | Local and remote concurrency-control routing | `tx_service/include/cc/local_cc_handler.h`, `tx_service/include/remote/remote_cc_handler.h`, `tx_service/include/sharder.h` |

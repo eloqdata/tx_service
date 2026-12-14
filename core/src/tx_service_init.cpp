@@ -79,16 +79,11 @@ DEFINE_uint64(dirty_memory_size_threshold_mb,
               "Trigger checkpoint when dirty memory exceeds this (MB). "
               "0 means use 10% of memory_limit as default");
 
-bool DataSubstrate::InitializeTxService(const INIReader &config_reader)
+bool DataSubstrate::InitializeTxService()
 {
     // Read signed: a negative value stored as unsigned becomes an interval of
     // about 136 years, which silently stops the periodic checkpoints.
-    int64_t checkpointer_interval =
-        !CheckCommandLineFlagIsDefault("checkpointer_interval")
-            ? FLAGS_checkpointer_interval
-            : config_reader.GetInteger("local",
-                                       "checkpointer_interval",
-                                       FLAGS_checkpointer_interval);
+    int64_t checkpointer_interval = FLAGS_checkpointer_interval;
     if (checkpointer_interval < 0)
     {
         LOG(ERROR) << "Invalid `checkpointer_interval` "
@@ -104,53 +99,21 @@ bool DataSubstrate::InitializeTxService(const INIReader &config_reader)
         checkpointer_interval = kMinCheckpointerIntervalSec;
     }
 
-    uint64_t checkpointer_delay_seconds =
-        !CheckCommandLineFlagIsDefault("checkpointer_delay_seconds")
-            ? FLAGS_checkpointer_delay_seconds
-            : config_reader.GetInteger("local",
-                                       "checkpointer_delay_seconds",
-                                       FLAGS_checkpointer_delay_seconds);
+    uint64_t checkpointer_delay_seconds = FLAGS_checkpointer_delay_seconds;
 
     uint64_t checkpointer_min_ckpt_request_interval =
-        !CheckCommandLineFlagIsDefault("checkpointer_min_ckpt_request_interval")
-            ? FLAGS_checkpointer_min_ckpt_request_interval
-            : config_reader.GetInteger(
-                  "local",
-                  "checkpointer_min_ckpt_request_interval",
-                  FLAGS_checkpointer_min_ckpt_request_interval);
+        FLAGS_checkpointer_min_ckpt_request_interval;
 
     uint64_t collect_active_tx_ts_interval_seconds =
-        !CheckCommandLineFlagIsDefault("collect_active_tx_ts_interval_seconds")
-            ? FLAGS_collect_active_tx_ts_interval_seconds
-            : config_reader.GetInteger(
-                  "local",
-                  "collect_active_tx_ts_interval_seconds",
-                  FLAGS_collect_active_tx_ts_interval_seconds);
+        FLAGS_collect_active_tx_ts_interval_seconds;
 
-    uint64_t max_standby_lag =
-        !CheckCommandLineFlagIsDefault("max_standby_lag")
-            ? FLAGS_max_standby_lag
-            : config_reader.GetInteger(
-                  "local", "max_standby_lag", FLAGS_max_standby_lag);
+    uint64_t max_standby_lag = FLAGS_max_standby_lag;
 
-    bool kickout_data_for_test =
-        !CheckCommandLineFlagIsDefault("kickout_data_for_test")
-            ? FLAGS_kickout_data_for_test
-            : config_reader.GetBoolean("local",
-                                       "kickout_data_for_test",
-                                       FLAGS_kickout_data_for_test);
+    bool kickout_data_for_test = FLAGS_kickout_data_for_test;
 
-    bool enable_key_cache =
-        !CheckCommandLineFlagIsDefault("enable_key_cache")
-            ? FLAGS_enable_key_cache
-            : config_reader.GetBoolean(
-                  "local", "enable_key_cache", FLAGS_enable_key_cache);
+    bool enable_key_cache = FLAGS_enable_key_cache;
 
-    std::string tx_service_data_path =
-        !CheckCommandLineFlagIsDefault("tx_service_data_path")
-            ? FLAGS_tx_service_data_path
-            : config_reader.GetString(
-                  "local", "tx_service_data_path", FLAGS_tx_service_data_path);
+    std::string tx_service_data_path = FLAGS_tx_service_data_path;
     std::string tx_path("local://");
     if (tx_service_data_path.empty())
     {
@@ -162,28 +125,15 @@ bool DataSubstrate::InitializeTxService(const INIReader &config_reader)
     }
 
     uint64_t range_slice_memory_limit_percent =
-        !CheckCommandLineFlagIsDefault("range_slice_memory_limit_percent")
-            ? FLAGS_range_slice_memory_limit_percent
-            : config_reader.GetInteger("local",
-                                       "range_slice_memory_limit_percent",
-                                       FLAGS_range_slice_memory_limit_percent);
+        FLAGS_range_slice_memory_limit_percent;
 
     uint64_t deadlock_check_interval_seconds =
-        !CheckCommandLineFlagIsDefault("deadlock_check_interval_seconds")
-            ? FLAGS_deadlock_check_interval_seconds
-            : config_reader.GetInteger("local",
-                                       "deadlock_check_interval_seconds",
-                                       FLAGS_deadlock_check_interval_seconds);
+        FLAGS_deadlock_check_interval_seconds;
     txservice::DeadLockCheck::SetTimeInterval(deadlock_check_interval_seconds);
 
     // Read signed, as checkpointer_interval is: a negative value stored as
     // unsigned would stall a retrying schema op for decades.
-    int64_t ddl_kv_retry_interval_seconds =
-        !CheckCommandLineFlagIsDefault("ddl_kv_retry_interval_seconds")
-            ? FLAGS_ddl_kv_retry_interval_seconds
-            : config_reader.GetInteger("local",
-                                       "ddl_kv_retry_interval_seconds",
-                                       FLAGS_ddl_kv_retry_interval_seconds);
+    int64_t ddl_kv_retry_interval_seconds = FLAGS_ddl_kv_retry_interval_seconds;
     if (ddl_kv_retry_interval_seconds < 0)
     {
         LOG(ERROR) << "Invalid `ddl_kv_retry_interval_seconds` "
@@ -201,38 +151,16 @@ bool DataSubstrate::InitializeTxService(const INIReader &config_reader)
     txservice::SchemaOp::SetKvRetryInterval(
         std::chrono::seconds(ddl_kv_retry_interval_seconds));
 
-    bool realtime_sampling =
-        !CheckCommandLineFlagIsDefault("realtime_sampling")
-            ? FLAGS_realtime_sampling
-            : config_reader.GetBoolean(
-                  "local", "realtime_sampling", FLAGS_realtime_sampling);
+    bool realtime_sampling = FLAGS_realtime_sampling;
 
-    uint64_t range_split_worker_num =
-        !CheckCommandLineFlagIsDefault("range_split_worker_num")
-            ? FLAGS_range_split_worker_num
-            : config_reader.GetInteger("local",
-                                       "range_split_worker_num",
-                                       FLAGS_range_split_worker_num);
+    uint64_t range_split_worker_num = FLAGS_range_split_worker_num;
 
-    bool auto_redirect =
-        !CheckCommandLineFlagIsDefault("auto_redirect")
-            ? FLAGS_auto_redirect
-            : config_reader.GetBoolean(
-                  "local", "auto_redirect", FLAGS_auto_redirect);
+    bool auto_redirect = FLAGS_auto_redirect;
 
-    uint64_t dirty_memory_check_interval =
-        !CheckCommandLineFlagIsDefault("dirty_memory_check_interval")
-            ? FLAGS_dirty_memory_check_interval
-            : config_reader.GetInteger("local",
-                                       "dirty_memory_check_interval",
-                                       FLAGS_dirty_memory_check_interval);
+    uint64_t dirty_memory_check_interval = FLAGS_dirty_memory_check_interval;
 
     uint64_t dirty_memory_size_threshold_mb =
-        !CheckCommandLineFlagIsDefault("dirty_memory_size_threshold_mb")
-            ? FLAGS_dirty_memory_size_threshold_mb
-            : config_reader.GetInteger("local",
-                                       "dirty_memory_size_threshold_mb",
-                                       FLAGS_dirty_memory_size_threshold_mb);
+        FLAGS_dirty_memory_size_threshold_mb;
 
     bool fork_hm_process = false;
     std::string hm_ip = "";
@@ -240,24 +168,12 @@ bool DataSubstrate::InitializeTxService(const INIReader &config_reader)
     uint16_t hm_port = 0;
     if (!core_config_.bootstrap)
     {
-        fork_hm_process =
-            !CheckCommandLineFlagIsDefault("fork_host_manager")
-                ? FLAGS_fork_host_manager
-                : config_reader.GetBoolean(
-                      "local", "fork_host_manager", FLAGS_fork_host_manager);
-        hm_ip = !CheckCommandLineFlagIsDefault("hm_ip")
-                    ? FLAGS_hm_ip
-                    : config_reader.Get("local", "hm_ip", FLAGS_hm_ip);
+        fork_hm_process = FLAGS_fork_host_manager;
+        hm_ip = FLAGS_hm_ip;
 
-        hm_port =
-            !CheckCommandLineFlagIsDefault("hm_port")
-                ? FLAGS_hm_port
-                : config_reader.GetInteger("local", "hm_port", FLAGS_hm_port);
+        hm_port = FLAGS_hm_port;
 
-        hm_bin_path =
-            !CheckCommandLineFlagIsDefault("hm_bin_path")
-                ? FLAGS_hm_bin_path
-                : config_reader.Get("local", "hm_bin_path", FLAGS_hm_bin_path);
+        hm_bin_path = FLAGS_hm_bin_path;
         if (hm_ip.empty())
         {
             hm_ip = network_config_.local_ip;
@@ -288,11 +204,7 @@ bool DataSubstrate::InitializeTxService(const INIReader &config_reader)
     txservice::CacheEvictPolicy cache_evict_policy =
         txservice::CacheEvictPolicy::LRU;
     uint32_t lolru_large_obj_threshold_kb = 0;
-    std::string cache_evict_policy_str =
-        !CheckCommandLineFlagIsDefault("cache_evict_policy")
-            ? FLAGS_cache_evict_policy
-            : config_reader.GetString(
-                  "local", "cache_evict_policy", FLAGS_cache_evict_policy);
+    std::string cache_evict_policy_str = FLAGS_cache_evict_policy;
     if (cache_evict_policy_str == txservice::CacheEvictPolicyLRU::NAME)
     {
         cache_evict_policy = txservice::CacheEvictPolicy::LRU;
@@ -300,12 +212,7 @@ bool DataSubstrate::InitializeTxService(const INIReader &config_reader)
     else if (cache_evict_policy_str == txservice::CacheEvictPolicyLoLRU::NAME)
     {
         cache_evict_policy = txservice::CacheEvictPolicy::LO_LRU;
-        lolru_large_obj_threshold_kb =
-            !CheckCommandLineFlagIsDefault("lolru_large_obj_threshold_kb")
-                ? FLAGS_lolru_large_obj_threshold_kb
-                : config_reader.GetInteger("local",
-                                           "lolru_large_obj_threshold_kb",
-                                           FLAGS_lolru_large_obj_threshold_kb);
+        lolru_large_obj_threshold_kb = FLAGS_lolru_large_obj_threshold_kb;
     }
     else
     {

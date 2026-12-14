@@ -1,0 +1,273 @@
+/**
+ *    Copyright (C) 2026 EloqData Inc.
+ *
+ *    This program is free software: you can redistribute it and/or  modify
+ *    it under either of the following two licenses:
+ *    1. GNU Affero General Public License, version 3, as published by the Free
+ *    Software Foundation.
+ *    2. GNU General Public License as published by the Free Software
+ *    Foundation; version 2 of the License.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License or GNU General Public License for more
+ *    details.
+ *
+ *    You should have received a copy of the GNU Affero General Public License
+ *    and GNU General Public License V2 along with this program.  If not, see
+ *    <http://www.gnu.org/licenses/>.
+ *
+ */
+/**
+ * @file config_file_flags.h
+ * @brief Sets gflags from a config file, with one rule for every setting.
+ *
+ * Every setting is a gflag. A config file gives it under the section that
+ * fits its meaning, under a key listed in a table (ConfigFileKey); a setting
+ * without a natural section, such as a braft or glog flag, sits at the top
+ * level of the file under its flag name. A value set on the command line (or
+ * by the program before the file is applied) wins over the file, and the file
+ * wins over the flag's default. The program then reads every setting from
+ * its flag.
+ *
+ * Kept to gflags and inih so that both Data Substrate and the standalone log
+ * server (launch_sv) can use it.
+ */
+#pragma once
+
+#include <gflags/gflags.h>
+
+#include <algorithm>
+#include <cctype>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "ini.h"
+
+namespace txlog
+{
+/** @brief One place where a config file may give a gflag. */
+struct ConfigFileKey
+{
+    const char *section;  ///< The section, in lower case.
+    const char *key;      ///< The key in the section, in lower case.
+    const char *flag;     ///< The gflag the key sets.
+};
+
+/**
+ * @brief The values of a parsed config file.
+ *
+ * Section and key names are kept in lower case, as INIReader matches them. A
+ * key given twice keeps both values, joined by a newline, as INIReader does.
+ */
+struct ConfigFileValues
+{
+    /** Values keyed by "<section>=<key>". */
+    std::unordered_map<std::string, std::string> values;
+    /** The top-level keys, in file order. */
+    std::vector<std::string> top_level_keys;
+};
+
+namespace detail
+{
+/**
+ * @brief Lower-cases a section or key name.
+ * @param name The name as written.
+ * @return The name in lower case.
+ */
+inline std::string LowerName(const char *name)
+{
+    std::string lower(name);
+    std::transform(lower.begin(),
+                   lower.end(),
+                   lower.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    return lower;
+}
+
+/**
+ * @brief inih callback that records one value.
+ *
+ * @param user The ConfigFileValues to fill.
+ * @param section The value's section; empty at the top level.
+ * @param name The value's key.
+ * @param value The value.
+ * @return 1, so that parsing continues.
+ */
+inline int CollectConfigFileValue(void *user,
+                                  const char *section,
+                                  const char *name,
+                                  const char *value)
+{
+    ConfigFileValues &file = *static_cast<ConfigFileValues *>(user);
+    const std::string lower_section = LowerName(section);
+    const std::string lower_name = LowerName(name);
+    auto [it, inserted] =
+        file.values.try_emplace(lower_section + "=" + lower_name, value);
+    if (!inserted)
+    {
+        it->second.append("\n").append(value);
+    }
+    else if (lower_section.empty())
+    {
+        file.top_level_keys.push_back(lower_name);
+    }
+    return 1;
+}
+}  // namespace detail
+
+/**
+ * @brief Parses config file text.
+ *
+ * @param text The file's contents.
+ * @param[out] file Receives the values.
+ * @return An error naming the first bad line; empty on success.
+ */
+inline std::string ParseConfigText(const std::string &text,
+                                   ConfigFileValues *file)
+{
+    *file = ConfigFileValues{};
+    const int line =
+        ini_parse_string(text.c_str(), detail::CollectConfigFileValue, file);
+    return line == 0 ? "" : "parse error on line " + std::to_string(line);
+}
+
+/**
+ * @brief Parses a config file.
+ *
+ * @param path The file; empty means no file, which gives no values.
+ * @param[out] file Receives the values.
+ * @return An error naming the file and its first bad line; empty on success.
+ */
+inline std::string ParseConfigFile(const std::string &path,
+                                   ConfigFileValues *file)
+{
+    *file = ConfigFileValues{};
+    if (path.empty())
+    {
+        return "";
+    }
+    const int line =
+        ini_parse(path.c_str(), detail::CollectConfigFileValue, file);
+    if (line < 0)
+    {
+        return "cannot read config file " + path;
+    }
+    return line == 0 ? ""
+                     : "config file " + path + ": parse error on line " +
+                           std::to_string(line);
+}
+
+/**
+ * @brief Sets gflags from a parsed config file.
+ *
+ * Every key the file gives sets its flag, unless the flag was already set
+ * when the call began. When several keys set one flag (a setting's old and
+ * new place), the earliest of them in keys that the file gives wins. A key
+ * whose flag this binary does not define (a feature it is built without) is
+ * ignored, as such a build has always ignored it. With
+ * top_level_flags, every top-level key then names a gflag and sets it the
+ * same way; a top-level key for a flag that keys gives a section is refused,
+ * so each setting has one place.
+ *
+ * @param file The parsed file.
+ * @param keys Where the file may give each sectioned setting.
+ * @param top_level_flags Whether top-level keys set gflags by name; without
+ * it they are ignored.
+ * @return An error naming the key: a top-level key that names no gflag or
+ * belongs in a section, or a value its flag refuses; empty on success. The
+ * flags applied before the error keep their values.
+ */
+inline std::string ApplyConfigFileFlags(const ConfigFileValues &file,
+                                        const std::vector<ConfigFileKey> &keys,
+                                        bool top_level_flags)
+{
+    // The flags set before this call keep their values; read that once,
+    // before this call sets any.
+    std::unordered_map<std::string, bool> set_before;
+    auto was_set_before = [&set_before](const std::string &flag)
+    {
+        auto it = set_before.find(flag);
+        if (it == set_before.end())
+        {
+            GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+            const bool exists =
+                GFLAGS_NAMESPACE::GetCommandLineFlagInfo(flag.c_str(), &info);
+            it = set_before.try_emplace(flag, exists && !info.is_default).first;
+        }
+        return it->second;
+    };
+    for (const ConfigFileKey &entry : keys)
+    {
+        was_set_before(entry.flag);
+    }
+
+    std::unordered_set<std::string> sectioned_flags;
+    std::unordered_set<std::string> applied;
+    auto apply = [&](const std::string &flag,
+                     const std::string &where,
+                     const std::string &value) -> std::string
+    {
+        if (was_set_before(flag) || applied.count(flag) > 0)
+        {
+            return "";
+        }
+        if (GFLAGS_NAMESPACE::SetCommandLineOption(flag.c_str(), value.c_str())
+                .empty())
+        {
+            return where + ": invalid value \"" + value + "\" for --" + flag;
+        }
+        applied.insert(flag);
+        return "";
+    };
+
+    for (const ConfigFileKey &entry : keys)
+    {
+        sectioned_flags.insert(entry.flag);
+        auto it =
+            file.values.find(std::string(entry.section) + "=" + entry.key);
+        GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+        if (it == file.values.end() ||
+            !GFLAGS_NAMESPACE::GetCommandLineFlagInfo(entry.flag, &info))
+        {
+            continue;
+        }
+        const std::string err =
+            apply(entry.flag,
+                  "[" + std::string(entry.section) + "] " + entry.key,
+                  it->second);
+        if (!err.empty())
+        {
+            return err;
+        }
+    }
+    if (!top_level_flags)
+    {
+        return "";
+    }
+    for (const std::string &name : file.top_level_keys)
+    {
+        GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+        if (!GFLAGS_NAMESPACE::GetCommandLineFlagInfo(name.c_str(), &info))
+        {
+            return "top-level key " + name + " names no gflag";
+        }
+        if (sectioned_flags.count(name) > 0)
+        {
+            return "top-level key " + name +
+                   " belongs in its section; give it there";
+        }
+        const std::string err =
+            apply(name, "top-level key " + name, file.values.at("=" + name));
+        if (!err.empty())
+        {
+            return err;
+        }
+    }
+    return "";
+}
+}  // namespace txlog

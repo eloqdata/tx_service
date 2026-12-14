@@ -71,7 +71,7 @@ TEST_CASE("Keys are read from their sections, others keep their defaults",
     REQUIRE(reader.ParseError() == 0);
 
     txlog::LogServerSettings settings;
-    txlog::ReadLogServerSettings(reader, nullptr, &settings);
+    txlog::ReadLogServerSettings(reader, &settings);
     CHECK(settings.conf == "127.0.0.1:9000,127.0.0.1:9001");
     CHECK(settings.node_id == 1);
     CHECK(settings.start_log_group_id == 4);
@@ -86,20 +86,48 @@ TEST_CASE("Keys are read from their sections, others keep their defaults",
     CHECK(txlog::LogStateStoragePath(settings) == "/data/raft/rocksdb");
 }
 
-TEST_CASE("Kept keys win over the file", "[log-server-settings]")
+TEST_CASE("[cluster] wins over [local] for the cluster-wide settings",
+          "[log-server-settings]")
 {
-    INIReader reader = Parse(
-        "[local]\n"
-        "node_id = 2\n"
-        "snapshot_interval = 60\n");
-    txlog::LogServerSettings settings;
-    settings.node_id = 7;  // as if set on launch_sv's command line
-    txlog::ReadLogServerSettings(
-        reader,
-        [](const std::string &key) { return key == "node_id"; },
-        &settings);
-    CHECK(settings.node_id == 7);
-    CHECK(settings.snapshot_interval == 60);
+    SECTION("Both places")
+    {
+        INIReader reader = Parse(
+            "[local]\n"
+            "conf = 10.0.0.1:9000\n"
+            "log_group_replica_num = 1\n"
+            "[cluster]\n"
+            "conf = 10.0.0.2:9000,10.0.0.3:9000\n"
+            "log_group_replica_num = 2\n");
+        txlog::LogServerSettings settings;
+        txlog::ReadLogServerSettings(reader, &settings);
+        CHECK(settings.conf == "10.0.0.2:9000,10.0.0.3:9000");
+        CHECK(settings.log_group_replica_num == 2);
+    }
+    SECTION("The old place only")
+    {
+        INIReader reader = Parse("[local]\nconf = 10.0.0.1:9000\n");
+        txlog::LogServerSettings settings;
+        txlog::ReadLogServerSettings(reader, &settings);
+        CHECK(settings.conf == "10.0.0.1:9000");
+        CHECK(settings.log_group_replica_num == 3);
+    }
+}
+
+TEST_CASE("launch_sv's flag keys follow the settings table",
+          "[log-server-settings]")
+{
+    const std::vector<txlog::LogServerSettingKey> settings =
+        txlog::LogServerSettingKeys();
+    const std::vector<txlog::ConfigFileKey> flags =
+        txlog::LogServerConfigFileKeys();
+    REQUIRE(flags.size() == settings.size());
+    for (size_t i = 0; i < flags.size(); ++i)
+    {
+        CHECK(std::string(flags[i].section) == settings[i].section);
+        CHECK(std::string(flags[i].key) == settings[i].key);
+        // Each launch_sv flag is named like its key.
+        CHECK(std::string(flags[i].flag) == settings[i].key);
+    }
 }
 
 TEST_CASE("AttachLog keeps its own defaults", "[log-server-settings]")
@@ -144,7 +172,7 @@ TEST_CASE("The cloud config follows the settings", "[log-server-settings]")
             "object_path = txlog_g0,txlog_g1\n"
             "bucket_name = logs\n");
         txlog::LogServerSettings settings;
-        txlog::ReadLogServerSettings(reader, nullptr, &settings);
+        txlog::ReadLogServerSettings(reader, &settings);
         txlog::RocksDBCloudConfig config;
         REQUIRE(txlog::BuildRocksDBCloudConfig(settings, &config).empty());
         CHECK(config.object_path_ == "txlog_g0,txlog_g1");
@@ -179,7 +207,7 @@ TEST_CASE("The cloud config follows the settings", "[log-server-settings]")
             "object_path = p\n"
             "archive_object_path =\n");
         txlog::LogServerSettings settings;
-        txlog::ReadLogServerSettings(empty, nullptr, &settings);
+        txlog::ReadLogServerSettings(empty, &settings);
         CHECK(settings.archive_object_path_given);
         txlog::RocksDBCloudConfig config;
         REQUIRE(txlog::BuildRocksDBCloudConfig(settings, &config).empty());
@@ -188,7 +216,7 @@ TEST_CASE("The cloud config follows the settings", "[log-server-settings]")
         // Not given at all: the default.
         INIReader absent = Parse("[rocksdb_cloud]\nobject_path = p\n");
         txlog::LogServerSettings defaults;
-        txlog::ReadLogServerSettings(absent, nullptr, &defaults);
+        txlog::ReadLogServerSettings(absent, &defaults);
         CHECK_FALSE(defaults.archive_object_path_given);
         REQUIRE(txlog::BuildRocksDBCloudConfig(defaults, &config).empty());
         CHECK(config.archive_object_path_ == "p_archives");
@@ -196,7 +224,7 @@ TEST_CASE("The cloud config follows the settings", "[log-server-settings]")
         // An attached server keeps the empty value too.
         INIReader attach = Parse("[rocksdb_cloud]\narchive_object_path =\n");
         txlog::LogServerSettings attached = txlog::AttachLogDefaults();
-        txlog::ReadLogServerSettings(attach, nullptr, &attached);
+        txlog::ReadLogServerSettings(attach, &attached);
         REQUIRE(txlog::BuildRocksDBCloudConfig(attached, &config).empty());
         txlog::AttachedBucketLayout(attached, &config);
         CHECK(config.archive_object_path_.empty());
@@ -219,7 +247,7 @@ TEST_CASE("The cloud config follows the settings", "[log-server-settings]")
             "bucket_prefix = pre-\n"
             "bucket_name = logs\n");
         txlog::LogServerSettings settings = txlog::AttachLogDefaults();
-        txlog::ReadLogServerSettings(reader, nullptr, &settings);
+        txlog::ReadLogServerSettings(reader, &settings);
         txlog::RocksDBCloudConfig config;
         REQUIRE(txlog::BuildRocksDBCloudConfig(settings, &config).empty());
         txlog::AttachedBucketLayout(settings, &config);

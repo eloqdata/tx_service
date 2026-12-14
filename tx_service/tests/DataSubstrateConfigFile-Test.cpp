@@ -1,0 +1,130 @@
+/**
+ *    Copyright (C) 2026 EloqData Inc.
+ *
+ *    This program is free software: you can redistribute it and/or  modify
+ *    it under either of the following two licenses:
+ *    1. GNU Affero General Public License, version 3, as published by the Free
+ *    Software Foundation.
+ *    2. GNU General Public License as published by the Free Software
+ *    Foundation; version 2 of the License.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License or GNU General Public License for more
+ *    details.
+ *
+ *    You should have received a copy of the GNU Affero General Public License
+ *    and GNU General Public License V2 along with this program.  If not, see
+ *    <http://www.gnu.org/licenses/>.
+ *
+ */
+
+/**
+ * @file
+ * @brief A tx node's config file (DataSubstrate::ApplyConfigFile): every
+ * setting is a gflag, given under its section or, without one, at the top
+ * level under its name; the command line wins; unknown or misplaced
+ * top-level keys and invalid values fail initialization.
+ */
+
+// clang-format off
+// The project headers first: they define glog's CHECK, which must not replace
+// Catch2's.
+#include "data_substrate.h"
+#include "config_file_flags.h"
+
+#include <gflags/gflags.h>
+
+#include <catch2/catch_all.hpp>
+#include <cstdint>
+#include <string>
+// clang-format on
+
+DECLARE_uint32(txlog_group_count);
+DECLARE_bool(txlog_route_by_node_group);
+DECLARE_string(txlog_node_zones);
+DECLARE_string(txlog_leader_zone);
+DECLARE_bool(enable_tx_metrics);
+DECLARE_uint32(collect_tx_duration_round);
+DEFINE_int32(ds_config_test_free, 7, "Set only by this test.");
+
+namespace
+{
+/**
+ * @brief Parses INI text that must be valid.
+ *
+ * @param text The file's contents.
+ * @return The values.
+ */
+txlog::ConfigFileValues Parse(const std::string &text)
+{
+    txlog::ConfigFileValues file;
+    REQUIRE(txlog::ParseConfigText(text, &file).empty());
+    return file;
+}
+}  // namespace
+
+TEST_CASE("Settings come from their sections", "[DataSubstrateConfigFile]")
+{
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    CHECK(DataSubstrate::ApplyConfigFile(
+        Parse("[local]\n"
+              "txlog_group_count = 99\n"
+              "[cluster]\n"
+              "txlog_group_count = 6\n"
+              "txlog_route_by_node_group = true\n"
+              "txlog_node_zones = a,b,c,a,b,c\n"
+              "txlog_leader_zone = a\n"
+              "[metrics]\n"
+              "enable_tx_metrics = false\n"
+              "collect_tx_duration_round = 50\n")));
+    // [local] is not where the log group count belongs: that line is ignored.
+    CHECK(FLAGS_txlog_group_count == 6);
+    CHECK(FLAGS_txlog_route_by_node_group);
+    CHECK(FLAGS_txlog_node_zones == "a,b,c,a,b,c");
+    CHECK(FLAGS_txlog_leader_zone == "a");
+    CHECK_FALSE(FLAGS_enable_tx_metrics);
+    CHECK(FLAGS_collect_tx_duration_round == 50);
+}
+
+TEST_CASE("A gflag without a section sits at the top level",
+          "[DataSubstrateConfigFile]")
+{
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    CHECK(DataSubstrate::ApplyConfigFile(
+        Parse("ds_config_test_free = 11\n[local]\n")));
+    CHECK(FLAGS_ds_config_test_free == 11);
+}
+
+TEST_CASE("The command line wins over the config file",
+          "[DataSubstrateConfigFile]")
+{
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    GFLAGS_NAMESPACE::SetCommandLineOption("txlog_group_count", "3");
+    GFLAGS_NAMESPACE::SetCommandLineOption("ds_config_test_free", "1");
+    CHECK(
+        DataSubstrate::ApplyConfigFile(Parse("ds_config_test_free = 11\n"
+                                             "[cluster]\n"
+                                             "txlog_group_count = 6\n"
+                                             "txlog_leader_zone = b\n")));
+    CHECK(FLAGS_txlog_group_count == 3);
+    CHECK(FLAGS_ds_config_test_free == 1);
+    CHECK(FLAGS_txlog_leader_zone == "b");
+}
+
+TEST_CASE("Bad settings fail initialization", "[DataSubstrateConfigFile]")
+{
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    CHECK_FALSE(DataSubstrate::ApplyConfigFile(
+        Parse("[cluster]\ntxlog_group_count = six\n")));
+    CHECK(FLAGS_txlog_group_count == 0);
+    // A top-level key must name a gflag, and not one with a section.
+    CHECK_FALSE(
+        DataSubstrate::ApplyConfigFile(Parse("no_such_gflag_anywhere = 1\n")));
+    CHECK_FALSE(
+        DataSubstrate::ApplyConfigFile(Parse("txlog_group_count = 6\n")));
+    CHECK(FLAGS_txlog_group_count == 0);
+    // Nothing to apply.
+    CHECK(DataSubstrate::ApplyConfigFile(Parse("")));
+}

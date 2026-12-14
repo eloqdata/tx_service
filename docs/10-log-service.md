@@ -190,11 +190,10 @@ If `txlog_service_list` names tx nodes, the old tx nodes start no log server.
 Run `launch_sv` in their place, with the same address and node id, on the tx
 node's log directory.
 
-In a tx node's config file the four layout settings sit under `[cluster]`,
-next to `txlog_service_list` and `txlog_group_replica_num`, under their gflag
-names (`DataSubstrate::ApplyLogGroupLayoutSettings`); a flag set on the command
-line keeps its value. A standalone log server takes the group count and the zones
-as flags; it routes no transactions.
+The layout settings sit under `[cluster]` of the config file, next to the node
+list and the replica count, under their gflag names; a value set on the command
+line wins. A tx node's file takes all four. A standalone log server's takes the
+group count and the zones; it routes no transactions.
 
 Bootstrap (`--bootstrap`) runs one node before the rest of the cluster is up,
 with WAL disabled, but still logs schema operations. If that node would host a
@@ -204,10 +203,10 @@ log state in memory whatever the build's log state is, and its raft log in a new
 directory of its own, `bootstrap_log_service.<unique>` next to the node's
 `log_service` directory, removed at the end. An interrupted bootstrap leaves its
 directory behind, and the next attempt neither uses it nor resumes what the
-interrupted one logged. The cluster's log node list, layout settings and cloud settings do not
-apply to it, and bootstrap neither opens nor removes the cluster's log data. If
-`txlog_service_list` names only other nodes, bootstrap uses them, and they must
-be running.
+interrupted one logged. The cluster's log node list, layout settings and cloud
+settings do not apply to it, and bootstrap neither opens nor removes the
+cluster's log data. If `txlog_service_list` names only other nodes, bootstrap
+uses them, and they must be running.
 
 A log server process may host replicas of several log groups. Each group has its
 own raft and log-state directories (`<path>/<group id>`). A RocksDB Cloud log
@@ -239,8 +238,12 @@ paths (`log_group_cloud_paths.h`) before it registers any group and refuses the
 configuration otherwise, so the server does not start. A standalone log server
 takes these and its other settings from launch_sv's flags and config file, or,
 when the control plane re-attaches it, from the config file named in the
-`AttachLog` request; both read the same `[local]`, `[rocksdb]` and
-`[rocksdb_cloud]` keys (`log_server_settings.h`). An attached server keeps its
+`AttachLog` request; both read the keys `LogServerSettingKeys` lists
+(`log_server_settings.h`), in `[cluster]` (the node list `conf` and
+`log_group_replica_num`, also accepted in `[local]`, where `[cluster]` wins),
+`[local]`, `[rocksdb]` and `[rocksdb_cloud]`. launch_sv applies them, like any
+other gflag at the top level of its file, to its flags and lets the command line
+win; `AttachLog` reads only the sections. An attached server keeps its
 historical defaults, among them a bucket per start group id
 (`<bucket_prefix><start group id>-<bucket_name>`).
 
@@ -433,7 +436,7 @@ replica and `cdc_scan_parked_requests` on the leader, labelled by `lg_id`.
 | Replay records are selected and shipped back to tx recovery services | `eloq_log_service/include/log_shipping_agent.h`; `eloq_log_service/src/log_instance.cpp`; `tx_service/src/fault/log_replay_service.cpp` |
 | Startup selects in-process, external or mixed log-service deployment | `core/src/log_init.cpp`; `build_eloq_log_service.cmake`; `CMakeLists.txt` |
 | Log group count, start nodes and zone leaders; a transaction number's log group and the log group 0 pin | `tx_service/tx-log-protos/log_group_layout.h`; `tx_service/tx-log-protos/log_util.h`; `tx_service/tx-log-protos/log_agent.cpp`; `tx_service/tx-log-protos/tx_number.h`; `tx_service/src/cc/local_cc_handler.cpp`; `tx_service/tests/LogGroupLayout-Test.cpp` |
-| The log group layout settings are read under [cluster] | `core/src/data_substrate.cpp`; `tx_service/tests/LogGroupLayoutConfig-Test.cpp` |
+| The log group layout settings are read under [cluster] | `core/src/data_substrate.cpp`; `eloq_log_service/src/launch_sv.cpp`; `tx_service/tests/DataSubstrateConfigFile-Test.cpp` |
 | `CdcScan` merges data and DDL records up to the arrival-complete timestamp, with continuations | `eloq_log_service/include/cdc_scan.h`; `eloq_log_service/src/cdc_scan.cpp`; `eloq_log_service/src/log_instance.cpp`; `eloq_log_service/include/log_service.h` |
 | Idle scans park until the checkpoint advances, a deadline, cancellation or leader stop | `eloq_log_service/include/cdc_long_poll.h`; `eloq_log_service/src/cdc_long_poll.cpp` |
 | The DDL history, the CDC retention floor and the cluster gate slot live in the log state and its snapshot | `eloq_log_service/include/log_state.h`; `eloq_log_service/src/log_state_rocksdb_impl.cpp`; `eloq_log_service/src/log_state_rocksdb_cloud_impl.cpp` |

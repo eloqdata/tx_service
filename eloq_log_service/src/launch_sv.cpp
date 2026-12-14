@@ -167,25 +167,11 @@ static void aws_deinit()
 }
 #endif
 
-static bool CheckCommandLineFlagIsDefault(const char *name)
-{
-    gflags::CommandLineFlagInfo flag_info;
-
-    bool flag_found = gflags::GetCommandLineFlagInfo(name, &flag_info);
-    // Make sure the flag is declared.
-    assert(flag_found);
-    (void) flag_found;
-
-    // Return `true` if the flag has the default value and has not been set
-    // explicitly from the cmdline or via SetCommandLineOption
-    return flag_info.is_default;
-}
-
 /**
  * @brief launch_sv's flags as log server settings.
  *
- * ReadLogServerSettings then takes from the config file every key whose flag
- * was not set on the command line.
+ * main() applies the config file to the flags first, so the settings follow
+ * the command line, then the config file, then the flags' defaults.
  *
  * @return The settings the flags give.
  */
@@ -234,9 +220,10 @@ static txlog::LogServerSettings SettingsFromFlags()
     settings.log_retention_days = FLAGS_log_retention_days;
     settings.log_purger_schedule = FLAGS_log_purger_schedule;
     settings.archive_object_path = FLAGS_archive_object_path;
-    // Set on the command line, even empty (which disables archiving).
+    // Set on the command line or in the config file (main() applied it to
+    // the flags), even empty, which disables archiving.
     settings.archive_object_path_given =
-        !CheckCommandLineFlagIsDefault("archive_object_path");
+        !gflags::GetCommandLineFlagInfoOrDie("archive_object_path").is_default;
     settings.archive_move_interval_seconds =
         FLAGS_archive_move_interval_seconds;
 #endif
@@ -359,50 +346,55 @@ void PrintHelloText()
 
 int main(int argc, char *argv[])
 {
-    // Increase max allowed rpc message size to 512mb.
-    GFLAGS_NAMESPACE::SetCommandLineOption("max_body_size", "536870912");
-    GFLAGS_NAMESPACE::SetCommandLineOption("graceful_quit_on_sigterm", "true");
+    // launch_sv's own defaults for library flags: as defaults, so that the
+    // config file and the command line can still set them. Increase max
+    // allowed rpc message size to 512mb.
+    GFLAGS_NAMESPACE::SetCommandLineOptionWithMode(
+        "max_body_size", "536870912", GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
+    GFLAGS_NAMESPACE::SetCommandLineOptionWithMode(
+        "graceful_quit_on_sigterm",
+        "true",
+        GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
     GFLAGS_NAMESPACE::ParseCommandLineFlags(&argc, &argv, true);
 #if BRPC_WITH_GLOG
     InitGoogleLogging(argv);
 #endif
 
-    std::string config_file = FLAGS_config_path;
-    INIReader config_reader(config_file);
-    if (!config_file.empty() && config_reader.ParseError() != 0)
+    // Every setting is a flag: apply the config file to the flags (a flag set
+    // on the command line wins; any gflag may sit at the top level under its
+    // name), then read the settings from the flags. AttachLog reads the same
+    // log server keys (LogServerSettingKeys).
+    txlog::ConfigFileValues config_values;
+    std::string config_err =
+        txlog::ParseConfigFile(FLAGS_config_path, &config_values);
+    if (config_err.empty())
     {
-        LOG(ERROR) << "Failed to parse config file, The first error line is "
-                   << config_reader.ParseError();
-
+        std::vector<txlog::ConfigFileKey> keys =
+            txlog::LogServerConfigFileKeys();
+        keys.insert(
+            keys.end(),
+            {
+                {"local", "log_file_name_prefix", "log_file_name_prefix"},
+                {"local",
+                 "enable_brpc_builtin_services",
+                 "enable_brpc_builtin_services"},
+                {"cluster", "txlog_group_count", "txlog_group_count"},
+                {"cluster", "txlog_node_zones", "txlog_node_zones"},
+                {"cluster", "txlog_leader_zone", "txlog_leader_zone"},
+            });
+        config_err = txlog::ApplyConfigFileFlags(config_values, keys, true);
+    }
+    if (!config_err.empty())
+    {
+        LOG(ERROR) << config_err;
         if (!FLAGS_alsologtostderr)
         {
-            std::cout << "Failed to parse config file, The first error line is "
-                      << config_reader.ParseError();
+            std::cout << "Failed to start LogServer: " << config_err
+                      << std::endl;
         }
         return -1;
     }
-
-    FLAGS_log_file_name_prefix =
-        !CheckCommandLineFlagIsDefault("log_file_name_prefix")
-            ? FLAGS_log_file_name_prefix
-            : config_reader.GetString(
-                  "local", "log_file_name_prefix", FLAGS_log_file_name_prefix);
-
-    FLAGS_enable_brpc_builtin_services =
-        !CheckCommandLineFlagIsDefault("enable_brpc_builtin_services")
-            ? FLAGS_enable_brpc_builtin_services
-            : config_reader.GetBoolean("local",
-                                       "enable_brpc_builtin_services",
-                                       FLAGS_enable_brpc_builtin_services);
-
-    // The log server settings: a flag set on the command line wins, then the
-    // config file, then the flag's default. AttachLog reads the same keys.
     txlog::LogServerSettings settings = SettingsFromFlags();
-    txlog::ReadLogServerSettings(
-        config_reader,
-        [](const std::string &key)
-        { return !CheckCommandLineFlagIsDefault(key.c_str()); },
-        &settings);
 
     if (!FLAGS_alsologtostderr)
     {

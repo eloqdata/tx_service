@@ -74,6 +74,10 @@
 
 // Forward declaration for INIReader
 class INIReader;
+namespace txlog
+{
+struct ConfigFileValues;
+}  // namespace txlog
 
 // Forward declarations
 namespace txservice
@@ -178,25 +182,24 @@ public:
     static bool Init(const std::string &config_file_path);
 
     /**
-     * @brief Applies the log group layout settings of the config file.
+     * @brief Applies a config file's settings to their gflags.
      *
-     * txlog_group_count, txlog_route_by_node_group, txlog_node_zones and
-     * txlog_leader_zone are read under [cluster], under their gflag names, and
-     * set those gflags, which the log service and the log agent read. A flag
-     * already set (on the command line, or earlier) keeps its value, as for
-     * every other config-file setting. Init() calls it before it reads any
-     * other setting.
+     * Every Data Substrate setting is a gflag. The config file gives it
+     * under its section (the table in data_substrate.cpp), or, for a gflag
+     * without one, at the top level under its name; a value already set on
+     * the command line keeps winning (txlog::ApplyConfigFileFlags). Init()
+     * calls it before it reads any setting, so every reader takes the flag.
      *
-     * @param config_reader The parsed config file.
-     * @return false if a value is invalid for its flag; the settings before
-     * it have been applied then.
+     * @param file The parsed config file.
+     * @return false if a top-level key names no gflag or belongs in a
+     * section, or a value is invalid for its flag.
      */
-    static bool ApplyLogGroupLayoutSettings(const INIReader &config_reader);
+    static bool ApplyConfigFile(const txlog::ConfigFileValues &file);
 
     /**
-     * @brief Sets the log group layout gflags that
-     * ApplyLogGroupLayoutSettings() handles back to their defaults, wherever
-     * their values came from.
+     * @brief Sets the log group layout gflags (txlog_group_count,
+     * txlog_route_by_node_group, txlog_node_zones, txlog_leader_zone) back to
+     * their defaults, wherever their values came from.
      *
      * Bootstrap does so (StartBootstrapLogService).
      */
@@ -292,12 +295,11 @@ private:
 
     // Private methods that call component initialization files
     bool LoadNetworkConfig(bool is_bootstrap,
-                           const INIReader &config_file_reader,
                            const std::string &default_data_path,
                            NetworkConfig &network_config);
-    bool LoadCoreAndNetworkConfig(const INIReader &config_file_reader);
+    bool LoadCoreAndNetworkConfig();
     bool InitializeStorageHandler(const INIReader &config_file_reader);
-    bool InitializeLogService(const INIReader &config_file_reader);
+    bool InitializeLogService();
 #if defined(WITH_LOG_SERVICE)
     /**
      * @brief Starts bootstrap's log service: this node alone, with one log
@@ -326,8 +328,8 @@ private:
      */
     void RemoveBootstrapLogData();
 #endif
-    bool InitializeTxService(const INIReader &config_file_reader);
-    bool InitializeMetrics(const INIReader &config_file_reader);
+    bool InitializeTxService();
+    bool InitializeMetrics();
     bool RegisterKvStoreMetrics();
 
     // Configuration storage
