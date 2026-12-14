@@ -53,26 +53,27 @@ several needs a comma-separated list with one entry per log group, in group id
 order and the same on every node; the archive paths follow the same shape and
 default to `<entry>_archives`, where an OSS URL's entry is the path in the URL
 (`s3://logs/p` gives `p_archives`), in a tx node, launch_sv and `AttachLog`
-alike. The live and archive paths, defaults included, may not touch each other's
-objects, because object-store listings are recursive and a group's archive
-purger deletes the expired SSTs it finds anywhere under its archive path (those
-whose name starts with a timestamp older than the retention cutoff and an
-underscore): no two locations of different groups may be equal or lie inside one
-another, and a group's archive path may not equal or hold its own live path (its
-live path may hold its archive path, as an attached server's DB at the bucket
-root does). Locations are compared by bucket and object path, not by spelling:
-the bucket name in any case, and the object path without redundant slashes
-(`a//b` and `a/b` name the same objects, and so do `/a/` and `a`). The URL
-scheme does not count, as a build has one cloud backend (`s3://b/p` and
-`gs://b/p` are the same), and neither does an endpoint, as implicit and explicit
-endpoints, ports and host spellings can reach one store and the GCS backend
-ignores endpoints; so independent stores that use one bucket name need disjoint
-paths. A group's archive path lives in its location's bucket. `AddLogReplicas`
-resolves these paths (`log_group_cloud_paths.h`) before it registers any group
-and refuses the configuration otherwise, so the server does not start. A
-standalone log server takes these and its other settings from launch_sv's flags
-and config file, or, when the control plane re-attaches it, from the config file
-named in the `AttachLog` request; both read the same `[local]`, `[rocksdb]` and
+alike; an archive path set empty disables archiving. The live and archive paths,
+defaults included, may not touch each other's objects, because object-store
+listings are recursive and a group's archive purger deletes the expired SSTs it
+finds anywhere under its archive path (those whose name starts with a timestamp
+older than the retention cutoff and an underscore): no two locations of
+different groups may be equal or lie inside one another, and a group's archive
+path may not equal or hold its own live path (its live path may hold its archive
+path, as an attached server's DB at the bucket root does). Locations are
+compared by bucket and object path, not by spelling: the bucket name in any
+case, and the object path without redundant slashes (`a//b` and `a/b` name the
+same objects, and so do `/a/` and `a`). The URL scheme does not count, as a
+build has one cloud backend (`s3://b/p` and `gs://b/p` are the same), and
+neither does an endpoint, as implicit and explicit endpoints, ports and host
+spellings can reach one store and the GCS backend ignores endpoints; so
+independent stores that use one bucket name need disjoint paths. A group's
+archive path lives in its location's bucket. `AddLogReplicas` resolves these
+paths (`log_group_cloud_paths.h`) before it registers any group and refuses the
+configuration otherwise, so the server does not start. A standalone log server
+takes these and its other settings from launch_sv's flags and config file, or,
+when the control plane re-attaches it, from the config file named in the
+`AttachLog` request; both read the same `[local]`, `[rocksdb]` and
 `[rocksdb_cloud]` keys (`log_server_settings.h`). An attached server keeps its
 historical defaults, among them a bucket per start group id
 (`<bucket_prefix><start group id>-<bucket_name>`).

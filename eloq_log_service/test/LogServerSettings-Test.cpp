@@ -172,6 +172,36 @@ TEST_CASE("The cloud config follows the settings", "[log-server-settings]")
         CHECK(config.archive_object_path_ == "p_archives");
     }
 
+    SECTION("An archive path given empty disables archiving")
+    {
+        INIReader empty = Parse(
+            "[rocksdb_cloud]\n"
+            "object_path = p\n"
+            "archive_object_path =\n");
+        txlog::LogServerSettings settings;
+        txlog::ReadLogServerSettings(empty, nullptr, &settings);
+        CHECK(settings.archive_object_path_given);
+        txlog::RocksDBCloudConfig config;
+        REQUIRE(txlog::BuildRocksDBCloudConfig(settings, &config).empty());
+        CHECK(config.archive_object_path_.empty());
+
+        // Not given at all: the default.
+        INIReader absent = Parse("[rocksdb_cloud]\nobject_path = p\n");
+        txlog::LogServerSettings defaults;
+        txlog::ReadLogServerSettings(absent, nullptr, &defaults);
+        CHECK_FALSE(defaults.archive_object_path_given);
+        REQUIRE(txlog::BuildRocksDBCloudConfig(defaults, &config).empty());
+        CHECK(config.archive_object_path_ == "p_archives");
+
+        // An attached server keeps the empty value too.
+        INIReader attach = Parse("[rocksdb_cloud]\narchive_object_path =\n");
+        txlog::LogServerSettings attached = txlog::AttachLogDefaults();
+        txlog::ReadLogServerSettings(attach, nullptr, &attached);
+        REQUIRE(txlog::BuildRocksDBCloudConfig(attached, &config).empty());
+        txlog::AttachedBucketLayout(attached, &config);
+        CHECK(config.archive_object_path_.empty());
+    }
+
     SECTION("A bad purger schedule is refused")
     {
         txlog::LogServerSettings settings;

@@ -126,10 +126,11 @@ DEFINE_string(log_purger_schedule,
               "deleting logs older than log_retention_days.");
 DEFINE_string(archive_object_path,
               "",
-              "Cloud storage object path for archive files. Defaults to "
-              "object_path + '_archives' (for each entry of a per-group list) "
-              "if not specified. A comma-separated list gives one path per "
-              "log group.");
+              "Cloud storage object path for archive files, in the bucket "
+              "of the log state. Not set: <object path>_archives for each "
+              "location entry (the path in an OSS URL). Set empty: archiving "
+              "is disabled. A comma-separated list gives one path per log "
+              "group.");
 DEFINE_uint32(archive_move_interval_seconds,
               600,
               "Interval in seconds between archive move operations. Default: "
@@ -233,6 +234,9 @@ static txlog::LogServerSettings SettingsFromFlags()
     settings.log_retention_days = FLAGS_log_retention_days;
     settings.log_purger_schedule = FLAGS_log_purger_schedule;
     settings.archive_object_path = FLAGS_archive_object_path;
+    // Set on the command line, even empty (which disables archiving).
+    settings.archive_object_path_given =
+        !CheckCommandLineFlagIsDefault("archive_object_path");
     settings.archive_move_interval_seconds =
         FLAGS_archive_move_interval_seconds;
 #endif

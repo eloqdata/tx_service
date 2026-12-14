@@ -108,8 +108,17 @@ struct LogServerSettings
     uint32_t rocksdb_cloud_file_deletion_delay{3600};  ///< Deletion delay, s.
     uint32_t log_retention_days{90};  ///< Days the purger keeps logs.
     std::string log_purger_schedule{"00:00:01"};  ///< Daily purge, HH:MM:SS.
-    /** Archive path, or one per log group; empty means a default. */
+    /**
+     * Archive path, or one per log group. Meaningful only when
+     * archive_object_path_given; given empty, it disables archiving.
+     */
     std::string archive_object_path;
+    /**
+     * Whether archive_object_path was given (on launch_sv's command line or
+     * in the config file), even empty. Not given, each location entry gets
+     * <object path>_archives (BuildRocksDBCloudConfig).
+     */
+    bool archive_object_path_given{false};
     uint32_t archive_move_interval_seconds{600};  ///< Archive move period, s.
     std::string prefer_zone;   ///< WITH_CLOUD_AZ_INFO builds only.
     std::string current_zone;  ///< WITH_CLOUD_AZ_INFO builds only.
@@ -242,8 +251,15 @@ inline void ReadLogServerSettings(
         "rocksdb_cloud", "log_retention_days", &settings->log_retention_days);
     read_string(
         "rocksdb_cloud", "log_purger_schedule", &settings->log_purger_schedule);
-    read_string(
-        "rocksdb_cloud", "archive_object_path", &settings->archive_object_path);
+    // An archive path given empty disables archiving, so the key's presence
+    // counts, not only its value: GetString reads an empty value as missing.
+    if ((!keep || !keep("archive_object_path")) &&
+        reader.HasValue("rocksdb_cloud", "archive_object_path"))
+    {
+        settings->archive_object_path =
+            reader.Get("rocksdb_cloud", "archive_object_path", "");
+        settings->archive_object_path_given = true;
+    }
     read_int("rocksdb_cloud",
              "archive_move_interval_seconds",
              &settings->archive_move_interval_seconds);
@@ -311,10 +327,10 @@ inline std::string ParseLogNodeList(const std::string &conf,
  * @brief Builds the RocksDB Cloud config from the settings.
  *
  * Every OSS URL, single or in a list, is validated here (each group's log
- * state parses its own URL again when it opens). Without an archive path,
- * each location entry gets <object path>_archives, where an OSS URL's object
- * path is the path in the URL (s3://logs/p gives p_archives), as in a tx
- * node.
+ * state parses its own URL again when it opens). Without an archive path
+ * given, each location entry gets <object path>_archives, where an OSS URL's
+ * object path is the path in the URL (s3://logs/p gives p_archives), as in a
+ * tx node; an archive path given empty disables archiving.
  *
  * @param settings The settings.
  * @param[out] config Receives the config; per-group lists are kept as lists
@@ -361,7 +377,7 @@ inline std::string BuildRocksDBCloudConfig(const LogServerSettings &settings,
         location_object_paths = url_object_paths;
     }
     config->archive_object_path_ =
-        settings.archive_object_path.empty()
+        !settings.archive_object_path_given
             ? DefaultArchivePaths(location_object_paths)
             : settings.archive_object_path;
 
@@ -384,9 +400,10 @@ inline std::string BuildRocksDBCloudConfig(const LogServerSettings &settings,
  *
  * An attached server keeps its DB in the bucket <bucket_prefix><start group
  * id>-<bucket_name>. Without any location setting (no object_path and no
- * oss_url in the file, the only form AttachLog read before), the default
- * archive path is that bucket's name plus "_archives", as it always was; with
- * one, the archive defaults follow the location, as in launch_sv.
+ * oss_url in the file, the only form AttachLog read before) and without an
+ * archive path, the default archive path is that bucket's name plus
+ * "_archives", as it always was; with a location, the archive defaults
+ * follow it, as in launch_sv. An archive path given, even empty, is kept.
  *
  * @param settings The settings read for the attach.
  * @param[in,out] config The config BuildRocksDBCloudConfig built.
@@ -396,7 +413,7 @@ inline void AttachedBucketLayout(const LogServerSettings &settings,
 {
     config->bucket_prefix_ = settings.bucket_prefix +
                              std::to_string(settings.start_log_group_id) + '-';
-    if (settings.archive_object_path.empty() && settings.object_path.empty() &&
+    if (!settings.archive_object_path_given && settings.object_path.empty() &&
         settings.oss_url.empty())
     {
         config->archive_object_path_ =
