@@ -161,6 +161,10 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
     log_service_config_.txlog_group_replica_num = txlog_group_replica_num;
     std::vector<std::string> &txlog_ips = log_service_config_.txlog_ips;
     std::vector<uint16_t> &txlog_ports = log_service_config_.txlog_ports;
+    // Built anew on every attempt: a Start() retried after a refused one
+    // must not append the endpoints a second time.
+    txlog_ips.clear();
+    txlog_ports.clear();
     if (!txlog_service.empty())
     {
         is_standalone_txlog_service = true;

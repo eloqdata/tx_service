@@ -171,7 +171,7 @@ inline void ReadLogServerSettings(
         if (!keep || !keep(key))
         {
             *value = static_cast<std::remove_reference_t<decltype(*value)>>(
-                reader.GetInteger(section, key, static_cast<long>(*value)));
+                reader.GetInteger(section, key, static_cast<int64_t>(*value)));
         }
     };
 

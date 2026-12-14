@@ -197,6 +197,9 @@ TEST_CASE("Malformed per-group lists are refused", "[log-cloud-paths]")
     CHECK(!url_err("s3://b/p0,s3://b/p1", "a,a").empty());
     // An invalid URL in a list.
     CHECK(!url_err("s3://b/p,nope", "a0,a1").empty());
+    // An http(s) URL without a host.
+    CHECK(!url_err("https:///logs/p,https://store.example/logs/q", "a0,a1")
+               .empty());
     // A single invalid URL is refused before any replica is registered.
     CHECK(!Resolve("s3://logs", "", 0, 1, {0}, &paths, true).empty());
     CHECK(paths.empty());
@@ -288,4 +291,19 @@ TEST_CASE("Endpoints never tell two locations apart", "[log-cloud-paths]")
     CHECK(urls("https://a.example/logs/p,https://b.example/logs/q").empty());
     CHECK(
         urls("s3://logs/p,https://s3.us-east-1.amazonaws.com/other/p").empty());
+}
+
+TEST_CASE("A single location checks only its own group's archive path",
+          "[log-cloud-paths]")
+{
+    std::unordered_map<uint32_t, GroupCloudPaths> paths;
+    // The node hosts group 1 with s3://b1/p; group 0 may use another bucket,
+    // so its archive path "p" cannot be told to clash with group 1's DB.
+    CHECK(Resolve("s3://b1/p", "p,a", 0, 2, {1}, &paths, true).empty());
+    CHECK(paths.at(1).archive_path == "a");
+    // The hosted group's own pair is still checked.
+    CHECK(!Resolve("s3://b1/p", "x,p", 0, 2, {1}, &paths, true).empty());
+    // With every group's location given, every archive path is checked.
+    CHECK(!Resolve("s3://b1/q,s3://b1/p", "p,a", 0, 2, {1}, &paths, true)
+               .empty());
 }

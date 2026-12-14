@@ -179,6 +179,11 @@ inline S3UrlComponents ParseS3Url(const std::string &s3_url)
     {
         // Find the first slash after the host:port
         size_t first_slash = remaining.find('/');
+        if (first_slash == 0)
+        {
+            result.error_message = "Invalid OSS URL format: missing host";
+            return result;
+        }
         if (first_slash == std::string::npos)
         {
             result.error_message =
@@ -352,12 +357,13 @@ struct NamedCloudLocation
  * each other's objects.
  *
  * Object-store listings are recursive, and a group's archive purger deletes
- * every object under its archive path whose name starts with a timestamp and
- * an underscore; a live DB under it, e.g. "archives/1_g1/000123.sst", would
- * be deleted. So locations of different groups may not overlap at all, and a
- * group's archive path may not equal or hold its own live path. A group's
- * live path may hold its own archive path: an attached server's DB has
- * always sat at its bucket's root, next to its archive path.
+ * every SST under its archive path whose name starts with a timestamp older
+ * than the retention cutoff and an underscore; a live DB under it, e.g.
+ * "archives/1_g1/000123.sst", would be deleted. So locations of different
+ * groups may not overlap at all, and a group's archive path may not equal or
+ * hold its own live path. A group's live path may hold its own archive path: an
+ * attached server's DB has always sat at its bucket's root, next to its archive
+ * path.
  *
  * @param named Every live and archive location of the configuration,
  * archive defaults included.
@@ -512,6 +518,13 @@ inline std::string ResolveGroupCloudPaths(
         if (archive_list[i].empty())
         {
             continue;  // archiving disabled
+        }
+        // With a single location this node knows only its own group's bucket:
+        // other groups' archive paths may live in other buckets, so only the
+        // hosted group's archive path is checked.
+        if (per_group_archives && !per_group_locations && i != single_group)
+        {
+            continue;
         }
         CloudLocation where;
         where.store = location_ids[per_group_locations ? i : 0].store;
