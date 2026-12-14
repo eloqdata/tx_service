@@ -1,3 +1,5 @@
+#include <string>
+
 #include "INIReader.h"
 #include "data_substrate.h"
 #include "log_server.h"

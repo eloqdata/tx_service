@@ -20,6 +20,7 @@
 #include "INIReader.h"
 #include "log.pb.h"
 #include "log_instance.h"
+#include "log_server_settings.h"
 #include "log_util.h"
 #include "log_utils.h"
 
@@ -326,11 +327,27 @@ public:
             }
             else if (expected == Status::ATTACHING)
             {
-                // wait for attaching to finish
-                while (service_status_.load(std::memory_order_relaxed) !=
-                       Status::ATTACHED)
+                // Wait for the other attach to finish. It ends attached, or
+                // detached when it fails; report either outcome.
+                Status status;
+                while ((status = service_status_.load(
+                            std::memory_order_acquire)) == Status::ATTACHING)
                 {
                     bthread_usleep(100 * 1000);
+                }
+                if (status == Status::DETACHED)
+                {
+                    response->set_err_code(
+                        ::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR);
+                    response->set_err_msg(
+                        "A concurrent AttachLog failed; see the log service "
+                        "log");
+                }
+                else
+                {
+                    response->set_err_code(
+                        ::txlog::AttachLogErrorCode::NO_ERROR);
+                    response->set_err_msg("ok");
                 }
                 return;
             }
@@ -344,325 +361,178 @@ public:
             }
         }
 
-        INIReader config_reader(request->config_path());
+        // Every failure below leaves the service detached and reports why; an
+        // AttachLog waiting on this one then reports a failure too.
+        auto refuse = [this, response](::txlog::AttachLogErrorCode code,
+                                       const std::string &err_msg)
+        {
+            LOG(ERROR) << "AttachLog: " << err_msg;
+            service_status_.store(Status::DETACHED, std::memory_order_release);
+            response->set_err_code(code);
+            response->set_err_msg(err_msg);
+        };
 
         if (request->config_path().empty())
         {
-            LOG(ERROR) << "Error: Can't load empty config file";
-            service_status_.store(Status::DETACHED, std::memory_order_release);
-            response->set_err_code(
-                ::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR);
-            response->set_err_msg("The config_path argument is empty");
+            refuse(::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR,
+                   "The config_path argument is empty");
             return;
         }
-
+        INIReader config_reader(request->config_path());
         if (config_reader.ParseError() != 0)
         {
-            std::string err_msg =
-                "Failed to parse config file, The first error line is ";
-            err_msg += std::to_string(config_reader.ParseError());
-            LOG(ERROR) << err_msg;
-
-            service_status_.store(Status::DETACHED, std::memory_order_release);
-            response->set_err_code(
-                ::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR);
-            response->set_err_msg(err_msg);
+            refuse(::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR,
+                   "Failed to parse config file, The first error line is " +
+                       std::to_string(config_reader.ParseError()));
             return;
         }
 
-        uint32_t start_log_group_id =
-            config_reader.GetInteger("local", "start_log_group_id", 0);
-        std::string conf = config_reader.GetString("local", "conf", "");
-        int32_t node_id = config_reader.GetInteger("local", "node_id", 0);
-        uint32_t snapshot_interval =
-            config_reader.GetInteger("local", "snapshot_interval", 600);
-        std::string storage_path = config_reader.GetString(
-            "local", "storage_path", "/tmp/log_service/raft_data");
-        uint32_t log_group_replica_num =
-            config_reader.GetInteger("local", "log_group_replica_num", 3);
-        bool enable_request_checkpoint = config_reader.GetBoolean(
-            "local", "enable_request_checkpoint", false);
-        uint32_t check_replay_log_size_interval_sec = config_reader.GetInteger(
-            "local", "check_replay_log_size_interval_sec", 10);
-        std::string notify_checkpointer_threshold_size_str =
-            config_reader.GetString(
-                "local", "notify_checkpointer_threshold_size", "1GB");
-        uint64_t cdc_retention_seconds =
-            config_reader.GetInteger("local", "txlog_cdc_retention_seconds", 0);
-
-#if defined(LOG_STATE_TYPE_RKDB_ALL)
-        std::string rocksdb_storage_path =
-            config_reader.GetString("local", "rocksdb_storage_path", "");
-        if (rocksdb_storage_path.empty())
-        {
-            rocksdb_storage_path = storage_path + "/rocksdb";
-        }
-        uint32_t rocksdb_max_write_buffer_number = config_reader.GetInteger(
-            "rocksdb", "rocksdb_max_write_buffer_number", 4);
-        uint32_t rocksdb_max_background_jobs = config_reader.GetInteger(
-            "rocksdb", "rocksdb_max_background_jobs", 12);
-        std::string rocksdb_target_file_size_base_str = config_reader.GetString(
-            "rocksdb", "rocksdb_target_file_size_base", "64MB");
-        std::string rocksdb_sst_files_size_limit_str = config_reader.GetString(
-            "rocksdb", "rocksdb_sst_files_size_limit", "500MB");
-        uint32_t rocksdb_scan_threads =
-            config_reader.GetInteger("rocksdb", "rocksdb_scan_threads", 1);
-#endif
-
-#if defined(LOG_STATE_TYPE_RKDB_S3)
-        std::string aws_access_key_id =
-            config_reader.GetString("rocksdb_cloud", "aws_access_key_id", "");
-        std::string aws_secret_key =
-            config_reader.GetString("rocksdb_cloud", "aws_secret_key", "");
-#endif
-
-#if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-        std::string region =
-            config_reader.GetString("rocksdb_cloud", "region", "");
-        std::string bucket_name =
-            config_reader.GetString("rocksdb_cloud", "bucket_name", "");
-
-        std::string bucket_prefix =
-            config_reader.GetString("rocksdb_cloud", "bucket_prefix", "");
-        std::string sst_file_cache_size = config_reader.GetString(
-            "rocksdb_cloud", "sst_file_cache_size", "10GB");
-        uint32_t rocksdb_cloud_ready_timeout = config_reader.GetInteger(
-            "rocksdb_cloud", "rocksdb_cloud_ready_timeout", 10);
-        uint32_t rocksdb_cloud_file_deletion_delay = config_reader.GetInteger(
-            "rocksdb_cloud", "rocksdb_cloud_file_deletion_delay", 3600);
-        uint32_t log_retention_days =
-            config_reader.GetInteger("rocksdb_cloud", "log_retention_days", 90);
-        std::string log_purger_schedule = config_reader.GetString(
-            "rocksdb_cloud", "log_purger_schedule", "00:00:01");
-        std::string archive_object_path =
-            config_reader.GetString("rocksdb_cloud", "archive_object_path", "");
-        uint32_t archive_move_interval_seconds = config_reader.GetInteger(
-            "rocksdb_cloud", "archive_move_interval_seconds", 600);
-        uint32_t in_mem_data_log_queue_size_high_watermark =
-            config_reader.GetInteger(
-                "rocksdb",
-                "in_mem_data_log_queue_size_high_watermark",
-                50 * 10000);
-#endif
-#ifdef WITH_CLOUD_AZ_INFO
-        std::string prefer_zone =
-            config_reader.GetString("rocksdb_cloud", "prefer_zone", "");
-        std::string current_zone =
-            config_reader.GetString("rocksdb_cloud", "current_zone", "");
-#endif
+        // The keys launch_sv reads (log_server_settings.h), with the defaults
+        // attached servers have always had.
+        LogServerSettings settings = AttachLogDefaults();
+        ReadLogServerSettings(config_reader, nullptr, &settings);
 
         LOG(INFO)
             << "Attach log service, new configuration: "
-            << "start_log_group_id = " << start_log_group_id
-            << ", conf = " << conf << ", node id = " << node_id
-            << ", snpashot interval = " << snapshot_interval
-            << ", storage path = " << storage_path
-            << ", log_group_replica_num = " << log_group_replica_num
-            << ", enable_request_checkpoint = " << enable_request_checkpoint
+            << "start_log_group_id = " << settings.start_log_group_id
+            << ", conf = " << settings.conf
+            << ", node id = " << settings.node_id
+            << ", snpashot interval = " << settings.snapshot_interval
+            << ", storage path = " << settings.storage_path
+            << ", log_group_replica_num = " << settings.log_group_replica_num
+            << ", enable_request_checkpoint = "
+            << settings.enable_request_checkpoint
             << ", check_replay_log_size_interval_sec = "
-            << check_replay_log_size_interval_sec
+            << settings.check_replay_log_size_interval_sec
             << ", notify_checkpointer_threashold_size = "
-            << notify_checkpointer_threshold_size_str
-            << ", txlog_cdc_retention_seconds = " << cdc_retention_seconds
+            << settings.notify_checkpointer_threshold_size
+            << ", txlog_cdc_retention_seconds = "
+            << settings.txlog_cdc_retention_seconds
 #if defined(LOG_STATE_TYPE_RKDB_S3)
-            << ", aws_access_key_id = " << aws_access_key_id
+            << ", aws_access_key_id = " << settings.aws_access_key_id
             << ", aws_secret_key = "
-            << (aws_secret_key.empty() ? "[not set]" : "[REDACTED]")
+            << (settings.aws_secret_key.empty() ? "[not set]" : "[REDACTED]")
 #endif
 #if defined(LOG_STATE_TYPE_RKDB_ALL)
-            << ", rocksdb_storage_path = " << rocksdb_storage_path
+            << ", rocksdb_storage_path = " << LogStateStoragePath(settings)
             << ", rocksdb_max_write_buffer_number = "
-            << rocksdb_max_write_buffer_number
-            << ", rocksdb_max_backgroud_jobs = " << rocksdb_max_background_jobs
+            << settings.rocksdb_max_write_buffer_number
+            << ", rocksdb_max_backgroud_jobs = "
+            << settings.rocksdb_max_background_jobs
             << ", rocksdb_target_file_size_base = "
-            << rocksdb_target_file_size_base_str
-            << ", rocksdb_scan_threads = " << rocksdb_scan_threads
+            << settings.rocksdb_target_file_size_base
+            << ", rocksdb_scan_threads = " << settings.rocksdb_scan_threads
 #if defined(LOG_STATE_TYPE_RKDB)
             << ", rocksdb_sst_files_size_limit = "
-            << rocksdb_sst_files_size_limit_str
+            << settings.rocksdb_sst_files_size_limit
 #endif
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-            << ", region = " << region << ", bucket_name = " << bucket_name
-            << ", bucket_prefix = " << bucket_prefix
-            << ", sst_file_cache_size = " << sst_file_cache_size
-            << ", rocksdb_cloud_ready_timeout = " << rocksdb_cloud_ready_timeout
+            << ", oss_url = " << settings.oss_url
+            << ", object_path = " << settings.object_path
+            << ", region = " << settings.region
+            << ", bucket_name = " << settings.bucket_name
+            << ", bucket_prefix = " << settings.bucket_prefix
+            << ", endpoint_url = " << settings.endpoint_url
+            << ", sst_file_cache_size = " << settings.sst_file_cache_size
+            << ", rocksdb_cloud_ready_timeout = "
+            << settings.rocksdb_cloud_ready_timeout
             << ", rocksdb_cloud_file_deletion_delay = "
-            << rocksdb_cloud_file_deletion_delay
-            << ", log_retention_days = " << log_retention_days
-            << ", log_purger_schedule = " << log_purger_schedule
-            << ", archive_object_path = " << archive_object_path
+            << settings.rocksdb_cloud_file_deletion_delay
+            << ", log_retention_days = " << settings.log_retention_days
+            << ", log_purger_schedule = " << settings.log_purger_schedule
+            << ", archive_object_path = " << settings.archive_object_path
             << ", archive_move_interval_seconds = "
-            << archive_move_interval_seconds
+            << settings.archive_move_interval_seconds
             << ", in_mem_data_log_queue_size_high_watermark = "
-            << in_mem_data_log_queue_size_high_watermark
+            << settings.in_mem_data_log_queue_size_high_watermark
 #endif
 #endif
 #ifdef WITH_CLOUD_AZ_INFO
-            << ", prefer_zone = " << prefer_zone
-            << ", current_zone = " << current_zone
+            << ", prefer_zone = " << settings.prefer_zone
+            << ", current_zone = " << settings.current_zone
 #endif
             ;
 
         std::vector<std::string> ip_list;
         std::vector<uint16_t> port_list;
-        std::vector<std::string> ip_port_list = txlog::split(conf, ",");
-        if (node_id < 0 || static_cast<size_t>(node_id) >= ip_port_list.size())
+        const std::string conf_err = ParseLogNodeList(
+            settings.conf, settings.node_id, &ip_list, &port_list);
+        if (!conf_err.empty())
         {
-            std::string err_msg =
-                "Invalid configuration: `node_id` must be less than node size, "
-                "node id = " +
-                std::to_string(node_id) +
-                ", node size = " + std::to_string(ip_port_list.size());
-
-            LOG(ERROR) << err_msg;
-
-            service_status_.store(Status::DETACHED, std::memory_order_release);
-            response->set_err_code(
-                ::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR);
-            response->set_err_msg(err_msg);
+            refuse(::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR, conf_err);
             return;
-        }
-        for (const auto &ip_port : ip_port_list)
-        {
-            auto p = ip_port.find(':');
-            if (p == std::string::npos)
-            {
-                std::string err_msg =
-                    "Invalid configuration: expecting "
-                    "ip:port,ip:port,ip:port... in conf";
-
-                LOG(ERROR) << err_msg;
-
-                service_status_.store(Status::DETACHED,
-                                      std::memory_order_release);
-                response->set_err_code(
-                    ::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR);
-                response->set_err_msg(err_msg);
-                return;
-            }
-
-            std::string ip = ip_port.substr(0, p), port = ip_port.substr(p + 1);
-            ip_list.push_back(ip);
-            port_list.emplace_back(std::stoi(port));
         }
 
         uint64_t notify_checkpointer_threshold_size =
-            txlog::parse_size(notify_checkpointer_threshold_size_str);
+            txlog::parse_size(settings.notify_checkpointer_threshold_size);
 #if defined(LOG_STATE_TYPE_RKDB_ALL)
         uint64_t rocksdb_target_file_size_base =
-            txlog::parse_size(rocksdb_target_file_size_base_str);
+            txlog::parse_size(settings.rocksdb_target_file_size_base);
 #if !defined(LOG_STATE_TYPE_RKDB_CLOUD)
         size_t rocksdb_sst_files_size_limit =
-            txlog::parse_size(rocksdb_sst_files_size_limit_str);
+            txlog::parse_size(settings.rocksdb_sst_files_size_limit);
 #endif
 #endif
 
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
         txlog::RocksDBCloudConfig rocksdb_cloud_config;
-
-#if (LOG_STATE_TYPE_RKDB_S3)
-        rocksdb_cloud_config.aws_access_key_id_ = aws_access_key_id;
-        rocksdb_cloud_config.aws_secret_key_ = aws_secret_key;
-#endif
-
-        rocksdb_cloud_config.region_ = region;
-        rocksdb_cloud_config.bucket_name_ = bucket_name;
-        rocksdb_cloud_config.bucket_prefix_ =
-            bucket_prefix + std::to_string(start_log_group_id) + '-';
-        rocksdb_cloud_config.sst_file_cache_size_ =
-            txlog::parse_size(sst_file_cache_size);
-        rocksdb_cloud_config.db_ready_timeout_us_ =
-            rocksdb_cloud_ready_timeout * 1000 * 1000;
-        rocksdb_cloud_config.db_file_deletion_delay_ =
-            rocksdb_cloud_file_deletion_delay;
-        rocksdb_cloud_config.log_retention_days_ = log_retention_days;
-        rocksdb_cloud_config.archive_object_path_ =
-            archive_object_path.empty()
-                ? bucket_prefix + std::to_string(start_log_group_id) + '-' +
-                      bucket_name + "_archives"
-                : archive_object_path;
-        rocksdb_cloud_config.archive_move_interval_seconds_ =
-            archive_move_interval_seconds;
-
-        std::tm log_purger_tm{};
-        std::istringstream iss(log_purger_schedule);
-        iss >> std::get_time(&log_purger_tm, "%H:%M:%S");
-
-        if (iss.fail())
+        const std::string cloud_err =
+            BuildRocksDBCloudConfig(settings, &rocksdb_cloud_config);
+        if (!cloud_err.empty())
         {
-            std::string err_msg =
-                "The argument `log_purger_schedule` has invalid time format. "
-                "expected format: HH:MM:SS";
-            LOG(ERROR) << err_msg;
-            service_status_.store(Status::DETACHED, std::memory_order_release);
-
-            response->set_err_code(
-                ::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR);
-            response->set_err_msg(err_msg);
-
+            refuse(::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR, cloud_err);
             return;
         }
-        else
-        {
-            rocksdb_cloud_config.log_purger_starting_hour_ =
-                log_purger_tm.tm_hour;
-            rocksdb_cloud_config.log_purger_starting_minute_ =
-                log_purger_tm.tm_min;
-            rocksdb_cloud_config.log_purger_starting_second_ =
-                log_purger_tm.tm_sec;
-        }
-
+        AttachedBucketLayout(settings, &rocksdb_cloud_config);
 #endif
 
         // Under replicas_mutex_, against EnableMetrics' walk of the map; the
         // replicas get their metrics if they were enabled before the attach.
         std::unique_lock<std::mutex> replicas_lk(replicas_mutex_);
         const bool replicas_added =
-            AddLogReplicas(node_id,
+            AddLogReplicas(static_cast<uint32_t>(settings.node_id),
                            ip_list,
                            port_list,
-                           std::string("local://") + storage_path,
-                           start_log_group_id,
-                           log_group_replica_num,
+                           std::string("local://") + settings.storage_path,
+                           settings.start_log_group_id,
+                           settings.log_group_replica_num,
 #ifdef WITH_CLOUD_AZ_INFO
-                           prefer_zone,
-                           current_zone,
+                           settings.prefer_zone,
+                           settings.current_zone,
 #endif
 
 #if defined(LOG_STATE_TYPE_RKDB_ALL)
-                           rocksdb_storage_path,
-                           rocksdb_scan_threads,
+                           LogStateStoragePath(settings),
+                           settings.rocksdb_scan_threads,
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
                            rocksdb_cloud_config,
-                           in_mem_data_log_queue_size_high_watermark,
+                           settings.in_mem_data_log_queue_size_high_watermark,
 #else
 
                            rocksdb_sst_files_size_limit,
 #endif
-                           rocksdb_max_write_buffer_number,
-                           rocksdb_max_background_jobs,
+                           settings.rocksdb_max_write_buffer_number,
+                           settings.rocksdb_max_background_jobs,
                            rocksdb_target_file_size_base,
 #endif
-                           snapshot_interval,
-                           enable_request_checkpoint,
-                           check_replay_log_size_interval_sec,
+                           settings.snapshot_interval,
+                           settings.enable_request_checkpoint,
+                           settings.check_replay_log_size_interval_sec,
                            notify_checkpointer_threshold_size,
-                           cdc_retention_seconds);
+                           settings.txlog_cdc_retention_seconds);
         if (!replicas_added)
         {
             replicas_lk.unlock();
-            service_status_.store(Status::DETACHED, std::memory_order_release);
-            response->set_err_code(
-                ::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR);
-            response->set_err_msg(
-                "Invalid RocksDB Cloud paths for this node's log groups; see "
-                "the log service log");
+            refuse(::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR,
+                   "Invalid RocksDB Cloud paths for this node's log groups; "
+                   "see the log service log");
             return;
         }
         EnableReplicaMetricsLocked();
         replicas_lk.unlock();
 
-        assert(service_status_ == Status::DETACHED);
+        // This call moved the status from detached to attaching above.
+        assert(service_status_ == Status::ATTACHING);
 
         // Start braft node
         int err = Start();

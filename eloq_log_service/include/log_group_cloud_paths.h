@@ -15,9 +15,11 @@
  */
 #pragma once
 
+#include <cctype>
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace txlog
@@ -91,10 +93,55 @@ inline std::string DefaultArchivePaths(const std::string &object_paths)
 }
 
 /**
+ * @brief The form two entries naming the same location share.
+ *
+ * Trailing slashes are dropped. In an OSS URL the scheme is case-blind
+ * (ParseS3Url lowercases it), and so is an http(s) URL's host and port, so
+ * those are lowercased; the bucket and object path are compared as written,
+ * as object stores compare them.
+ *
+ * @param entry An object path or OSS URL.
+ * @return Its comparable form.
+ */
+inline std::string CloudLocationIdentity(const std::string &entry)
+{
+    size_t len = entry.size();
+    while (len > 0 && entry[len - 1] == '/')
+    {
+        --len;
+    }
+    std::string identity(entry, 0, len);
+    const size_t scheme_end = identity.find("://");
+    if (scheme_end == std::string::npos)
+    {
+        return identity;
+    }
+    size_t case_blind_end = scheme_end;
+    std::string scheme(identity, 0, scheme_end);
+    for (char &c : scheme)
+    {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (scheme == "http" || scheme == "https")
+    {
+        const size_t host_end = identity.find('/', scheme_end + 3);
+        case_blind_end =
+            host_end == std::string::npos ? identity.size() : host_end;
+    }
+    for (size_t i = 0; i < case_blind_end; ++i)
+    {
+        identity[i] = static_cast<char>(
+            std::tolower(static_cast<unsigned char>(identity[i])));
+    }
+    return identity;
+}
+
+/**
  * @brief Checks that no entry of a path list equals or contains another.
  *
  * Object-store listings are recursive, so a DB at "p" would list, and could
  * purge, the objects of a DB stored under "p/x"; the paths must be siblings.
+ * Entries are compared in their CloudLocationIdentity form.
  *
  * @param entries The paths, one per group.
  * @param what Name of the setting, for the error message.
@@ -107,12 +154,7 @@ inline std::string CheckDisjointCloudPaths(
     trimmed.reserve(entries.size());
     for (const std::string &entry : entries)
     {
-        size_t len = entry.size();
-        while (len > 0 && entry[len - 1] == '/')
-        {
-            --len;
-        }
-        trimmed.emplace_back(entry, 0, len);
+        trimmed.push_back(CloudLocationIdentity(entry));
     }
     for (size_t i = 0; i < trimmed.size(); ++i)
     {

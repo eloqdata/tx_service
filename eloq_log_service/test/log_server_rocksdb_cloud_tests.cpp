@@ -2360,8 +2360,10 @@ CATCH_TEST_CASE("test_two_groups_refuse_one_object_path",
         current_dir / "log_server_rocksdb_tests/two_groups";
     PrepareLogStoragePaths({storage_path});
 
+    // Not 9000: CI's object store listens there, and a port clash would fail
+    // the launch for the wrong reason.
     const std::vector<std::string> ip_list(4, "127.0.0.1");
-    const std::vector<uint16_t> port_list = {9000, 9001, 9002, 9003};
+    const std::vector<uint16_t> port_list = {9100, 9101, 9102, 9103};
     std::unique_ptr<txlog::LogServer> log_server =
         LaunchLogServer(0,
                         port_list[0],

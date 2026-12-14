@@ -166,10 +166,22 @@ TEST_CASE("Malformed per-group lists are refused", "[log-cloud-paths]")
     CHECK(!Resolve("p/,p", "", 0, 2, {0}, &paths).empty());
     CHECK(!Resolve("p,p/g1", "", 0, 2, {0}, &paths).empty());
     CHECK(!Resolve("p0,p1", "a,a/x", 0, 2, {0}, &paths).empty());
+    // OSS URLs naming one location in different case are refused; their
+    // scheme and an http(s) host are case-blind, the bucket and path are not.
+    CHECK(!Resolve("S3://b/p,s3://b/p", "a0,a1", 0, 2, {0}, &paths).empty());
+    CHECK(!Resolve("http://Host:9000/b/p,http://host:9000/b/p/x",
+                   "a0,a1",
+                   0,
+                   2,
+                   {0},
+                   &paths)
+               .empty());
     CHECK(paths.empty());
 
     // Siblings that share a name prefix are fine.
     CHECK(Resolve("p,p_g1", "", 0, 2, {0, 1}, &paths).empty());
+    // Object paths differing only in case are different locations.
+    CHECK(Resolve("s3://b/P,s3://b/p", "a0,a1", 0, 2, {0, 1}, &paths).empty());
 
     // A hosted group outside the deployment's id range.
     CHECK(!Resolve("p0,p1", "", 0, 2, {2}, &paths).empty());
