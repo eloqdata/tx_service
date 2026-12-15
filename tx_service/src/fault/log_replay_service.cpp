@@ -491,7 +491,7 @@ int RecoveryService::on_received_messages(brpc::StreamId stream_id,
                  msg.split_range_op_msgs())
             {
                 const uint32_t split_tx_ng_id =
-                    txlog::TxNumberNodeGroup(split_range_msg.txn());
+                    TxNumberNodeGroup(split_range_msg.txn());
                 if (split_tx_ng_id != recovering_ng_id ||
                     Sharder::Instance().CandidateLeaderTerm(split_tx_ng_id) < 0)
                 {
@@ -1098,7 +1098,7 @@ void RecoveryService::ProcessRecoverTxTask(RecoverTxTask &task)
 
     // The tx node ID is represented by the higher 4 bytes, in
     // which the lower 10 bits represents the local core ID.
-    uint32_t tx_ng = txlog::TxNumberNodeGroup(task.tx_number_);
+    uint32_t tx_ng = TxNumberNodeGroup(task.tx_number_);
     uint32_t tx_leader = Sharder::Instance().LeaderNodeId(tx_ng);
     remote::CheckTxStatusResponse_TxStatus tx_status;
     auto all_node_groups = Sharder::Instance().AllNodeGroups();
@@ -1111,8 +1111,8 @@ void RecoveryService::ProcessRecoverTxTask(RecoverTxTask &task)
     else if (tx_leader == Sharder::Instance().NodeId())
     {
         CheckTxStatusCc check_tx_cc(task.tx_number_);
-        local_shards_.EnqueueCcRequest(
-            txlog::TxNumberGlobalCoreId(task.tx_number_), &check_tx_cc);
+        local_shards_.EnqueueCcRequest(TxNumberGlobalCoreId(task.tx_number_),
+                                       &check_tx_cc);
         check_tx_cc.Wait();
 
         if (check_tx_cc.Exists())

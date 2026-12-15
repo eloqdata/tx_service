@@ -329,7 +329,7 @@ public:
         scale_op_msg.ParseFromArray(content.data(), content.length());
         TxNumber cluster_scale_txn = req.Txn();
         bool is_coordinator =
-            txlog::TxNumberNodeGroup(cluster_scale_txn) == req.NodeGroupId();
+            TxNumberNodeGroup(cluster_scale_txn) == req.NodeGroupId();
         bool dm_started = false, dm_finished = true;
 
         auto &migrate_process =
@@ -644,7 +644,7 @@ private:
                   << req.CommitTs() << ", txn: " << req.Txn();
 
         const TxNumber gate_txn = req.Txn();
-        if (txlog::TxNumberNodeGroup(gate_txn) == req.NodeGroupId())
+        if (TxNumberNodeGroup(gate_txn) == req.NodeGroupId())
         {
             LOG(INFO) << "Recovering cluster gate tx, txn: " << gate_txn
                       << ", term: "

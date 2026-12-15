@@ -273,7 +273,7 @@ uint32_t LogAgent::LogGroupIdOfTx(uint64_t tx_number)
 {
     std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
     assert(log_group_cnt_ > 0 && log_group_cnt_ <= log_group_ids_.size());
-    if (TxNumberPinnedToLogGroup0(tx_number))
+    if (txservice::TxNumberPinnedToLogGroup0(tx_number))
     {
         return first_log_group_id_;
     }
@@ -283,7 +283,7 @@ uint32_t LogAgent::LogGroupIdOfTx(uint64_t tx_number)
         // node group added at runtime, before log groups can be added with
         // it, still finds an existing group, the same one on every node.
         // Group ids run from first_log_group_id_.
-        const uint32_t ng = TxNumberNodeGroup(tx_number);
+        const uint32_t ng = txservice::TxNumberNodeGroup(tx_number);
         return first_log_group_id_ + ng % log_group_cnt_;
     }
     return log_group_ids_[tx_number % log_group_cnt_];

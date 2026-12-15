@@ -1493,7 +1493,7 @@ bool CcShard::CheckRecoverTx(TxNumber lock_holding_txn,
         return true;
     }
 
-    uint32_t tx_node_group = txlog::TxNumberNodeGroup(lock_holding_txn);
+    uint32_t tx_node_group = TxNumberNodeGroup(lock_holding_txn);
 
     CODE_FAULT_INJECTOR("recover_local_txn", { tx_node_group = 12345; })
 
@@ -1513,8 +1513,7 @@ bool CcShard::CheckRecoverTx(TxNumber lock_holding_txn,
                          lk_info.tx_coord_term_,
                          lk_info.wlock_ts_,
                          core_id_);
-            Enqueue(
-                core_id_, txlog::TxNumberGlobalCoreId(lock_holding_txn), probe);
+            Enqueue(core_id_, TxNumberGlobalCoreId(lock_holding_txn), probe);
         }
         return false;
     }

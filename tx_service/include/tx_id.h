@@ -114,7 +114,7 @@ public:
         // For a global core ID, the lower 10 bits represents the local core
         // ID and the higher bits below the log group 0 pin represent the
         // ccnode ID (tx_number.h).
-        return txlog::GlobalCoreIdNodeGroup(GlobalCoreId());
+        return GlobalCoreIdNodeGroup(GlobalCoreId());
     }
 
 private:

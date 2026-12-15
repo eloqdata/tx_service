@@ -676,20 +676,21 @@ TEST_CASE("Tx number fields ignore the log group 0 pin", "[LogGroupLayout]")
 {
     // Node group 5, core 3, identity 7.
     const uint64_t plain = (uint64_t{(5u << 10) | 3u} << 32) | 7u;
-    const uint64_t pinned = plain | txlog::kTxNumberPinnedToLogGroup0;
-    CHECK_FALSE(txlog::TxNumberPinnedToLogGroup0(plain));
-    CHECK(txlog::TxNumberPinnedToLogGroup0(pinned));
+    const uint64_t pinned = plain | txservice::kTxNumberPinnedToLogGroup0;
+    CHECK_FALSE(txservice::TxNumberPinnedToLogGroup0(plain));
+    CHECK(txservice::TxNumberPinnedToLogGroup0(pinned));
     for (uint64_t txn : {plain, pinned})
     {
-        CHECK(txlog::TxNumberNodeGroup(txn) == 5);
-        CHECK(txlog::TxNumberGlobalCoreId(txn) == ((5u << 10) | 3u));
-        CHECK(txlog::GlobalCoreIdNodeGroup(static_cast<uint32_t>(txn >> 32)) ==
-              5);
+        CHECK(txservice::TxNumberNodeGroup(txn) == 5);
+        CHECK(txservice::TxNumberGlobalCoreId(txn) == ((5u << 10) | 3u));
+        CHECK(txservice::GlobalCoreIdNodeGroup(
+                  static_cast<uint32_t>(txn >> 32)) == 5);
     }
     // The largest node group id still decodes.
     const uint64_t top_ng = uint64_t{(1u << 21) - 1} << 42;
-    CHECK(txlog::TxNumberNodeGroup(
-              top_ng | txlog::kTxNumberPinnedToLogGroup0) == (1u << 21) - 1);
+    CHECK(txservice::TxNumberNodeGroup(top_ng |
+                                       txservice::kTxNumberPinnedToLogGroup0) ==
+          (1u << 21) - 1);
 }
 
 TEST_CASE("The agent maps a transaction number to one log group",
@@ -712,8 +713,8 @@ TEST_CASE("The agent maps a transaction number to one log group",
         // Unpinned: the group at index number % count.
         CHECK(agent.LogGroupIdOfTx(txn) == agent.LogGroupId(txn % 3));
         // Pinned: log group 0, the lowest id (5 here), whatever the number.
-        CHECK(agent.LogGroupIdOfTx(txn | txlog::kTxNumberPinnedToLogGroup0) ==
-              5);
+        CHECK(agent.LogGroupIdOfTx(txn |
+                                   txservice::kTxNumberPinnedToLogGroup0) == 5);
     }
 }
 
@@ -759,8 +760,8 @@ TEST_CASE("The agent picks the node group rule when tx nodes lead every group",
         {
             CHECK(agent.LogGroupIdOfTx(txn_of(ng)) == ng);
             CHECK(agent.LogGroupIdOfTx(txn_of(ng) + 1) == ng);
-            CHECK(agent.LogGroupIdOfTx(txn_of(ng) |
-                                       txlog::kTxNumberPinnedToLogGroup0) == 0);
+            CHECK(agent.LogGroupIdOfTx(
+                      txn_of(ng) | txservice::kTxNumberPinnedToLogGroup0) == 0);
         }
         // A node group without a log group of its id falls back to the
         // modulo.

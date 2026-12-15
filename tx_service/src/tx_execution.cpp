@@ -220,7 +220,7 @@ uint64_t TransactionExecution::CommitTs() const
 
 uint32_t TransactionExecution::TxCcNodeId() const
 {
-    return txlog::TxNumberNodeGroup(tx_number_.load(std::memory_order_relaxed));
+    return TxNumberNodeGroup(tx_number_.load(std::memory_order_relaxed));
 }
 
 TxnStatus TransactionExecution::TxStatus() const

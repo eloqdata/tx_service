@@ -33,14 +33,16 @@
  *   their progress lives in log group 0's state.
  *
  * Decode a node group or core only through these helpers: a plain shift
- * would read the pin as part of the node group. Both the tx service and the
- * log service include this header.
+ * would read the pin as part of the node group. A transaction number is a tx
+ * service concept, so the helpers are in namespace txservice; the header sits
+ * in tx-log-protos because the log service, which decodes numbers too, builds
+ * against that directory and not the tx service's headers.
  */
 #pragma once
 
 #include <cstdint>
 
-namespace txlog
+namespace txservice
 {
 /** @brief Bit 63 of a transaction number: pinned to log group 0. */
 inline constexpr uint64_t kTxNumberPinnedToLogGroup0 = uint64_t{1} << 63;
@@ -95,4 +97,4 @@ inline constexpr bool TxNumberPinnedToLogGroup0(uint64_t tx_number)
 {
     return (tx_number & kTxNumberPinnedToLogGroup0) != 0;
 }
-}  // namespace txlog
+}  // namespace txservice

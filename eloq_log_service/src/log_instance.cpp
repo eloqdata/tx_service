@@ -920,7 +920,7 @@ LogInstance::ExecuteResult LogInstance::execute(const LogRequest *request,
         // Match tx_term with the latest term in log service, reject the
         // WriteLogRequest from stale ccng leader as the locks it holds
         // might have been recovered.
-        uint32_t ng_id = TxNumberNodeGroup(req.txn_number());
+        uint32_t ng_id = txservice::TxNumberNodeGroup(req.txn_number());
         int64_t state_term = log_state_->GetNgLeaderTerm(ng_id);
 
         if (state_term != req.tx_term())

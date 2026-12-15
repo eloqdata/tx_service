@@ -888,7 +888,7 @@ public:
         ::txlog::SplitRangeOpMessage_Stage stage =
             ds_split_range_op_msg.stage();
 
-        uint32_t tx_node_id = txlog::TxNumberNodeGroup(req.Txn());
+        uint32_t tx_node_id = TxNumberNodeGroup(req.Txn());
         int64_t tx_candidate_term =
             Sharder::Instance().CandidateLeaderTerm(tx_node_id);
         bool is_coordinator =

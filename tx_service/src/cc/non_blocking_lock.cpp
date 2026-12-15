@@ -307,8 +307,7 @@ bool NonBlockingLock::ReleaseReadLockFast(CcShard *ccs, TxNumber tx_number)
     // write lock who is the head of the blocking queue, or a no lock pk read
     // directed from a sk scan.
 #ifndef NDEBUG
-    ccs->DeleteLockHoldingTx(
-        tx_number, nullptr, txlog::TxNumberNodeGroup(tx_number));
+    ccs->DeleteLockHoldingTx(tx_number, nullptr, TxNumberNodeGroup(tx_number));
 #endif
     TryPopBlockingQueue(ccs);
     return true;

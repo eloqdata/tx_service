@@ -565,7 +565,8 @@ public:
 
             if (cluster_scale_op_msg.stage() == match_cluster_scale_stage)
             {
-                uint32_t migration_tx_ng_id = TxNumberNodeGroup(tx_num);
+                uint32_t migration_tx_ng_id =
+                    txservice::TxNumberNodeGroup(tx_num);
 
                 if (log_stage == DataMigrateTxLogMessage_Stage::
                                      DataMigrateTxLogMessage_Stage_Prepare)
