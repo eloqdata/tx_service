@@ -673,6 +673,42 @@ TEST_CASE("Tx nodes lead their node group's log group", "[LogGroupLayout]")
     CHECK(LayoutError(3, {"a", "b", "c"}, "", {0, UINT32_MAX}).empty());
 }
 
+TEST_CASE("A log node list drops blanks and refuses bad entries",
+          "[LogGroupLayout]")
+{
+    std::vector<std::string> ips;
+    std::vector<uint16_t> ports;
+    const std::vector<std::string> hosts{"10.0.0.1", "node-2", "10.0.0.3"};
+    const std::vector<uint16_t> numbers{9000, 9001, 9002};
+    for (const char *list : {"10.0.0.1:9000,node-2:9001,10.0.0.3:9002",
+                             " 10.0.0.1:9000, node-2:9001 ,\t10.0.0.3:9002 ",
+                             "10.0.0.1 : 9000,node-2: 9001,,10.0.0.3:9002,"})
+    {
+        CAPTURE(list);
+        CHECK(txlog::LogUtil::ParseLogNodes(list, &ips, &ports).empty());
+        CHECK(ips == hosts);
+        CHECK(ports == numbers);
+    }
+    for (const char *empty : {"", "  ", ","})
+    {
+        CAPTURE(empty);
+        CHECK(txlog::LogUtil::ParseLogNodes(empty, &ips, &ports).empty());
+        CHECK(ips.empty());
+    }
+    // A dropped entry would shift the ids of the nodes after it.
+    for (const char *bad : {"a:1,b",
+                            "a:1,b:",
+                            "a:1,:2",
+                            "a:1,b:x",
+                            "a:1,b:0",
+                            "a:1,b:65536",
+                            "a:1,b:2c"})
+    {
+        CAPTURE(bad);
+        CHECK_FALSE(txlog::LogUtil::ParseLogNodes(bad, &ips, &ports).empty());
+    }
+}
+
 TEST_CASE("The flags reach the generated group configs", "[LogGroupLayout]")
 {
     GFLAGS_NAMESPACE::FlagSaver saver;

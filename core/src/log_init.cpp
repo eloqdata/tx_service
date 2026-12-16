@@ -16,6 +16,7 @@
 #include "INIReader.h"
 #include "data_substrate.h"
 #include "log_server.h"
+#include "log_util.h"
 #include "log_utils.h"
 #include "sharder.h"
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
@@ -253,22 +254,13 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
     std::vector<uint16_t> &txlog_ports = log_service_config_.txlog_ports;
     // Built anew on every attempt: a Start() retried after a refused one
     // must not append the endpoints a second time.
-    txlog_ips.clear();
-    txlog_ports.clear();
-    if (!txlog_service.empty())
+    const std::string list_err = ::txlog::LogUtil::ParseLogNodes(
+        txlog_service, &txlog_ips, &txlog_ports);
+    if (!list_err.empty())
     {
-        std::string token;
-        std::istringstream txlog_ip_port_list_stream(txlog_service);
-        while (std::getline(txlog_ip_port_list_stream, token, ','))
-        {
-            size_t c_idx = token.find_first_of(':');
-            if (c_idx != std::string::npos)
-            {
-                txlog_ips.emplace_back(token.substr(0, c_idx));
-                uint16_t pt = std::stoi(token.substr(c_idx + 1));
-                txlog_ports.emplace_back(pt);
-            }
-        }
+        LOG(ERROR) << "Invalid txlog_service_list \"" << txlog_service
+                   << "\": " << list_err;
+        return false;
     }
 #if defined(WITH_LOG_SERVICE)
     {
@@ -280,7 +272,7 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
         uint32_t txlog_node_id = 0;
         bool host_log_server = false;
         uint16_t log_server_port = network_config_.local_port + 2;
-        if (txlog_service.empty())
+        if (txlog_ips.empty())
         {
             uint32_t next_txlog_node_id = 0;
             std::unordered_set<uint32_t> tx_node_ids;

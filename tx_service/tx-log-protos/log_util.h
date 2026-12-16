@@ -25,6 +25,7 @@
 #include <butil/logging.h>
 #include <gflags/gflags_declare.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -195,6 +196,63 @@ public:
         std::string group_conf_;
         std::vector<uint32_t> group_nodes_;
     };
+
+    /**
+     * @brief Splits a log node list, "host:port,host:port,...".
+     *
+     * Blanks around an entry, its host and its port are dropped: a tx node
+     * finds out whether it hosts a log server by comparing its own address
+     * with the entries, and every process must build the same raft peers from
+     * the list. Blank entries, as after a trailing comma, are skipped.
+     *
+     * @param list The list.
+     * @param[out] ips Receives the hosts, in node id order.
+     * @param[out] ports Receives the ports, parallel to ips.
+     * @return An error message naming the first entry that is not a host and a
+     * port; empty on success.
+     */
+    static std::string ParseLogNodes(const std::string &list,
+                                     std::vector<std::string> *ips,
+                                     std::vector<uint16_t> *ports)
+    {
+        auto trim = [](const std::string &text)
+        {
+            const char *blanks = " \t\r\n";
+            const size_t first = text.find_first_not_of(blanks);
+            return first == std::string::npos
+                       ? std::string()
+                       : text.substr(first,
+                                     text.find_last_not_of(blanks) - first + 1);
+        };
+        ips->clear();
+        ports->clear();
+        size_t begin = 0;
+        while (begin <= list.size())
+        {
+            const size_t end = std::min(list.find(',', begin), list.size());
+            const std::string entry = trim(list.substr(begin, end - begin));
+            begin = end + 1;
+            if (entry.empty())
+            {
+                continue;
+            }
+            const size_t colon = entry.find(':');
+            const std::string host = trim(entry.substr(0, colon));
+            const std::string port =
+                colon == std::string::npos ? "" : trim(entry.substr(colon + 1));
+            const bool is_number =
+                !port.empty() && port.size() <= 5 &&
+                port.find_first_not_of("0123456789") == std::string::npos;
+            const int port_number = is_number ? std::stoi(port) : 0;
+            if (host.empty() || port_number < 1 || port_number > UINT16_MAX)
+            {
+                return "the log node \"" + entry + "\" is not host:port";
+            }
+            ips->push_back(host);
+            ports->push_back(static_cast<uint16_t>(port_number));
+        }
+        return "";
+    }
 
     /**
      * @brief Records, for each node group, the address a log server inside

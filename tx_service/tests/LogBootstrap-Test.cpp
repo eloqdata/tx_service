@@ -252,6 +252,16 @@ TEST_CASE("Bootstrap uses no cloud storage for its log", "[LogBootstrap]")
           kBootstrapped);
 }
 
+TEST_CASE("Bootstrap finds its node in a log node list with spaces",
+          "[LogBootstrap]")
+{
+    // Otherwise it would wait for the listed log servers, which do not run.
+    DataDir dir;
+    CHECK(Bootstrap(dir.path,
+                    "txlog_service_list = LOG2, LOG1 , LOG3\n"
+                    "txlog_group_count = 3\n") == kBootstrapped);
+}
+
 TEST_CASE("Bootstrap starts over after an interrupted attempt",
           "[LogBootstrap]")
 {
