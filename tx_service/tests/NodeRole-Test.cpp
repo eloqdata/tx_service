@@ -24,10 +24,13 @@
  * @brief The roles of cc node group members (NodeConfig::role_), in clusters
  * with standbys: assigned from the config, given back by every stored form,
  * which holds a candidate flag only, and kept up by scaling. Also the cluster
- * scale log, which must hold every member's address.
+ * scale log, which must hold every member's address, and the transaction
+ * numbers of a standby that takes over a node group whose id is not its own.
  */
 #include <unistd.h>
 
+#include <array>
+#include <atomic>
 #include <catch2/catch_all.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -42,12 +45,15 @@
 #include <vector>
 
 // The scaling functions compute from the Sharder's current config, which only
-// a running node sets.
+// a running node sets, and a shard's next transaction number is private.
 // These headers also replace Catch2's CHECK with glog's: use REQUIRE.
 #define protected public
 #define private public
+#include "cc/cc_shard.h"
+#include "cc/local_cc_shards.h"
 #include "cluster_config_record.h"
 #include "cluster_scale_log.h"
+#include "fault/cc_node.h"
 #include "sharder.h"
 #include "util.h"
 #undef private
@@ -121,6 +127,36 @@ struct CurrentConfig
         config.ng_configs_.clear();
         config.nodes_configs_ = nullptr;
     }
+};
+
+/** A LocalCcShards with two shards and no services. */
+struct ShardsFixture
+{
+    ShardsFixture()
+        : shards(3,
+                 0,
+                 config,
+                 factories,
+                 nullptr,
+                 &ng_configs,
+                 1,
+                 nullptr,
+                 nullptr,
+                 false)
+    {
+    }
+
+    /** The least configuration LocalCcShards reads. */
+    const std::map<std::string, uint32_t> config{
+        {"core_num", 2},
+        {"node_memory_limit_mb", 1024},
+        {"range_slice_memory_limit_percent", 1},
+        {"realtime_sampling", 0},
+        {"range_split_worker_num", 1},
+        {"enable_shard_heap_defragment", 0}};
+    CatalogFactory *factories[NUM_EXTERNAL_ENGINES]{};  ///< No engine.
+    NgConfigs ng_configs{ThreeTxNodesWithStandbys()};   ///< The cluster.
+    LocalCcShards shards;  ///< The shards of node 3, standby a1.
 };
 }  // namespace
 
@@ -287,5 +323,45 @@ TEST_CASE("Peers added to a node group are standbys or voters", "[NodeRole]")
     REQUIRE(group.at(0) == Member{0, "a", 10, kLeader});
     REQUIRE(group.at(3) == Member{6, "a2", 70, kStandby});
     REQUIRE(group.at(4) == Member{7, "v", 80, kVoter});
+}
+
+TEST_CASE("A standby that takes over continues the transaction numbers",
+          "[NodeRole]")
+{
+    // Node 3, standby a1, becomes the leader of node group 0, its native
+    // node group, and of node group 1 too.
+    ShardsFixture fixture;
+    Sharder &sharder = Sharder::Instance();
+    sharder.native_ng_ = 0;
+    sharder.cc_nodes_init_.store(true);  // terms read as -1 before
+    constexpr int64_t kTerm = 5;
+    for (NodeGroupId ng : {0, 1})
+    {
+        sharder.SetLeaderTerm(ng, -1);
+        sharder.SetCandidateTerm(ng, kTerm);
+    }
+
+    // One of two log groups finishes its replay, so recovery goes on. This
+    // node's transactions carry its native node group's id: another group's
+    // numbers do not matter.
+    fault::CcNode other(1, 3, fixture.shards, 2);
+    other.FinishLogGroupReplay(0, kTerm, 1000, 1);
+    for (const auto &shard : fixture.shards.cc_shards_)
+    {
+        REQUIRE(shard->next_tx_ident_ == 0);
+    }
+
+    fault::CcNode native(0, 3, fixture.shards, 2);
+    native.FinishLogGroupReplay(0, kTerm, 41, 1);
+    for (const auto &shard : fixture.shards.cc_shards_)
+    {
+        REQUIRE(shard->next_tx_ident_ == 42);
+    }
+
+    for (NodeGroupId ng : {0, 1})
+    {
+        sharder.SetCandidateTerm(ng, -1);
+    }
+    sharder.cc_nodes_init_.store(false);
 }
 }  // namespace txservice
