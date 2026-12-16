@@ -194,6 +194,16 @@ public:
     static bool ApplyLogGroupLayoutSettings(const INIReader &config_reader);
 
     /**
+     * @brief Sets the log group layout gflags that
+     * ApplyLogGroupLayoutSettings() handles back to their defaults, wherever
+     * their values came from.
+     *
+     * Bootstrap does so for its temporary log service, which has a single log
+     * node: the settings describe the cluster's log nodes.
+     */
+    static void ResetLogGroupLayoutSettings();
+
+    /**
      * @brief Where a log server inside each cc node group's tx node listens:
      * the preferred leader's host and tx port + 2.
      *

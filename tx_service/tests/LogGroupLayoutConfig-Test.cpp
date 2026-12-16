@@ -28,6 +28,7 @@
  *   txlog_group_count, txlog_route_by_node_group, txlog_node_zones and
  *   txlog_leader_zone under [cluster] set their gflags, a flag already set
  *   keeps its value, and an invalid value fails initialization.
+ *   ResetLogGroupLayoutSettings undoes them for bootstrap.
  * - Each node group's tx node (NodeGroupLogAddresses), also where node ids
  *   and node group ids differ.
  */
@@ -118,6 +119,25 @@ TEST_CASE("An invalid layout value is refused", "[LogGroupLayoutConfig]")
     CHECK(FLAGS_txlog_group_count == 0);
     CHECK_FALSE(FLAGS_txlog_route_by_node_group);
     CHECK(FLAGS_txlog_node_zones.empty());
+}
+
+TEST_CASE("The layout settings can be set back to their defaults",
+          "[LogGroupLayoutConfig]")
+{
+    // Whether a value came from the config file or the command line.
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    GFLAGS_NAMESPACE::SetCommandLineOption("txlog_group_count", "3");
+    INIReader reader = Parse(
+        "[cluster]\n"
+        "txlog_route_by_node_group = true\n"
+        "txlog_node_zones = a,b,c\n"
+        "txlog_leader_zone = a\n");
+    REQUIRE(DataSubstrate::ApplyLogGroupLayoutSettings(reader));
+    DataSubstrate::ResetLogGroupLayoutSettings();
+    CHECK(FLAGS_txlog_group_count == 0);
+    CHECK_FALSE(FLAGS_txlog_route_by_node_group);
+    CHECK(FLAGS_txlog_node_zones.empty());
+    CHECK(FLAGS_txlog_leader_zone.empty());
 }
 
 TEST_CASE("A node group's tx node is its first election candidate",

@@ -1,0 +1,167 @@
+/**
+ *    Copyright (C) 2026 EloqData Inc.
+ *
+ *    This program is free software: you can redistribute it and/or  modify
+ *    it under either of the following two licenses:
+ *    1. GNU Affero General Public License, version 3, as published by the Free
+ *    Software Foundation.
+ *    2. GNU General Public License as published by the Free Software
+ *    Foundation; version 2 of the License.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License or GNU General Public License for more
+ *    details.
+ *
+ *    You should have received a copy of the GNU Affero General Public License
+ *    and GNU General Public License V2 along with this program.  If not, see
+ *    <http://www.gnu.org/licenses/>.
+ *
+ */
+/**
+ * @file
+ * @brief Bootstrap of a multi-node cluster with log group layout settings.
+ *
+ * Bootstrap starts one node of the cluster alone, with a temporary log
+ * service, so neither the cluster's log node list nor its log group layout
+ * may reach that log service: the layout would be invalid for a single log
+ * node, and log groups with replicas on nodes that do not run elect no
+ * leader.
+ */
+
+// clang-format off
+// The project headers first: they define glog's CHECK, which must not replace
+// Catch2's.
+#include "data_substrate.h"
+#include "sharder.h"
+
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <catch2/catch_all.hpp>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+
+#include "port_util.h"
+// clang-format on
+
+namespace
+{
+/** Exit codes of the bootstrapping process. */
+enum ExitCode
+{
+    kBootstrapped = 0,
+    kInitFailed = 10,
+    kStartFailed = 11,
+    kWrongLogService = 12,
+};
+
+/**
+ * @brief Bootstraps the first of three tx nodes in a child process, which an
+ * invalid layout aborts and a log group without a leader keeps waiting.
+ *
+ * @param cluster_settings Lines for the config file's [cluster] section; each
+ * LOG1, LOG2 and LOG3 is replaced with a tx node's log address.
+ * @return The child's exit code, or the negated signal that ended it: SIGALRM
+ * if it did not finish in time.
+ */
+int Bootstrap(std::string cluster_settings)
+{
+    const uint16_t port = txservice::test::ReserveTxPortWindow();
+    const std::string host = "127.0.0.1:";
+    // Ports of the other tx nodes; nothing listens there.
+    const uint16_t ports[] = {port,
+                              txservice::test::ReserveTxPortWindow(),
+                              txservice::test::ReserveTxPortWindow()};
+    std::string tx_nodes;
+    for (int i = 0; i < 3; ++i)
+    {
+        tx_nodes += (i == 0 ? "" : ",") + host + std::to_string(ports[i]);
+        const std::string name = "LOG" + std::to_string(i + 1);
+        const size_t pos = cluster_settings.find(name);
+        if (pos != std::string::npos)
+        {
+            cluster_settings.replace(
+                pos, name.size(), host + std::to_string(ports[i] + 2));
+        }
+    }
+
+    const std::filesystem::path dir =
+        std::filesystem::temp_directory_path() /
+        ("log_bootstrap_test_" + std::to_string(getpid()));
+    std::filesystem::create_directories(dir);
+    const std::string config = (dir / "node.ini").string();
+    std::ofstream(config) << "[local]\n"
+                          << "bootstrap = true\n"
+                          << "tx_ip = 127.0.0.1\n"
+                          << "tx_port = " << port << "\n"
+                          << "eloq_data_path = " << (dir / "data").string()
+                          << "\n"
+                          << "core_number = 1\n"
+                          << "event_dispatcher_num = 1\n"
+                          << "node_memory_limit_mb = 1024\n"
+                          << "enable_data_store = false\n"
+                          << "enable_cache_replacement = false\n"
+                          << "[cluster]\n"
+                          << "tx_ip_port_list = " << tx_nodes << "\n"
+                          << cluster_settings;
+
+    std::fflush(nullptr);
+    const pid_t child = fork();
+    REQUIRE(child >= 0);
+    if (child == 0)
+    {
+        signal(SIGALRM, SIG_DFL);
+        alarm(60);
+        if (!DataSubstrate::Init(config))
+        {
+            _exit(kInitFailed);
+        }
+        // Returns once every log group has finished its replay.
+        if (!DataSubstrate::Instance().Start())
+        {
+            _exit(kStartFailed);
+        }
+        const bool own_log_service =
+            txservice::Sharder::Instance().GetLogAgent()->LogGroupCount() == 1;
+        DataSubstrate::Instance().Shutdown();
+        _exit(own_log_service ? kBootstrapped : kWrongLogService);
+    }
+    int status = 0;
+    REQUIRE(waitpid(child, &status, 0) == child);
+    std::filesystem::remove_all(dir);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+}
+}  // namespace
+
+TEST_CASE("Bootstrap needs no other node, whatever the log layout",
+          "[LogBootstrap]")
+{
+    SECTION("No layout settings")
+    {
+        CHECK(Bootstrap("") == kBootstrapped);
+    }
+
+    SECTION("A log group per tx node")
+    {
+        CHECK(Bootstrap("txlog_group_count = 3\n"
+                        "txlog_route_by_node_group = true\n") == kBootstrapped);
+    }
+
+    SECTION("Zones")
+    {
+        CHECK(Bootstrap("txlog_node_zones = a,a,a\n"
+                        "txlog_leader_zone = a\n") == kBootstrapped);
+    }
+
+    SECTION("A log node list that names the tx nodes")
+    {
+        CHECK(Bootstrap("txlog_service_list = LOG1,LOG2,LOG3\n"
+                        "txlog_group_count = 3\n") == kBootstrapped);
+    }
+}

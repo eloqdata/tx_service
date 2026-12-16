@@ -172,6 +172,19 @@ bool DataSubstrate::ApplyLogGroupLayoutSettings(const INIReader &config_reader)
     return true;
 }
 
+void DataSubstrate::ResetLogGroupLayoutSettings()
+{
+    for (const char *name : kLogGroupLayoutSettings)
+    {
+        GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+        if (GFLAGS_NAMESPACE::GetCommandLineFlagInfo(name, &info))
+        {
+            GFLAGS_NAMESPACE::SetCommandLineOption(name,
+                                                   info.default_value.c_str());
+        }
+    }
+}
+
 bool DataSubstrate::Init(const std::string &config_file_path)
 {
     std::lock_guard<std::mutex> lock(instance_mutex_);

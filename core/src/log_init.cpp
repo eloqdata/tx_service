@@ -269,6 +269,21 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
             }
         }
 
+        // Bootstrap runs on one node before the cluster is up, and removes its
+        // log server's data at the end. That log server forms a log service of
+        // its own: the other log nodes may not run yet, and the layout
+        // settings describe the cluster's log nodes. A bootstrapping node that
+        // hosts no log server uses the listed ones, as they are.
+        [[maybe_unused]] const bool bootstrap_log_service =
+            core_config_.bootstrap && host_log_server;
+        if (bootstrap_log_service)
+        {
+            txlog_node_id = 0;
+            txlog_ips.assign(1, network_config_.local_ip);
+            txlog_ports.assign(1, log_server_port);
+            ResetLogGroupLayoutSettings();
+        }
+
         // The log group layout uses them for the leader zone and, when
         // transactions are routed by node group, for the leaders.
         ::txlog::LogUtil::SetNodeGroupLogAddresses(
@@ -504,11 +519,21 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
                 txlog_rocksdb_cloud_config.log_purger_starting_second_ =
                     log_purger_tm.tm_sec;
             }
+            // Bootstrap's own log service has one log group: of a list with
+            // one location per log group it uses the first, group 0's.
+            if (bootstrap_log_service)
+            {
+                txlog_rocksdb_cloud_config.object_path_ =
+                    txlog::SplitCloudPathList(
+                        txlog_rocksdb_cloud_config.object_path_)
+                        .front();
+            }
             // A single OSS URL is used without surrounding blanks, as each
             // entry of a list is (SplitCloudPathList), so that the URL parsed
             // here is the one each log group opens.
-            if (txlog_rocksdb_cloud_config.oss_url_.find(',') ==
-                std::string::npos)
+            if (bootstrap_log_service ||
+                txlog_rocksdb_cloud_config.oss_url_.find(',') ==
+                    std::string::npos)
             {
                 txlog_rocksdb_cloud_config.oss_url_ =
                     txlog::SplitCloudPathList(
@@ -593,6 +618,13 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
                           "txlog_rocksdb_cloud_archive_object_path",
                           txlog::DefaultArchivePaths(
                               txlog_rocksdb_cloud_config.object_path_));
+            if (bootstrap_log_service)
+            {
+                txlog_rocksdb_cloud_config.archive_object_path_ =
+                    txlog::SplitCloudPathList(
+                        txlog_rocksdb_cloud_config.archive_object_path_)
+                        .front();
+            }
 
             txlog_rocksdb_cloud_config.archive_move_interval_seconds_ =
                 !CheckCommandLineFlagIsDefault(
