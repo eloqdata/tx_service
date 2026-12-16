@@ -59,8 +59,8 @@
  *    to the lower node index).
  * Step 2 applies only when there are as many log groups as node groups: only
  * then does group g serve node group g (the node group rule, log_agent.h).
- * Under the hash rule every node group writes to every group, and the start
- * node keeps leading, as it always has.
+ * Under the hash rule every node group writes to every group, so step 2 would
+ * gain nothing; without zones the start node then leads, as it always has.
  *
  * Zones assume that the tx nodes run in one zone, with the log groups'
  * leaders in that zone and their followers in others. When zones are given,

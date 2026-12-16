@@ -123,13 +123,13 @@ DEFINE_string(
     "--txlog_node_zones. A tx process may leave it empty when tx nodes run "
     "log servers in process: the leader zone is then their zone, which they "
     "must share. A standalone log server (launch_sv) cannot derive that "
-    "zone, so give it the leader zone whenever zones are given. Group g is "
-    "led by tx node g's log server if that node is in the zone and there are "
-    "as many log groups as tx nodes, else by its start node if in the zone, "
-    "else by one of its nodes in the zone, spreading leaders as evenly as "
-    "possible; a group with no node in the zone keeps its start node. Do "
-    "not combine with the WITH_CLOUD_AZ_INFO prefer_zone/current_zone "
-    "settings.");
+    "zone, so whenever zones are given, give it the leader zone the tx "
+    "processes use. Group g is led by tx node g's log server if that node "
+    "belongs to group g and is in the zone and there are as many log groups "
+    "as tx nodes, else by its start node if in the zone, else by one of its "
+    "nodes in the zone, spreading leaders as evenly as possible; a group "
+    "with no node in the zone keeps its start node. Do not combine with the "
+    "WITH_CLOUD_AZ_INFO prefer_zone/current_zone settings.");
 
 namespace txlog
 {
