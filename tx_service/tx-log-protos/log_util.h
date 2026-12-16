@@ -37,6 +37,7 @@
 #include "log_group_layout.h"
 
 DECLARE_uint32(txlog_group_count);
+DECLARE_bool(txlog_route_by_node_group);
 DECLARE_string(txlog_node_zones);
 DECLARE_string(txlog_leader_zone);
 
@@ -197,7 +198,7 @@ public:
 
     /**
      * @brief Records, for each node group, the address a log server inside
-     * its tx node's process listens on: the node group's primary tx node's
+     * its tx node's process listens on: the node group's preferred leader's
      * host and tx port + 2.
      *
      * Data Substrate calls this once at startup, before it creates the log
@@ -263,10 +264,10 @@ public:
      * --txlog_group_count equal to the node count starts a group on every
      * node (the ring layout), so each node leads one group. Each group lists
      * its designated leader first, which makes it the preferred leader
-     * (LogInstance::IsPreferLeader). In a tx process, with as many groups as
-     * tx nodes, group g prefers tx node g's log server (TxLogNodes);
-     * --txlog_node_zones and --txlog_leader_zone move leaders into a zone
-     * (the tx nodes' zone when no leader zone is named).
+     * (LogInstance::IsPreferLeader). In a tx process, with
+     * --txlog_route_by_node_group, group g prefers tx node g's log server
+     * (TxLogNodes); --txlog_node_zones and --txlog_leader_zone move leaders
+     * into a zone (the tx nodes' zone when no leader zone is named).
      *
      * Both the log agent and the log service call this, so the flags decide
      * the layout for both sides of a process at once. An invalid combination
@@ -299,6 +300,7 @@ public:
                                   SplitLogNodeZones(FLAGS_txlog_node_zones),
                                   FLAGS_txlog_leader_zone,
                                   TxLogNodes(ip_list, port_list),
+                                  FLAGS_txlog_route_by_node_group,
                                   &placements,
                                   &layout_warning);
         if (!layout_err.empty())

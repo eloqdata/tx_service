@@ -179,11 +179,12 @@ public:
     /**
      * @brief Applies the log group layout settings of the config file.
      *
-     * txlog_group_count, txlog_node_zones and txlog_leader_zone are read
-     * under [cluster], under their gflag names, and set those gflags, which
-     * the log service and the log agent read. A flag already set (on the
-     * command line, or earlier) keeps its value, as for every other
-     * config-file setting. Init() calls it before it reads any other setting.
+     * txlog_group_count, txlog_route_by_node_group, txlog_node_zones and
+     * txlog_leader_zone are read under [cluster], under their gflag names, and
+     * set those gflags, which the log service and the log agent read. A flag
+     * already set (on the command line, or earlier) keeps its value, as for
+     * every other config-file setting. Init() calls it before it reads any
+     * other setting.
      *
      * @param config_reader The parsed config file.
      * @return false if a value is invalid for its flag; the settings before

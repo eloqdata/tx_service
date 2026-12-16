@@ -26,15 +26,16 @@
  * Every log node and every tx node computes the layout on its own from the
  * same inputs: the log node list, the replica count R, the group count G,
  * optionally each node's availability zone and the zone leaders should run
- * in, and, in a tx process, which log nodes run inside tx processes. Nothing
- * is exchanged at runtime, so these inputs must be identical on every process
- * of a cluster and must not change after it is created. A standalone log
- * server knows no tx nodes; its own node list (with its start group id)
+ * in, and, in a tx process, which log nodes run inside tx processes and
+ * whether transactions are routed by node group. Nothing is exchanged at
+ * runtime, so these inputs must be identical on every process of a cluster and
+ * must not change after it is created; node groups may be added. A standalone
+ * log server knows no tx nodes; its own node list (with its start group id)
  * decides its groups and leaders, and must agree with the tx nodes' view. In
  * a list that mixes the two it therefore needs the zones and the leader zone
- * when zones are given, and, with as many log groups as tx nodes, a list in
- * which tx node g's log node is the start node of group g, so that its step 3
- * picks the node step 2 picks in a tx process.
+ * when zones are given, and, when transactions are routed by node group, a
+ * list in which tx node g's log node is the start node of group g, so that its
+ * step 3 picks the node step 2 picks in a tx process.
  *
  * Group g replicates the R consecutive nodes from its start node, wrapping past
  * the end of the list. With N nodes there are at least ceil(N / R) groups, so
@@ -57,10 +58,10 @@
  * 4. else one of its candidates, chosen so that the largest number of groups
  *    one node leads, counting steps 2 and 3, is as small as it can be (ties
  *    to the lower node index).
- * Step 2 applies only when there are as many log groups as node groups: only
- * then does group g serve node group g (the node group rule, log_agent.h).
- * Under the hash rule every node group writes to every group, so step 2 would
- * gain nothing; without zones the start node then leads, as it always has.
+ * Step 2 applies only when transactions are routed by node group
+ * (--txlog_route_by_node_group): only then does group g serve node group g.
+ * By default every node group writes to every log group, so step 2 would gain
+ * nothing; without zones the start node then leads, as it always has.
  *
  * Zones assume that the tx nodes run in one zone, with the log groups'
  * leaders in that zone and their followers in others. When zones are given,
@@ -188,6 +189,8 @@ inline bool AssignLeader(uint32_t group,
  * @param tx_log_nodes For each node group (index), the log node in its tx
  * node's process, or UINT32_MAX if that process runs none; empty outside a tx
  * process.
+ * @param route_by_node_group Whether node group g's transactions log to group
+ * g (modulo the group count), so that tx node g's log node should lead it.
  * @param[out] groups Receives the groups in order; its size is the group
  * count in effect.
  * @param[out] warning If not null, receives a warning for a valid but
@@ -201,6 +204,7 @@ inline std::string ComputeLogGroupLayout(
     const std::vector<std::string> &node_zones,
     const std::string &leader_zone_setting,
     const std::vector<uint32_t> &tx_log_nodes,
+    bool route_by_node_group,
     std::vector<LogGroupPlacement> *groups,
     std::string *warning = nullptr)
 {
@@ -318,9 +322,6 @@ inline std::string ComputeLogGroupLayout(
     }
     // Steps 1-3 fix some leaders; step 4 places the rest under the smallest
     // cap on the groups one node leads that admits them all.
-    // Group g serves node group g only under the node group rule, which needs
-    // as many log groups as node groups.
-    const bool prefer_tx_node = count == tx_log_nodes.size();
     std::vector<uint32_t> leader(count, UINT32_MAX);
     std::vector<size_t> preload(node_count, 0);
     std::vector<std::vector<uint32_t>> candidates(count);
@@ -340,7 +341,7 @@ inline std::string ComputeLogGroupLayout(
         }
         const uint32_t tx_node =
             g < tx_log_nodes.size() ? tx_log_nodes[g] : UINT32_MAX;
-        if (prefer_tx_node &&
+        if (route_by_node_group &&
             std::find(candidates[g].begin(), candidates[g].end(), tx_node) !=
                 candidates[g].end())
         {

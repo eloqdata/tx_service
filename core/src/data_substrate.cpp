@@ -134,8 +134,10 @@ namespace
  * @brief The log group layout settings, read from [cluster] under their gflag
  * names: they decide the log groups, so every node must give the same values.
  */
-constexpr const char *kLogGroupLayoutSettings[] = {
-    "txlog_group_count", "txlog_node_zones", "txlog_leader_zone"};
+constexpr const char *kLogGroupLayoutSettings[] = {"txlog_group_count",
+                                                   "txlog_route_by_node_group",
+                                                   "txlog_node_zones",
+                                                   "txlog_leader_zone"};
 }  // namespace
 
 bool DataSubstrate::ApplyLogGroupLayoutSettings(const INIReader &config_reader)

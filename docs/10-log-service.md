@@ -84,10 +84,10 @@ zone, or all of its nodes without one, and group g is led by:
 4. else the candidate that makes the largest number of groups one node leads
    as small as possible, counting steps 2 and 3 (ties to the lower node).
 
-Tx node g is the leader of node group g. Step 2 applies only when there are as
-many log groups as tx nodes, because only then does group g serve node group g
-(the node group rule below). Without step 2 and without zones the start node
-leads, as it always has. Steps 2 and 4 can move a group's leader off its start
+Tx node g is the leader of node group g. Step 2 applies only with
+`--txlog_route_by_node_group` (below), because only then does group g serve node
+group g. Without step 2 and without zones the start node leads, as it always
+has. Steps 2 and 4 can move a group's leader off its start
 node, and with fewer leader-zone nodes than groups one node leads several
 groups.
 
@@ -102,7 +102,7 @@ sets up the standalone servers to match:
   with `--txlog_leader_zone` the leader zone the tx processes use. A tx process
   may leave that flag empty only when the leader zone is the tx nodes' own
   zone, its default; any other leader zone is named on every process;
-- with as many log groups as tx nodes, order the log node list so that tx node
+- with `--txlog_route_by_node_group`, order the log node list so that tx node
   g's log server is the start node of log group g. Step 3 on a standalone
   server then picks the node step 2 picks in a tx process.
 
@@ -123,49 +123,49 @@ group without the transaction's record answers that it did not. The number is
 42-62 and its core in bits 32-41 (`tx_number.h`). A transaction pinned to log
 group 0 carries bit 63 and always maps to log group 0; cluster-scale, data
 migration and cluster gate transactions are pinned, because their progress
-lives in log group 0's state. Any other number follows one of two rules,
-which `LogAgent::Init` chooses from configuration every node shares:
+lives in log group 0's state. Any other number follows one of two rules, chosen
+by `--txlog_route_by_node_group`:
 
-- the node group rule, when there are as many log groups as node groups and
-  every group's designated leader runs in a tx process: the group whose id is
-  the coordinator's node group, modulo the group count (a node group added at
-  runtime, before log groups can be added with it, still finds a group). A
-  coordinator's commit record then goes to the log leader in its own process
-  whenever step 2 placed it there.
-- otherwise the hash rule: the group at index `number % G`. Only this rule
-  lets tx nodes and log nodes scale independently.
+- the hash rule (the default): the group at index `number % G`, which spreads
+  every node group's transactions over all log groups;
+- the node group rule: the group whose id is the coordinator's node group,
+  modulo the group count. It is meant for tx nodes that run the log servers
+  themselves, with one log group per tx node (`--txlog_group_count`): step 2
+  then lets tx node g lead log group g if it replicates it, so a commit record
+  goes to the log leader in the coordinator's own process. A node group added
+  later shares an existing log group, because log groups cannot be added.
 
-Switching rules changes where unfinished transactions' records are looked up, so
-it needs a full-cluster restart, never a rolling one; that includes the first
-restart after adding a node group under the node group rule, which then finds
-more node groups than log groups and picks the hash rule. Code that decodes a
-node group from a number goes through the `tx_number.h` helpers, which skip the
-pin bit.
+The rule is a setting, not derived from the cluster's shape, because the number
+of node groups changes while the cluster runs: a node added at runtime starts
+with more node groups than the running nodes started with, and nodes that
+disagree on the rule look for a transaction's record in the wrong log group.
+Every tx node must therefore be given the same value, and it must not change
+after the cluster is created. Code that decodes a node group from a number goes
+through the `tx_number.h` helpers, which skip the pin bit.
 
 Binaries from before the pin bit read bit 63 as part of the node group id. While
 such binaries run next to current ones, during an upgrade or a downgrade, do not
 scale the cluster, migrate data, or pause or resume the cluster gate. Before a
 downgrade, finish every cluster-scale and cluster gate operation started on a
 current binary: an old binary misreads its number and can skip its recovery.
-Those binaries pinned a transaction by choosing a number that maps to log group
-0 under the hash rule; a cluster-scale or cluster gate operation left unfinished
-across an upgrade keeps such a number, so finish it before an upgrade that
-switches to the node group rule.
 
 Binaries from before `--txlog_group_count` always compute ceil(N/R) log groups.
 A cluster with more groups cannot be downgraded to them on its existing log
 data, by a rolling or a full restart: the old binaries never replay the extra
 groups, so writes not yet checkpointed are lost. It needs a new, empty log
-service, started after everything in the old log is checkpointed.
+service, started after everything in the old log is checkpointed. They also
+always use the hash rule, so they must never run next to current binaries that
+route by node group.
 
 If `txlog_service_list` names tx nodes, the old tx nodes start no log server.
 Run `launch_sv` in their place, with the same address and node id, on the tx
 node's log directory.
 
-In a tx node's config file the three layout settings sit under `[cluster]`,
+In a tx node's config file the four layout settings sit under `[cluster]`,
 next to `txlog_service_list` and `txlog_group_replica_num`, under their gflag
 names (`DataSubstrate::ApplyLogGroupLayoutSettings`); a flag set on the command
-line keeps its value. A standalone log server takes them as flags.
+line keeps its value. A standalone log server takes the group count and the zones
+as flags; it routes no transactions.
 
 A log server process may host replicas of several log groups. Each group has its
 own raft and log-state directories (`<path>/<group id>`). A RocksDB Cloud log

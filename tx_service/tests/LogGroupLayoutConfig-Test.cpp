@@ -24,9 +24,9 @@
  * @file
  * @brief The log group layout settings of the config file
  * (DataSubstrate::ApplyLogGroupLayoutSettings): txlog_group_count,
- * txlog_node_zones and txlog_leader_zone under [cluster] set their gflags, a
- * flag already set keeps its value, and an invalid value fails
- * initialization.
+ * txlog_route_by_node_group, txlog_node_zones and txlog_leader_zone under
+ * [cluster] set their gflags, a flag already set keeps its value, and an
+ * invalid value fails initialization.
  */
 
 #include <gflags/gflags.h>
@@ -39,6 +39,7 @@
 #include "data_substrate.h"
 
 DECLARE_uint32(txlog_group_count);
+DECLARE_bool(txlog_route_by_node_group);
 DECLARE_string(txlog_node_zones);
 DECLARE_string(txlog_leader_zone);
 
@@ -65,12 +66,14 @@ TEST_CASE("[cluster] sets the log group layout gflags",
         "txlog_group_count = 99\n"
         "[cluster]\n"
         "txlog_group_count = 6\n"
+        "txlog_route_by_node_group = true\n"
         "txlog_node_zones = a,b,c,a,b,c\n"
         "txlog_leader_zone = a\n");
     REQUIRE(reader.ParseError() == 0);
     CHECK(DataSubstrate::ApplyLogGroupLayoutSettings(reader));
     // Only [cluster] is read: the [local] line with the same name is ignored.
     CHECK(FLAGS_txlog_group_count == 6);
+    CHECK(FLAGS_txlog_route_by_node_group);
     CHECK(FLAGS_txlog_node_zones == "a,b,c,a,b,c");
     CHECK(FLAGS_txlog_leader_zone == "a");
 }
@@ -100,5 +103,6 @@ TEST_CASE("An invalid layout value is refused", "[LogGroupLayoutConfig]")
     INIReader none = Parse("[cluster]\ntxlog_service_list = \n");
     CHECK(DataSubstrate::ApplyLogGroupLayoutSettings(none));
     CHECK(FLAGS_txlog_group_count == 0);
+    CHECK_FALSE(FLAGS_txlog_route_by_node_group);
     CHECK(FLAGS_txlog_node_zones.empty());
 }
