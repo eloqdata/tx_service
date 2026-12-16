@@ -110,6 +110,10 @@ DEFINE_uint32(
  * LogUtil::GenerateLogRaftGroupConfig (log group g is then led by tx node g).
  * An explicit setting on purpose: a rule derived from the number of node
  * groups would differ between the running nodes and a node added later.
+ *
+ * @warning A restart, even of the whole cluster, cannot change it safely:
+ * recovery would resume unfinished operations in another log group than the
+ * one that holds them (docs/10-log-service.md).
  */
 DEFINE_bool(
     txlog_route_by_node_group,
@@ -120,7 +124,9 @@ DEFINE_bool(
     "that run the log servers themselves, with one log group per tx node: a "
     "tx node's log server then leads the log group its transactions write "
     "to, if it replicates that group. Set it identically on every tx node, "
-    "and only when the cluster is created.");
+    "and only when the cluster is created: changing it later, even with a "
+    "full-cluster restart, needs a new log service "
+    "(docs/10-log-service.md).");
 
 /**
  * @brief Each log node's availability zone, for --txlog_leader_zone.

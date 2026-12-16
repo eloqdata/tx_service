@@ -145,8 +145,16 @@ of node groups changes while the cluster runs: a node added at runtime starts
 with more node groups than the running nodes started with, and nodes that
 disagree on the rule look for a transaction's record in the wrong log group.
 Every tx node must therefore be given the same value, and it must not change
-after the cluster is created. Code that decodes a node group from a number goes
-through the `tx_number.h` helpers, which skip the pin bit.
+after the cluster is created. Nothing stores or checks it: keeping it is up to
+the operator. Code that decodes a node group from a number goes through the
+`tx_number.h` helpers, which skip the pin bit.
+
+Restarting the whole cluster is not enough to change the rule. Each log write
+computes its group from the transaction's number, and recovery resumes an
+unfinished schema operation or range split under its original number. Under
+another rule its remaining stages, cleanup included, go to another log group,
+while the group that holds the operation keeps returning it for replay. Changing
+the rule needs a new log service (below).
 
 Binaries from before the pin bit read bit 63 as part of the node group id. While
 such binaries run next to current ones, during an upgrade or a downgrade, do not
@@ -154,14 +162,26 @@ scale the cluster, migrate data, or pause or resume the cluster gate. Before a
 downgrade, finish every cluster-scale and cluster gate operation started on a
 current binary: an old binary misreads its number and can skip its recovery.
 
-Binaries from before `--txlog_group_count` always compute ceil(N/R) log groups.
-A cluster with more groups cannot be downgraded to them on its existing log
-data, by a rolling or a full restart: the old binaries never replay the extra
-groups, so writes not yet checkpointed are lost. It needs a new, empty log
-service, started after everything in the old log is checkpointed and, if the
-cluster gate is paused, after it is resumed: only the log keeps a pause, so an
-empty one admits schema operations again. Old binaries also always use the hash
-rule, so they must never run next to current binaries that route by node group.
+Binaries from before `--txlog_group_count` always compute ceil(N/R) log groups
+and always use the hash rule. A cluster with more log groups, or one that routes
+by node group, cannot be downgraded to them on its existing log data, by a
+rolling or a full restart: they never replay the extra groups, so writes not yet
+checkpointed are lost, and they resume unfinished operations in the wrong group.
+
+Such a downgrade, and any change of the group count or the routing rule, needs a
+new, empty log service:
+
+1. Stop all writes and schema operations, and let every unfinished operation
+   finish: schema operations, range splits, cluster scaling with its data
+   migration, and cluster gate operations.
+2. If the cluster gate is paused, resume it. Only the log keeps a pause, so an
+   empty log would drop it silently.
+3. Checkpoint everything in the log.
+4. Stop the whole cluster and remove the log service's data on every log node,
+   and its objects in cloud storage.
+5. Start the cluster with the new settings or the old binaries.
+
+This procedure has not been tested.
 
 If `txlog_service_list` names tx nodes, the old tx nodes start no log server.
 Run `launch_sv` in their place, with the same address and node id, on the tx
