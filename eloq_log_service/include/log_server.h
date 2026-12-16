@@ -112,11 +112,6 @@ public:
         raft_log_service_.EnableMetrics(registry, node_labels);
     }
 
-    const std::string &GetStoragePath() const
-    {
-        return storage_path_;
-    }
-
 private:
     brpc::Server brpc_server_;
     LogServiceImpl raft_log_service_;
@@ -129,8 +124,6 @@ private:
      * cannot fail, so Start() refuses instead of serving no log group.
      */
     bool group_cloud_paths_valid_{false};
-
-    std::string storage_path_{""};
 
     void SetCommandLineOptions();
 };

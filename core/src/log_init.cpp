@@ -1,7 +1,13 @@
+#include <stdlib.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
+#include <cstring>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -174,19 +180,49 @@ bool DataSubstrate::StartBootstrapLogService(const std::string &data_root)
     // The log agent, too, computes the log groups from the settings.
     ResetLogGroupLayoutSettings();
 
-    // Not the directory the node's log server will use: Shutdown() removes
-    // this one.
-    const std::string log_path =
-        "local://" + data_root + "/bootstrap_log_service";
-    log_server_ = std::make_unique<::txlog::LogServer>(ip, port, log_path);
+    // A new directory for every attempt: an existing one may hold other data,
+    // which RemoveBootstrapLogData() would remove, or the raft state of an
+    // interrupted attempt, whose peer may have had another address.
+    std::error_code ec;
+    std::filesystem::create_directories(data_root, ec);
+    std::string log_dir = data_root + "/bootstrap_log_service.XXXXXX";
+    if (mkdtemp(log_dir.data()) == nullptr)
+    {
+        LOG(ERROR) << "Failed to create a directory for the log service of "
+                      "bootstrap in "
+                   << data_root << ": " << strerror(errno);
+        return false;
+    }
+    bootstrap_log_dir_ = log_dir;
+    log_server_ =
+        std::make_unique<::txlog::LogServer>(ip, port, "local://" + log_dir);
     LOG(INFO) << "Bootstrap runs its own log service on port " << port
-              << ", in " << log_path;
+              << ", in " << log_dir;
     if (log_server_->Start() != 0)
     {
         LOG(ERROR) << "Failed to start the log service of bootstrap.";
+        log_server_ = nullptr;
+        RemoveBootstrapLogData();
         return false;
     }
     return true;
+}
+
+void DataSubstrate::RemoveBootstrapLogData()
+{
+    if (bootstrap_log_dir_.empty())
+    {
+        return;
+    }
+    LOG(INFO) << "Removing the log data of bootstrap: " << bootstrap_log_dir_;
+    std::error_code ec;
+    std::filesystem::remove_all(bootstrap_log_dir_, ec);
+    if (ec)
+    {
+        LOG(ERROR) << "Failed to remove " << bootstrap_log_dir_ << ": "
+                   << ec.message();
+    }
+    bootstrap_log_dir_.clear();
 }
 #endif
 

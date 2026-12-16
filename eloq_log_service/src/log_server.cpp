@@ -70,7 +70,7 @@ LogServer::LogServer(uint32_t node_id,
                      uint32_t check_replay_log_size_interval_sec,
                      uint64_t notify_checkpointer_threshold_size,
                      uint64_t cdc_retention_seconds)
-    : port_(port), storage_path_(storage_path)
+    : port_(port)
 {
     if (log_group_replica_num < 1)
     {
@@ -113,7 +113,7 @@ LogServer::LogServer(uint32_t node_id,
 LogServer::LogServer(const std::string &ip,
                      uint16_t port,
                      const std::string &storage_path)
-    : port_(port), storage_path_(storage_path)
+    : port_(port)
 {
     constexpr uint32_t kSnapshotIntervalSeconds = 600;
     // The RocksDB arguments are ignored with an in-memory log state, and it

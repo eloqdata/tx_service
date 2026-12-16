@@ -317,11 +317,19 @@ private:
      * settings for this process, so that the log agent follows.
      *
      * @param data_root The directory that holds the node's log data; the raft
-     * log goes to its subdirectory bootstrap_log_service, which Shutdown()
-     * removes.
-     * @return false if the log server did not start.
+     * log goes to a new subdirectory, bootstrap_log_service.<unique>, which
+     * Shutdown() removes. An interrupted bootstrap leaves its own behind; no
+     * later one uses it.
+     * @return false if the directory could not be created or the log server
+     * did not start.
      */
     bool StartBootstrapLogService(const std::string &data_root);
+
+    /**
+     * @brief Removes the directory StartBootstrapLogService() created, if any,
+     * once the log server that uses it is gone.
+     */
+    void RemoveBootstrapLogData();
 #endif
     bool InitializeTxService(const INIReader &config_file_reader);
     bool InitializeMetrics(const INIReader &config_file_reader);
@@ -356,6 +364,8 @@ private:
     std::unique_ptr<EloqDS::DataStoreService> data_store_service_;
 #endif
     std::unique_ptr<txlog::LogServer> log_server_;
+    /** The directory StartBootstrapLogService() created; empty if none. */
+    std::string bootstrap_log_dir_;
     std::shared_ptr<metrics::MetricsRegistry> metrics_registry_{nullptr};
 
     // Engine registry

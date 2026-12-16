@@ -25,7 +25,6 @@
 #include <sys/sysinfo.h>
 
 #include <cassert>
-#include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -380,26 +379,8 @@ void DataSubstrate::Shutdown()
     if (log_server_ != nullptr)
     {
         LOG(INFO) << "Shutting down the internal logservice.";
-        std::string storage_path = log_server_->GetStoragePath();
         log_server_ = nullptr;
-        if (core_config_.bootstrap)
-        {
-            std::error_code ec;
-            // The data of bootstrap's own log service
-            // (StartBootstrapLogService).
-            LOG(INFO) << "Removing log storage path after bootstrap: "
-                      << storage_path;
-            if (storage_path.find("local://") == 0)
-            {
-                storage_path = storage_path.substr(8);
-            }
-            std::filesystem::remove_all(storage_path, ec);
-            if (ec)
-            {
-                LOG(ERROR) << "Failed to remove log storage path: "
-                           << ec.message();
-            }
-        }
+        RemoveBootstrapLogData();
         LOG(INFO) << "Internal logservice shut down.";
     }
 #endif

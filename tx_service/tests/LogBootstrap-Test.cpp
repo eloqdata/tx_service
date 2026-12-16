@@ -52,6 +52,26 @@
 
 namespace
 {
+/**
+ * @brief A node's data directory, removed at the end of the test.
+ */
+struct DataDir
+{
+    DataDir()
+        : path(std::filesystem::temp_directory_path() /
+               ("log_bootstrap_test_" + std::to_string(getpid())))
+    {
+        std::filesystem::create_directories(path);
+    }
+
+    ~DataDir()
+    {
+        std::filesystem::remove_all(path);
+    }
+
+    const std::filesystem::path path;  ///< The directory.
+};
+
 /** Exit codes of the bootstrapping process. */
 enum ExitCode
 {
@@ -60,20 +80,43 @@ enum ExitCode
     kStartFailed = 11,
     kWrongLogService = 12,
     kLogDataTouched = 13,
+    kLogDataLeft = 14,
+    kInterrupted = 15,
 };
+
+/**
+ * @brief How many directories of bootstrap log services a node has.
+ * @param dir The node's data directory.
+ * @return The number of data/bootstrap_log_service.<unique>.
+ */
+size_t LogDirs(const std::filesystem::path &dir)
+{
+    size_t count = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(dir / "data"))
+    {
+        const std::string name = entry.path().filename().string();
+        count += name.rfind("bootstrap_log_service.", 0) == 0 ? 1 : 0;
+    }
+    return count;
+}
 
 /**
  * @brief Bootstraps the first of three tx nodes in a child process, which an
  * invalid layout aborts and a log group without a leader keeps waiting.
  *
+ * @param dir The node's data directory.
  * @param cluster_settings Lines for the config file's [cluster] section; each
  * LOG1, LOG2 and LOG3 is replaced with a tx node's log address.
  * @param local_settings Lines for its [local] section.
+ * @param interrupt Ends the process once bootstrap has started, without a
+ * shutdown.
  * @return The child's exit code, or the negated signal that ended it: SIGALRM
  * if it did not finish in time.
  */
-int Bootstrap(std::string cluster_settings,
-              const std::string &local_settings = "")
+int Bootstrap(const std::filesystem::path &dir,
+              std::string cluster_settings,
+              const std::string &local_settings = "",
+              bool interrupt = false)
 {
     const uint16_t port = txservice::test::ReserveTxPortWindow();
     const std::string host = "127.0.0.1:";
@@ -94,14 +137,16 @@ int Bootstrap(std::string cluster_settings,
         }
     }
 
-    const std::filesystem::path dir =
-        std::filesystem::temp_directory_path() /
-        ("log_bootstrap_test_" + std::to_string(getpid()));
-    // What the node's own log service keeps, also in a RocksDB log state.
-    const std::filesystem::path log_data =
-        dir / "data" / "log_service" / "rocksdb" / "0" / "CURRENT";
-    std::filesystem::create_directories(log_data.parent_path());
-    std::ofstream(log_data) << "MANIFEST-000001";
+    // What the node's own log service keeps, also in a RocksDB log state, and
+    // data of the node's that a user put where bootstrap's directories go.
+    const std::filesystem::path kept[] = {
+        dir / "data" / "log_service" / "rocksdb" / "0" / "CURRENT",
+        dir / "data" / "bootstrap_log_service" / "db" / "CURRENT"};
+    for (const std::filesystem::path &file : kept)
+    {
+        std::filesystem::create_directories(file.parent_path());
+        std::ofstream(file) << "MANIFEST-000001";
+    }
     const std::string config = (dir / "node.ini").string();
     std::ofstream(config) << "[local]\n"
                           << "bootstrap = true\n"
@@ -118,6 +163,7 @@ int Bootstrap(std::string cluster_settings,
                           << "tx_ip_port_list = " << tx_nodes << "\n"
                           << cluster_settings;
 
+    const size_t log_dirs_before = LogDirs(dir);
     std::fflush(nullptr);
     const pid_t child = fork();
     REQUIRE(child >= 0);
@@ -134,6 +180,10 @@ int Bootstrap(std::string cluster_settings,
         {
             _exit(kStartFailed);
         }
+        if (interrupt)
+        {
+            _exit(kInterrupted);
+        }
         const bool own_log_service =
             txservice::Sharder::Instance().GetLogAgent()->LogGroupCount() == 1;
         DataSubstrate::Instance().Shutdown();
@@ -141,40 +191,52 @@ int Bootstrap(std::string cluster_settings,
     }
     int status = 0;
     REQUIRE(waitpid(child, &status, 0) == child);
-    int result = WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
-    if (result == kBootstrapped &&
-        (!std::filesystem::exists(log_data) ||
-         std::filesystem::exists(dir / "data" / "bootstrap_log_service")))
+    const int result =
+        WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+    if (result != kBootstrapped)
     {
-        result = kLogDataTouched;
+        return result;
     }
-    std::filesystem::remove_all(dir);
-    return result;
+    for (const std::filesystem::path &file : kept)
+    {
+        if (!std::filesystem::exists(file))
+        {
+            return kLogDataTouched;
+        }
+    }
+    return LogDirs(dir) == log_dirs_before ? kBootstrapped : kLogDataLeft;
 }
 }  // namespace
 
 TEST_CASE("Bootstrap without log settings", "[LogBootstrap]")
 {
-    CHECK(Bootstrap("") == kBootstrapped);
+    DataDir dir;
+    CHECK(Bootstrap(dir.path, "") == kBootstrapped);
 }
 
 TEST_CASE("Bootstrap of a cluster with a log group per tx node",
           "[LogBootstrap]")
 {
-    CHECK(Bootstrap("txlog_group_count = 3\n"
+    DataDir dir;
+    CHECK(Bootstrap(dir.path,
+                    "txlog_group_count = 3\n"
                     "txlog_route_by_node_group = true\n") == kBootstrapped);
 }
 
 TEST_CASE("Bootstrap of a cluster with zones", "[LogBootstrap]")
 {
-    CHECK(Bootstrap("txlog_node_zones = a,a,a\n"
+    DataDir dir;
+    CHECK(Bootstrap(dir.path,
+                    "txlog_node_zones = a,a,a\n"
                     "txlog_leader_zone = a\n") == kBootstrapped);
 }
 
 TEST_CASE("Bootstrap with a log node list that names the tx nodes",
           "[LogBootstrap]")
 {
-    CHECK(Bootstrap("txlog_service_list = LOG1,LOG2,LOG3\n"
+    DataDir dir;
+    CHECK(Bootstrap(dir.path,
+                    "txlog_service_list = LOG1,LOG2,LOG3\n"
                     "txlog_group_count = 3\n") == kBootstrapped);
 }
 
@@ -182,8 +244,21 @@ TEST_CASE("Bootstrap uses no cloud storage for its log", "[LogBootstrap]")
 {
     // Nothing listens on the endpoint's port, and the first path is empty: a
     // build with a RocksDB Cloud log state could not open either.
-    CHECK(Bootstrap("txlog_group_count = 3\n",
+    DataDir dir;
+    CHECK(Bootstrap(dir.path,
+                    "txlog_group_count = 3\n",
                     "txlog_rocksdb_cloud_s3_endpoint_url = http://127.0.0.1:1\n"
                     "txlog_rocksdb_cloud_object_path = ,g1,g2\n") ==
           kBootstrapped);
+}
+
+TEST_CASE("Bootstrap starts over after an interrupted attempt",
+          "[LogBootstrap]")
+{
+    // Every attempt reserves other ports, so the raft state the first one
+    // leaves behind names a peer that is gone.
+    DataDir dir;
+    REQUIRE(Bootstrap(dir.path, "", "", true) == kInterrupted);
+    REQUIRE(LogDirs(dir.path) == 1);
+    CHECK(Bootstrap(dir.path, "") == kBootstrapped);
 }
