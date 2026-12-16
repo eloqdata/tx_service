@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <cstdint>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -131,6 +133,34 @@ DEFINE_uint64(txlog_cdc_retention_seconds,
               "window. Set it above the worst-case CDC consumer lag. 0 keeps "
               "no window, so every checkpointed record may be purged.");
 
+std::vector<std::pair<std::string, uint16_t>>
+DataSubstrate::NodeGroupLogAddresses(
+    const std::unordered_map<uint32_t, std::vector<txservice::NodeConfig>>
+        &ng_configs)
+{
+    std::vector<std::pair<std::string, uint16_t>> addresses;
+    for (const auto &[ng_id, members] : ng_configs)
+    {
+        if (ng_id >= addresses.size())
+        {
+            addresses.resize(ng_id + 1);
+        }
+        // Not the member whose node id is ng_id: standbys take node ids
+        // without adding a node group, so a tx node added later gets a larger
+        // node id than its node group's, and that id can be a standby's.
+        const auto leader = std::find_if(members.begin(),
+                                         members.end(),
+                                         [](const txservice::NodeConfig &member)
+                                         { return member.is_candidate_; });
+        if (leader != members.end())
+        {
+            addresses.at(ng_id) = {leader->host_name_,
+                                   static_cast<uint16_t>(leader->port_ + 2)};
+        }
+    }
+    return addresses;
+}
+
 bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
 {
     std::string txlog_service =
@@ -183,10 +213,11 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
     }
 #if defined(WITH_LOG_SERVICE)
     {
-        // A tx node runs a log server in its own process when its log address
+        // A node runs a log server in its own process when its log address
         // (tx port + 2) is a log node: always when the log node list is
-        // derived from the tx nodes (no txlog_service_list), and otherwise
-        // when the list names it. Its log node id is its index in the list.
+        // derived from the cc node groups' members, standbys included (no
+        // txlog_service_list), and otherwise when the list names it. Its log
+        // node id is its index in the list.
         uint32_t txlog_node_id = 0;
         bool host_log_server = false;
         uint16_t log_server_port = network_config_.local_port + 2;
@@ -194,11 +225,18 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
         {
             uint32_t next_txlog_node_id = 0;
             std::unordered_set<uint32_t> tx_node_ids;
-            for (uint32_t ng = 0; ng < network_config_.ng_configs.size(); ng++)
+            size_t visited_ngs = 0;
+            for (uint32_t ng = 0;
+                 visited_ngs < network_config_.ng_configs.size();
+                 ng++)
             {
-                const std::vector<txservice::NodeConfig> &members =
-                    network_config_.ng_configs.at(ng);
-                for (const txservice::NodeConfig &member : members)
+                const auto ng_it = network_config_.ng_configs.find(ng);
+                if (ng_it == network_config_.ng_configs.end())
+                {
+                    continue;  // removing a node group leaves a gap in the ids
+                }
+                ++visited_ngs;
+                for (const txservice::NodeConfig &member : ng_it->second)
                 {
                     if (tx_node_ids.count(member.node_id_) == 0)
                     {
@@ -231,28 +269,10 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
             }
         }
 
-        // Each tx node's log address (tx port + 2), indexed by the node group
-        // it leads: tx node i leads node group i (its native node group).
-        // The log group layout prefers tx node i's log server for group i, and
-        // the log agent's rule checks where the leaders run.
-        std::vector<std::pair<std::string, uint16_t>> ng_log_addresses;
-        for (const auto &[ng_id, members] : network_config_.ng_configs)
-        {
-            if (ng_id >= ng_log_addresses.size())
-            {
-                ng_log_addresses.resize(ng_id + 1);
-            }
-            for (const txservice::NodeConfig &member : members)
-            {
-                if (member.node_id_ == ng_id)
-                {
-                    ng_log_addresses.at(ng_id) = {
-                        member.host_name_,
-                        static_cast<uint16_t>(member.port_ + 2)};
-                }
-            }
-        }
-        ::txlog::LogUtil::SetNodeGroupLogAddresses(std::move(ng_log_addresses));
+        // The log group layout uses them for the leader zone and, when
+        // transactions are routed by node group, for the leaders.
+        ::txlog::LogUtil::SetNodeGroupLogAddresses(
+            NodeGroupLogAddresses(network_config_.ng_configs));
 
         // Init before store handler so they can init in parallel
         if (host_log_server)

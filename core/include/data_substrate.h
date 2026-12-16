@@ -30,6 +30,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if (defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB_CLOUD_S3) ||  \
@@ -191,6 +192,23 @@ public:
      * it have been applied then.
      */
     static bool ApplyLogGroupLayoutSettings(const INIReader &config_reader);
+
+    /**
+     * @brief Where a log server inside each cc node group's tx node listens:
+     * the preferred leader's host and tx port + 2.
+     *
+     * The preferred leader is the group's first election candidate: every
+     * config lists the tx node before its standbys, and voters are no
+     * candidates. If the tx node was removed, its first standby takes its
+     * place.
+     *
+     * @param ng_configs The members of each cc node group, by group id.
+     * @return Host and port, indexed by node group id; an empty host for an id
+     * without a node group, or whose group has no candidate.
+     */
+    static std::vector<std::pair<std::string, uint16_t>> NodeGroupLogAddresses(
+        const std::unordered_map<uint32_t, std::vector<txservice::NodeConfig>>
+            &ng_configs);
 
     // Complete initialization by starting all services
     // Must be called after Init() and all engines have registered

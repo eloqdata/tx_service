@@ -34,11 +34,14 @@ checkpoint, replay, transaction-recovery, and membership operations through the
 
 The log service may be started in process by Data Substrate or reached through
 configured external endpoints. Both modes use the same protobuf and `LogAgent`
-boundary. Without `txlog_service_list` the log nodes are the tx nodes, each
-running a log server at its tx port + 2. With the list, a tx node runs a log
-server in process exactly when its address (tx port + 2) is in the list, with
-its index as the log node id; the other entries are standalone log servers
-(`launch_sv`). A list may therefore mix the two, e.g. leaders inside the tx
+boundary. Without `txlog_service_list` the log nodes are the members of every
+cc node group, each running a log server at its tx port + 2: the tx nodes and,
+if the cluster has them, their standbys (`tx_standby_ip_port_list`) and
+voter-only nodes. Standbys therefore raise the default number of log groups;
+they also keep the log available when a cluster with a single tx node loses it.
+With the list, a node runs a log server in process exactly when its address (tx
+port + 2) is in the list, with its index as the log node id; the other entries
+are standalone log servers (`launch_sv`). A list may therefore mix the two, e.g. leaders inside the tx
 processes of one zone and followers on log-only nodes in other zones. A log
 group is an independent braft replication group and therefore an independent
 availability and throughput unit. The in-process service also maintains
@@ -84,7 +87,9 @@ zone, or all of its nodes without one, and group g is led by:
 4. else the candidate that makes the largest number of groups one node leads
    as small as possible, counting steps 2 and 3 (ties to the lower node).
 
-Tx node g is the leader of node group g. Step 2 applies only with
+Tx node g is the preferred leader of node group g: the group's first election
+candidate, which is not always the node whose id is g
+(`DataSubstrate::NodeGroupLogAddresses`). Step 2 applies only with
 `--txlog_route_by_node_group` (below), because only then does group g serve node
 group g. Without step 2 and without zones the start node leads, as it always
 has. Steps 2 and 4 can move a group's leader off its start
