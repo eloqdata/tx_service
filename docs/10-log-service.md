@@ -152,6 +152,16 @@ Those binaries pinned a transaction by choosing a number that maps to log group
 across an upgrade keeps such a number, so finish it before an upgrade that
 switches to the node group rule.
 
+Binaries from before `--txlog_group_count` always compute ceil(N/R) log groups.
+A cluster with more groups cannot be downgraded to them on its existing log
+data, by a rolling or a full restart: the old binaries never replay the extra
+groups, so writes not yet checkpointed are lost. It needs a new, empty log
+service, started after everything in the old log is checkpointed.
+
+If `txlog_service_list` names tx nodes, the old tx nodes start no log server.
+Run `launch_sv` in their place, with the same address and node id, on the tx
+node's log directory.
+
 In a tx node's config file the three layout settings sit under `[cluster]`,
 next to `txlog_service_list` and `txlog_group_replica_num`, under their gflag
 names (`DataSubstrate::ApplyLogGroupLayoutSettings`); a flag set on the command

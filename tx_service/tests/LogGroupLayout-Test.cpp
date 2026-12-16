@@ -755,7 +755,7 @@ TEST_CASE("The agent picks the node group rule when tx nodes lead every group",
         NodeGroupLogAddresses addresses({1, 2, 3});
         txlog::LogAgent agent;
         agent.Init(ips, ports, 0, 3);
-        CHECK(agent.MapsByNodeGroup());
+        CHECK(agent.TEST_MapsByNodeGroup());
         for (uint64_t ng = 0; ng < 3; ++ng)
         {
             CHECK(agent.LogGroupIdOfTx(txn_of(ng)) == ng);
@@ -776,7 +776,7 @@ TEST_CASE("The agent picks the node group rule when tx nodes lead every group",
         NodeGroupLogAddresses addresses({1, 2, 0});
         txlog::LogAgent agent;
         agent.Init(ips, ports, 0, 3);
-        CHECK_FALSE(agent.MapsByNodeGroup());
+        CHECK_FALSE(agent.TEST_MapsByNodeGroup());
         CHECK(agent.LogGroupIdOfTx(txn_of(2)) ==
               agent.LogGroupId(txn_of(2) % 3));
     }
@@ -788,7 +788,7 @@ TEST_CASE("The agent picks the node group rule when tx nodes lead every group",
         txlog::LogAgent agent;
         agent.Init(ips, ports, 0, 3);
         CHECK(agent.LogGroupCount() == 1);
-        CHECK_FALSE(agent.MapsByNodeGroup());
+        CHECK_FALSE(agent.TEST_MapsByNodeGroup());
     }
 
     SECTION("No tx node addresses: the hash rule")
@@ -796,6 +796,6 @@ TEST_CASE("The agent picks the node group rule when tx nodes lead every group",
         FLAGS_txlog_group_count = 3;
         txlog::LogAgent agent;
         agent.Init(ips, ports, 0, 3);
-        CHECK_FALSE(agent.MapsByNodeGroup());
+        CHECK_FALSE(agent.TEST_MapsByNodeGroup());
     }
 }

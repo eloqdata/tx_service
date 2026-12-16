@@ -277,10 +277,10 @@ public:
     uint32_t LogGroupIdOfTx(uint64_t tx_number);
 
     /**
-     * @brief Whether Init() chose the node group rule (see Init()).
+     * @brief Whether Init() chose the node group rule (for tests).
      * @return true for the node group rule, false for the hash rule.
      */
-    bool MapsByNodeGroup()
+    bool TEST_MapsByNodeGroup()
     {
         std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
         return node_group_rule_;
