@@ -158,9 +158,10 @@ Binaries from before `--txlog_group_count` always compute ceil(N/R) log groups.
 A cluster with more groups cannot be downgraded to them on its existing log
 data, by a rolling or a full restart: the old binaries never replay the extra
 groups, so writes not yet checkpointed are lost. It needs a new, empty log
-service, started after everything in the old log is checkpointed. They also
-always use the hash rule, so they must never run next to current binaries that
-route by node group.
+service, started after everything in the old log is checkpointed and, if the
+cluster gate is paused, after it is resumed: only the log keeps a pause, so an
+empty one admits schema operations again. Old binaries also always use the hash
+rule, so they must never run next to current binaries that route by node group.
 
 If `txlog_service_list` names tx nodes, the old tx nodes start no log server.
 Run `launch_sv` in their place, with the same address and node id, on the tx

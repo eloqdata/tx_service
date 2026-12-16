@@ -90,8 +90,12 @@ set(CATCH_MAIN_TESTS
     RcuReclaim-Test
     LogGroupLayout-Test
     LogGroupLayoutConfig-Test
-    LogBootstrap-Test
 )
+
+# Bootstrap's temporary log service is the built-in one.
+if(WITH_LOG_SERVICE)
+    list(APPEND CATCH_MAIN_TESTS LogBootstrap-Test)
+endif()
 
 if(WITH_DATA_STORE STREQUAL "ELOQDSS_ROCKSDB" OR
    WITH_DATA_STORE STREQUAL "ELOQDSS_ROCKSDB_CLOUD_S3" OR
