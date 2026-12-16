@@ -177,9 +177,12 @@ new, empty log service:
 2. If the cluster gate is paused, resume it. Only the log keeps a pause, so an
    empty log would drop it silently.
 3. Checkpoint everything in the log.
-4. Stop the whole cluster and remove the log service's data on every log node,
+4. Let every change data capture consumer read to the end of the log, or plan to
+   initialize it again from a full copy: the changes kept for consumers
+   (`--txlog_cdc_retention_seconds`) go with the log, checkpointed or not.
+5. Stop the whole cluster and remove the log service's data on every log node,
    and its objects in cloud storage.
-5. Start the cluster with the new settings or the old binaries.
+6. Start the cluster with the new settings or the old binaries.
 
 This procedure has not been tested.
 
