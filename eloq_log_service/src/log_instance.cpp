@@ -21,6 +21,7 @@
 #include "log_service.h"
 #include "log_service_metrics.h"
 #include "log_util.h"
+#include "tx_number.h"
 
 // on_apply's batch points into the WriteLogRequests of requests it keeps in a
 // std::vector that may grow (kParsedLogRequestReserve). That is safe only if
@@ -919,8 +920,7 @@ LogInstance::ExecuteResult LogInstance::execute(const LogRequest *request,
         // Match tx_term with the latest term in log service, reject the
         // WriteLogRequest from stale ccng leader as the locks it holds
         // might have been recovered.
-        uint32_t high_half = req.txn_number() >> 32L;
-        uint32_t ng_id = high_half >> 10;
+        uint32_t ng_id = txservice::TxNumberNodeGroup(req.txn_number());
         int64_t state_term = log_state_->GetNgLeaderTerm(ng_id);
 
         if (state_term != req.tx_term())
@@ -1399,7 +1399,11 @@ LogInstance::ExecuteResult LogInstance::execute(const LogRequest *request,
         const PostSnapshotRequest &req = request->post_snapshot_request();
         const ::google::protobuf::uint64 &last_applied_tx_number =
             req.last_applied_tx_num();
-        log_state_->PurgeLogItemsFromMemState(last_applied_tx_number);
+        // Only a cloud log state proposes these entries.
+        if (cloud_log_state_ != nullptr)
+        {
+            cloud_log_state_->PurgeLogItemsFromMemState(last_applied_tx_number);
+        }
 
         if (response)
         {
@@ -1610,14 +1614,12 @@ void LogInstance::on_snapshot_save(braft::SnapshotWriter *writer,
     sc->log_instance_ref = this;
     log_state_->BeginSnapshot();
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-    if (term_if_is_lg_leader_.load(std::memory_order_acquire) >= 0)
+    if (cloud_log_state_ != nullptr &&
+        term_if_is_lg_leader_.load(std::memory_order_acquire) >= 0)
     {
-        LogStateRocksDBCloudImpl *log_state_rocksdb_cloud_ref =
-            static_cast<LogStateRocksDBCloudImpl *>(sc->log_state_ref);
-        sc->dbc_flush = log_state_rocksdb_cloud_ref->GetDBCloudContainer();
+        sc->dbc_flush = cloud_log_state_->GetDBCloudContainer();
         sc->leader_term = term_if_is_lg_leader_.load(std::memory_order_acquire);
-        sc->last_tx_num =
-            log_state_rocksdb_cloud_ref->GetSnapshotLastAppliedTx();
+        sc->last_tx_num = cloud_log_state_->GetSnapshotLastAppliedTx();
     }
     else
     {
@@ -1693,8 +1695,9 @@ void *LogInstance::save_snapshot(void *arg)
     }
 
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
+    // Null for an in-memory log state, whose snapshot has leader term -1.
     LogStateRocksDBCloudImpl *log_state_rocksdb_cloud_ref =
-        static_cast<LogStateRocksDBCloudImpl *>(sc->log_state_ref);
+        sc->log_instance_ref->cloud_log_state_;
     int64_t snapshot_leader_term = sc->leader_term;
     uint64_t snapshot_last_tx_num = sc->last_tx_num;
 
@@ -1833,10 +1836,15 @@ void LogInstance::on_leader_stop(const butil::Status &status)
     log_replay_workers_.clear();
 
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
+    if (cloud_log_state_ == nullptr)
+    {
+        return;
+    }
     // Take this term's DB out of service: from now on log items go to the
     // in-memory state, as on any non-leader.
-    std::shared_ptr<DBCloudContainer> dbc = log_state_->GetDBCloudContainer();
-    log_state_->StopRocksDB();
+    std::shared_ptr<DBCloudContainer> dbc =
+        cloud_log_state_->GetDBCloudContainer();
+    cloud_log_state_->StopRocksDB();
     // The refill does not touch the replay workers; don't block replay
     // requests on its flush.
     lk.unlock();
@@ -1852,8 +1860,7 @@ void LogInstance::on_leader_stop(const butil::Status &status)
 void LogInstance::RefillInMemStateAfterStepDown(
     std::shared_ptr<DBCloudContainer> dbc)
 {
-    LogStateRocksDBCloudImpl *log_state_rocksdb_cloud =
-        static_cast<LogStateRocksDBCloudImpl *>(log_state_.get());
+    LogStateRocksDBCloudImpl *log_state_rocksdb_cloud = cloud_log_state_;
 
     LOG(INFO) << "Log node " << ip_ << ":" << port_
               << " refill in_mem_state from rocksdb cloud";

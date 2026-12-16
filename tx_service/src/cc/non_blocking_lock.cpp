@@ -32,6 +32,7 @@
 #include "cc/cc_shard.h"
 #include "error_messages.h"
 #include "remote_cc_request.h"
+#include "tx_number.h"
 
 namespace txservice
 {
@@ -306,7 +307,7 @@ bool NonBlockingLock::ReleaseReadLockFast(CcShard *ccs, TxNumber tx_number)
     // write lock who is the head of the blocking queue, or a no lock pk read
     // directed from a sk scan.
 #ifndef NDEBUG
-    ccs->DeleteLockHoldingTx(tx_number, nullptr, (tx_number >> 32L) >> 10);
+    ccs->DeleteLockHoldingTx(tx_number, nullptr, TxNumberNodeGroup(tx_number));
 #endif
     TryPopBlockingQueue(ccs);
     return true;

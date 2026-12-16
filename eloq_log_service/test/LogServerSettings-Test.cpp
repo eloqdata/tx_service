@@ -120,7 +120,7 @@ TEST_CASE("The node list gives every node's address", "[log-server-settings]")
     std::vector<std::string> ips;
     std::vector<uint16_t> ports;
     CHECK(
-        txlog::ParseLogNodeList("10.0.0.1:9000,10.0.0.2:9001", 1, &ips, &ports)
+        txlog::ParseLogNodeList("10.0.0.1:9000, 10.0.0.2:9001", 1, &ips, &ports)
             .empty());
     CHECK(ips == std::vector<std::string>{"10.0.0.1", "10.0.0.2"});
     CHECK(ports == std::vector<uint16_t>{9000, 9001});

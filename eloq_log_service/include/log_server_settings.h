@@ -46,6 +46,7 @@
 #include <vector>
 
 #include "INIReader.h"
+#include "log_util.h"
 #include "log_utils.h"
 
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
@@ -297,27 +298,19 @@ inline std::string ParseLogNodeList(const std::string &conf,
                                     std::vector<std::string> *ips,
                                     std::vector<uint16_t> *ports)
 {
-    ips->clear();
-    ports->clear();
-    const std::vector<std::string> ip_port_list = split(conf, ",");
-    if (node_id < 0 || static_cast<size_t>(node_id) >= ip_port_list.size())
+    const std::string list_err = LogUtil::ParseLogNodes(conf, ips, ports);
+    if (!list_err.empty())
+    {
+        return "Invalid configuration: expecting ip:port,ip:port,... in "
+               "conf: " +
+               list_err;
+    }
+    if (node_id < 0 || static_cast<size_t>(node_id) >= ips->size())
     {
         return "Invalid configuration: `node_id` must be less than node size, "
                "node id = " +
                std::to_string(node_id) +
-               ", node size = " + std::to_string(ip_port_list.size());
-    }
-    for (const std::string &ip_port : ip_port_list)
-    {
-        const size_t colon = ip_port.find(':');
-        if (colon == std::string::npos)
-        {
-            return "Invalid configuration: expecting ip:port,ip:port,... in "
-                   "conf";
-        }
-        ips->push_back(ip_port.substr(0, colon));
-        ports->push_back(
-            static_cast<uint16_t>(std::stoi(ip_port.substr(colon + 1))));
+               ", node size = " + std::to_string(ips->size());
     }
     return "";
 }

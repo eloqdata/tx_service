@@ -422,13 +422,15 @@ public:
                            ScanDirection direction,
                            std::unique_ptr<CcScanner> scanner) = 0;
 
-    /// <summary>
-    /// Starts a new tx and returns the tx ID.
-    /// </summary>
-    /// <param name="entry"></param>
-    /// <param name="local_time"></param>
-    /// <param name="max_txn_execution_time_ms"></param>
-    /// <param name=""></param>
+    /**
+     * @brief Starts a new tx and returns the tx ID.
+     *
+     * @param[out] hres Receives the tx ID, start timestamp and term.
+     * @param iso_level The transaction's isolation level.
+     * @param tx_ng_id The coordinator's node group.
+     * @param log_group_id UINT32_MAX to let the log agent's rule pick the log
+     * group; 0 to pin the transaction to log group 0 (InitTxRequest).
+     */
     virtual void NewTxn(CcHandlerResult<InitTxResult> &hres,
                         IsolationLevel iso_level,
                         NodeGroupId tx_ng_id,

@@ -39,6 +39,7 @@
 #include "sharder.h"
 #include "tx_command.h"
 #include "tx_key.h"
+#include "tx_number.h"
 #include "tx_operation.h"
 #include "tx_operation_result.h"
 #include "tx_request.h"
@@ -219,7 +220,7 @@ uint64_t TransactionExecution::CommitTs() const
 
 uint32_t TransactionExecution::TxCcNodeId() const
 {
-    return (tx_number_.load(std::memory_order_relaxed) >> 32L) >> 10;
+    return TxNumberNodeGroup(tx_number_.load(std::memory_order_relaxed));
 }
 
 TxnStatus TransactionExecution::TxStatus() const

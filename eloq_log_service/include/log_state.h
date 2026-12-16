@@ -19,6 +19,7 @@
 
 #include "cdc_scan.h"
 #include "log.pb.h"
+#include "tx_number.h"
 
 namespace txlog
 {
@@ -564,7 +565,8 @@ public:
 
             if (cluster_scale_op_msg.stage() == match_cluster_scale_stage)
             {
-                uint32_t migration_tx_ng_id = (tx_num >> 32L) >> 10L;
+                uint32_t migration_tx_ng_id =
+                    txservice::TxNumberNodeGroup(tx_num);
 
                 if (log_stage == DataMigrateTxLogMessage_Stage::
                                      DataMigrateTxLogMessage_Stage_Prepare)

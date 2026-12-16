@@ -171,13 +171,21 @@ public:
 
     virtual uint32_t LogGroupReplicaNum() = 0;
 
+    /**
+     * @brief The log group a transaction writes its log to.
+     *
+     * A pure function of the transaction number, identical on every node:
+     * orphan lock recovery asks this group whether the transaction
+     * committed, and a group without its record answers that it did not. A
+     * number pinned to log group 0 (bit 63, tx_number.h) maps to log group 0.
+     * @param tx_number The transaction number.
+     * @return The log group id.
+     */
     virtual uint32_t GetLogGroupId(uint64_t tx_number) = 0;
 
     /**
-     * @brief Id of the log group at an index.
-     *
-     * GetLogGroupId() sends a transaction to the group at index
-     * tx_number % LogGroupCount(); this names that group.
+     * @brief Id of the log group at an index, for walking all groups (e.g.
+     * per-group metrics).
      * @param log_group_idx index in [0, LogGroupCount())
      * @return the log group's id; the index itself unless log group ids are
      * offset (EloqLogAgent)

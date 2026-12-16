@@ -1,8 +1,22 @@
+#include <stdlib.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <memory>
 #include <string>
+#include <system_error>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 #include "INIReader.h"
 #include "data_substrate.h"
 #include "log_server.h"
+#include "log_util.h"
 #include "log_utils.h"
 #include "sharder.h"
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
@@ -128,6 +142,91 @@ DEFINE_uint64(txlog_cdc_retention_seconds,
               "window. Set it above the worst-case CDC consumer lag. 0 keeps "
               "no window, so every checkpointed record may be purged.");
 
+std::vector<std::pair<std::string, uint16_t>>
+DataSubstrate::NodeGroupLogAddresses(
+    const std::unordered_map<uint32_t, std::vector<txservice::NodeConfig>>
+        &ng_configs)
+{
+    std::vector<std::pair<std::string, uint16_t>> addresses;
+    for (const auto &[ng_id, members] : ng_configs)
+    {
+        if (ng_id >= addresses.size())
+        {
+            addresses.resize(ng_id + 1);
+        }
+        // Not the member whose node id is ng_id: standbys take node ids
+        // without adding a node group, so a tx node added later gets a larger
+        // node id than its node group's, and that id can be a standby's.
+        const auto leader = std::find_if(members.begin(),
+                                         members.end(),
+                                         [](const txservice::NodeConfig &member)
+                                         { return member.is_candidate_; });
+        if (leader != members.end())
+        {
+            addresses.at(ng_id) = {leader->host_name_,
+                                   static_cast<uint16_t>(leader->port_ + 2)};
+        }
+    }
+    return addresses;
+}
+
+#if defined(WITH_LOG_SERVICE)
+bool DataSubstrate::StartBootstrapLogService(const std::string &data_root)
+{
+    const std::string &ip = network_config_.local_ip;
+    const uint16_t port = network_config_.local_port + 2;
+    log_service_config_.txlog_ips.assign(1, ip);
+    log_service_config_.txlog_ports.assign(1, port);
+    log_service_config_.txlog_group_replica_num = 1;
+    // The log agent, too, computes the log groups from the settings.
+    ResetLogGroupLayoutSettings();
+
+    // A new directory for every attempt: an existing one may hold other data,
+    // which RemoveBootstrapLogData() would remove, or the raft state of an
+    // interrupted attempt, whose peer may have had another address.
+    std::error_code ec;
+    std::filesystem::create_directories(data_root, ec);
+    std::string log_dir = data_root + "/bootstrap_log_service.XXXXXX";
+    if (mkdtemp(log_dir.data()) == nullptr)
+    {
+        LOG(ERROR) << "Failed to create a directory for the log service of "
+                      "bootstrap in "
+                   << data_root << ": " << strerror(errno);
+        return false;
+    }
+    bootstrap_log_dir_ = log_dir;
+    log_server_ =
+        std::make_unique<::txlog::LogServer>(ip, port, "local://" + log_dir);
+    LOG(INFO) << "Bootstrap runs its own log service on port " << port
+              << ", in " << log_dir;
+    if (log_server_->Start() != 0)
+    {
+        LOG(ERROR) << "Failed to start the log service of bootstrap.";
+        log_server_ = nullptr;
+        RemoveBootstrapLogData();
+        return false;
+    }
+    return true;
+}
+
+void DataSubstrate::RemoveBootstrapLogData()
+{
+    if (bootstrap_log_dir_.empty())
+    {
+        return;
+    }
+    LOG(INFO) << "Removing the log data of bootstrap: " << bootstrap_log_dir_;
+    std::error_code ec;
+    std::filesystem::remove_all(bootstrap_log_dir_, ec);
+    if (ec)
+    {
+        LOG(ERROR) << "Failed to remove " << bootstrap_log_dir_ << ": "
+                   << ec.message();
+    }
+    bootstrap_log_dir_.clear();
+}
+#endif
+
 bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
 {
     std::string txlog_service =
@@ -146,79 +245,93 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
         !CheckCommandLineFlagIsDefault("log_service_data_path")
             ? FLAGS_log_service_data_path
             : config_reader.GetString("local", "log_service_data_path", "");
-    std::string log_path("local://");
-    if (log_service_data_path.empty())
-    {
-        log_path.append(core_config_.data_path);
-    }
-    else
-    {
-        log_path.append(log_service_data_path);
-    }
-    log_path.append("/log_service");
-    // parse standalone txlog_service_list
-    bool is_standalone_txlog_service = false;
+    const std::string &log_data_root = log_service_data_path.empty()
+                                           ? core_config_.data_path
+                                           : log_service_data_path;
+    const std::string log_path = "local://" + log_data_root + "/log_service";
     log_service_config_.txlog_group_replica_num = txlog_group_replica_num;
     std::vector<std::string> &txlog_ips = log_service_config_.txlog_ips;
     std::vector<uint16_t> &txlog_ports = log_service_config_.txlog_ports;
     // Built anew on every attempt: a Start() retried after a refused one
     // must not append the endpoints a second time.
-    txlog_ips.clear();
-    txlog_ports.clear();
-    if (!txlog_service.empty())
+    const std::string list_err = ::txlog::LogUtil::ParseLogNodes(
+        txlog_service, &txlog_ips, &txlog_ports);
+    if (!list_err.empty())
     {
-        is_standalone_txlog_service = true;
-        std::string token;
-        std::istringstream txlog_ip_port_list_stream(txlog_service);
-        while (std::getline(txlog_ip_port_list_stream, token, ','))
-        {
-            size_t c_idx = token.find_first_of(':');
-            if (c_idx != std::string::npos)
-            {
-                txlog_ips.emplace_back(token.substr(0, c_idx));
-                uint16_t pt = std::stoi(token.substr(c_idx + 1));
-                txlog_ports.emplace_back(pt);
-            }
-        }
+        LOG(ERROR) << "Invalid txlog_service_list \"" << txlog_service
+                   << "\": " << list_err;
+        return false;
     }
 #if defined(WITH_LOG_SERVICE)
-    else
     {
+        // A node runs a log server in its own process when its log address
+        // (tx port + 2) is a log node: always when the log node list is
+        // derived from the cc node groups' members, standbys included (no
+        // txlog_service_list), and otherwise when the list names it. Its log
+        // node id is its index in the list.
         uint32_t txlog_node_id = 0;
-        uint32_t next_txlog_node_id = 0;
+        bool host_log_server = false;
         uint16_t log_server_port = network_config_.local_port + 2;
-        std::unordered_set<uint32_t> tx_node_ids;
-        for (uint32_t ng = 0; ng < network_config_.ng_configs.size(); ng++)
+        if (txlog_ips.empty())
         {
-            for (uint32_t nidx = 0;
-                 nidx < network_config_.ng_configs[ng].size();
-                 nidx++)
+            uint32_t next_txlog_node_id = 0;
+            std::unordered_set<uint32_t> tx_node_ids;
+            size_t visited_ngs = 0;
+            for (uint32_t ng = 0;
+                 visited_ngs < network_config_.ng_configs.size();
+                 ng++)
             {
-                if (tx_node_ids.count(
-                        network_config_.ng_configs[ng][nidx].node_id_) == 0)
+                const auto ng_it = network_config_.ng_configs.find(ng);
+                if (ng_it == network_config_.ng_configs.end())
                 {
-                    tx_node_ids.insert(
-                        network_config_.ng_configs[ng][nidx].node_id_);
-                    if (network_config_.ng_configs[ng][nidx].port_ ==
-                            network_config_.local_port &&
-                        network_config_.ng_configs[ng][nidx].host_name_ ==
-                            network_config_.local_ip)
+                    continue;  // removing a node group leaves a gap in the ids
+                }
+                ++visited_ngs;
+                for (const txservice::NodeConfig &member : ng_it->second)
+                {
+                    if (tx_node_ids.count(member.node_id_) == 0)
                     {
-                        // is local node, set txlog_node_id
-                        txlog_node_id = next_txlog_node_id;
+                        tx_node_ids.insert(member.node_id_);
+                        if (member.port_ == network_config_.local_port &&
+                            member.host_name_ == network_config_.local_ip)
+                        {
+                            // is local node, set txlog_node_id
+                            txlog_node_id = next_txlog_node_id;
+                        }
+                        next_txlog_node_id++;
+                        txlog_ports.emplace_back(member.port_ + 2);
+                        txlog_ips.emplace_back(member.host_name_);
                     }
-                    next_txlog_node_id++;
-                    txlog_ports.emplace_back(
-                        network_config_.ng_configs[ng][nidx].port_ + 2);
-                    txlog_ips.emplace_back(
-                        network_config_.ng_configs[ng][nidx].host_name_);
+                }
+            }
+            host_log_server = true;
+        }
+        else
+        {
+            for (uint32_t idx = 0; idx < txlog_ips.size(); ++idx)
+            {
+                if (txlog_ips[idx] == network_config_.local_ip &&
+                    txlog_ports[idx] == log_server_port)
+                {
+                    txlog_node_id = idx;
+                    host_log_server = true;
+                    break;
                 }
             }
         }
 
-        // Init local txlog service if it is not standalone txlog service
+        if (core_config_.bootstrap && host_log_server)
+        {
+            return StartBootstrapLogService(log_data_root);
+        }
+
+        // The log group layout uses them for the leader zone and, when
+        // transactions are routed by node group, for the leaders.
+        ::txlog::LogUtil::SetNodeGroupLogAddresses(
+            NodeGroupLogAddresses(network_config_.ng_configs));
+
         // Init before store handler so they can init in parallel
-        if (!is_standalone_txlog_service)
+        if (host_log_server)
         {
             if (txlog_ips.empty() || txlog_ports.empty())
             {
@@ -546,56 +659,30 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
                           "txlog_rocksdb_cloud_archive_move_interval_seconds",
                           FLAGS_txlog_rocksdb_cloud_archive_move_interval_seconds);
 
-            if (core_config_.bootstrap)
-            {
-                log_server_ = std::make_unique<::txlog::LogServer>(
-                    txlog_node_id,
-                    log_server_port,
-                    txlog_ips,
-                    txlog_ports,
-                    log_path,
-                    0,
-                    txlog_group_replica_num,
+            log_server_ = std::make_unique<::txlog::LogServer>(
+                txlog_node_id,
+                log_server_port,
+                txlog_ips,
+                txlog_ports,
+                log_path,
+                0,
+                txlog_group_replica_num,
 #ifdef WITH_CLOUD_AZ_INFO
-                    FLAGS_txlog_rocksdb_cloud_prefer_zone,
-                    FLAGS_txlog_rocksdb_cloud_current_zone,
+                FLAGS_txlog_rocksdb_cloud_prefer_zone,
+                FLAGS_txlog_rocksdb_cloud_current_zone,
 #endif
-                    txlog_rocksdb_storage_path,
-                    txlog_rocksdb_scan_threads,
-                    txlog_rocksdb_cloud_config,
-                    FLAGS_txlog_in_mem_data_log_queue_size_high_watermark,
-                    txlog_rocksdb_max_write_buffer_number,
-                    txlog_rocksdb_max_background_jobs,
-                    txlog_rocksdb_target_file_size_base_val,
-                    logserver_snapshot_interval);
-            }
-            else
-            {
-                log_server_ = std::make_unique<::txlog::LogServer>(
-                    txlog_node_id,
-                    log_server_port,
-                    txlog_ips,
-                    txlog_ports,
-                    log_path,
-                    0,
-                    txlog_group_replica_num,
-#ifdef WITH_CLOUD_AZ_INFO
-                    FLAGS_txlog_rocksdb_cloud_prefer_zone,
-                    FLAGS_txlog_rocksdb_cloud_current_zone,
-#endif
-                    txlog_rocksdb_storage_path,
-                    txlog_rocksdb_scan_threads,
-                    txlog_rocksdb_cloud_config,
-                    FLAGS_txlog_in_mem_data_log_queue_size_high_watermark,
-                    txlog_rocksdb_max_write_buffer_number,
-                    txlog_rocksdb_max_background_jobs,
-                    txlog_rocksdb_target_file_size_base_val,
-                    logserver_snapshot_interval,
-                    enable_txlog_request_checkpoint,
-                    check_replay_log_size_interval_sec,
-                    notify_checkpointer_threshold_size_val,
-                    txlog_cdc_retention_seconds);
-            }
+                txlog_rocksdb_storage_path,
+                txlog_rocksdb_scan_threads,
+                txlog_rocksdb_cloud_config,
+                FLAGS_txlog_in_mem_data_log_queue_size_high_watermark,
+                txlog_rocksdb_max_write_buffer_number,
+                txlog_rocksdb_max_background_jobs,
+                txlog_rocksdb_target_file_size_base_val,
+                logserver_snapshot_interval,
+                enable_txlog_request_checkpoint,
+                check_replay_log_size_interval_sec,
+                notify_checkpointer_threshold_size_val,
+                txlog_cdc_retention_seconds);
 #else
             size_t txlog_rocksdb_sst_files_size_limit_val =
                 !CheckCommandLineFlagIsDefault(
@@ -608,46 +695,25 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
                           FLAGS_txlog_rocksdb_sst_files_size_limit));
 
             // Start internal logserver.
-            if (core_config_.bootstrap)
-            {
-                log_server_ = std::make_unique<::txlog::LogServer>(
-                    txlog_node_id,
-                    log_server_port,
-                    txlog_ips,
-                    txlog_ports,
-                    log_path,
-                    0,
-                    txlog_group_replica_num,
-                    txlog_rocksdb_storage_path,
-                    txlog_rocksdb_scan_threads,
-                    txlog_rocksdb_sst_files_size_limit_val,
-                    txlog_rocksdb_max_write_buffer_number,
-                    txlog_rocksdb_max_background_jobs,
-                    txlog_rocksdb_target_file_size_base_val,
-                    logserver_snapshot_interval);
-            }
-            else
-            {
-                log_server_ = std::make_unique<::txlog::LogServer>(
-                    txlog_node_id,
-                    log_server_port,
-                    txlog_ips,
-                    txlog_ports,
-                    log_path,
-                    0,
-                    txlog_group_replica_num,
-                    txlog_rocksdb_storage_path,
-                    txlog_rocksdb_scan_threads,
-                    txlog_rocksdb_sst_files_size_limit_val,
-                    txlog_rocksdb_max_write_buffer_number,
-                    txlog_rocksdb_max_background_jobs,
-                    txlog_rocksdb_target_file_size_base_val,
-                    logserver_snapshot_interval,
-                    enable_txlog_request_checkpoint,
-                    check_replay_log_size_interval_sec,
-                    notify_checkpointer_threshold_size_val,
-                    txlog_cdc_retention_seconds);
-            }
+            log_server_ = std::make_unique<::txlog::LogServer>(
+                txlog_node_id,
+                log_server_port,
+                txlog_ips,
+                txlog_ports,
+                log_path,
+                0,
+                txlog_group_replica_num,
+                txlog_rocksdb_storage_path,
+                txlog_rocksdb_scan_threads,
+                txlog_rocksdb_sst_files_size_limit_val,
+                txlog_rocksdb_max_write_buffer_number,
+                txlog_rocksdb_max_background_jobs,
+                txlog_rocksdb_target_file_size_base_val,
+                logserver_snapshot_interval,
+                enable_txlog_request_checkpoint,
+                check_replay_log_size_interval_sec,
+                notify_checkpointer_threshold_size_val,
+                txlog_cdc_retention_seconds);
 #endif
 #endif
             DLOG(INFO) << "Log server started, node_id: " << txlog_node_id

@@ -159,8 +159,7 @@ public:
 
     uint32_t GetLogGroupId(uint64_t tx_number) override
     {
-        uint32_t log_group_idx = tx_number % log_agent_.LogGroupCount();
-        return log_agent_.LogGroupId(log_group_idx);
+        return log_agent_.LogGroupIdOfTx(tx_number);
     }
 
     uint32_t LogGroupIdAt(uint32_t log_group_idx) override

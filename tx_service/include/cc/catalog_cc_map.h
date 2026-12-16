@@ -46,6 +46,7 @@
 #include "sharder.h"
 #include "template_cc_map.h"
 #include "tx_command.h"
+#include "tx_number.h"
 #include "tx_operation.h"
 #include "tx_record.h"
 #include "type.h"
@@ -823,7 +824,7 @@ public:
             //   lock. The coordinator's write lock request, lost with the old
             //   leader, fails its liveness check (NG_TERM_CHANGED) and is sent
             //   again; granted here, it drains the DML admitted meanwhile.
-            const uint32_t tx_node_id = (req.Txn() >> 32L) >> 10;
+            const uint32_t tx_node_id = TxNumberNodeGroup(req.Txn());
             const bool is_coordinator =
                 tx_node_id == req.NodeGroupId() &&
                 Sharder::Instance().CandidateLeaderTerm(tx_node_id) >= 0;
@@ -851,7 +852,7 @@ public:
             // coordinates is in flight, whose catalog read lock excludes that
             // write lock (as for PrepareSchema above). Before the last record
             // the build still runs under intents, so an intent.
-            const uint32_t tx_node_id = (req.Txn() >> 32L) >> 10;
+            const uint32_t tx_node_id = TxNumberNodeGroup(req.Txn());
             const bool is_coordinator =
                 tx_node_id == req.NodeGroupId() &&
                 Sharder::Instance().CandidateLeaderTerm(tx_node_id) >= 0;
@@ -887,7 +888,7 @@ public:
             // recovered op. A participant installs the committed schema with
             // no lock, and the op's later post writes, finding no lock of
             // theirs, finish at once (Execute(PostWriteAllCc&)).
-            const uint32_t tx_node_id = (req.Txn() >> 32L) >> 10;
+            const uint32_t tx_node_id = TxNumberNodeGroup(req.Txn());
             if (tx_node_id == req.NodeGroupId() &&
                 Sharder::Instance().CandidateLeaderTerm(tx_node_id) >= 0)
             {
@@ -1006,7 +1007,7 @@ public:
         }
         else
         {
-            uint32_t tx_node_id = (req.Txn() >> 32L) >> 10;
+            uint32_t tx_node_id = TxNumberNodeGroup(req.Txn());
             bool is_coordinator = tx_node_id == req.NodeGroupId();
             int64_t tx_candidate_term =
                 Sharder::Instance().CandidateLeaderTerm(tx_node_id);

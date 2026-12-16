@@ -24,9 +24,10 @@
 #include <gflags/gflags.h>
 #include <sys/sysinfo.h>
 
-#include <filesystem>
+#include <cassert>
 #include <iostream>
 #include <mutex>
+#include <string>
 
 #include "INIReader.h"
 // clang-format off
@@ -126,6 +127,63 @@ DataSubstrate &DataSubstrate::Instance()
     return instance_;
 }
 
+namespace
+{
+/**
+ * @brief The log group layout settings, read from [cluster] under their gflag
+ * names: they decide the log groups, so every node must give the same values.
+ */
+constexpr const char *kLogGroupLayoutSettings[] = {"txlog_group_count",
+                                                   "txlog_route_by_node_group",
+                                                   "txlog_node_zones",
+                                                   "txlog_leader_zone"};
+}  // namespace
+
+bool DataSubstrate::ApplyLogGroupLayoutSettings(const INIReader &config_reader)
+{
+    for (const char *name : kLogGroupLayoutSettings)
+    {
+        if (!config_reader.HasValue("cluster", name))
+        {
+            continue;
+        }
+        GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+        const bool defined =
+            GFLAGS_NAMESPACE::GetCommandLineFlagInfo(name, &info);
+        assert(defined);  // log_agent.cpp defines them
+        (void) defined;
+        if (!info.is_default)
+        {
+            LOG(INFO) << "[cluster] " << name
+                      << ": keeping the command-line value "
+                      << info.current_value;
+            continue;
+        }
+        const std::string value = config_reader.GetString("cluster", name, "");
+        if (GFLAGS_NAMESPACE::SetCommandLineOption(name, value.c_str()).empty())
+        {
+            LOG(ERROR) << "[cluster] " << name << ": invalid value \"" << value
+                       << "\"";
+            return false;
+        }
+        LOG(INFO) << "[cluster] " << name << " = " << value;
+    }
+    return true;
+}
+
+void DataSubstrate::ResetLogGroupLayoutSettings()
+{
+    for (const char *name : kLogGroupLayoutSettings)
+    {
+        GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+        if (GFLAGS_NAMESPACE::GetCommandLineFlagInfo(name, &info))
+        {
+            GFLAGS_NAMESPACE::SetCommandLineOption(name,
+                                                   info.default_value.c_str());
+        }
+    }
+}
+
 bool DataSubstrate::Init(const std::string &config_file_path)
 {
     std::lock_guard<std::mutex> lock(instance_mutex_);
@@ -145,6 +203,14 @@ bool DataSubstrate::Init(const std::string &config_file_path)
     if (!config_file_path.empty() && config_file_reader.ParseError() != 0)
     {
         LOG(ERROR) << "Failed to parse config file: " << config_file_path;
+        instance.init_state_ = InitState::NotInitialized;
+        return false;
+    }
+
+    // The log group layout settings are read through their gflags (by the
+    // log service and the log agent alike), so apply them first.
+    if (!ApplyLogGroupLayoutSettings(config_file_reader))
+    {
         instance.init_state_ = InitState::NotInitialized;
         return false;
     }
@@ -313,39 +379,8 @@ void DataSubstrate::Shutdown()
     if (log_server_ != nullptr)
     {
         LOG(INFO) << "Shutting down the internal logservice.";
-        std::string storage_path = log_server_->GetStoragePath();
-#if defined(LOG_STATE_TYPE_RKDB_ALL)
-        std::string rocksdb_storage_path = log_server_->GetRocksDBStoragePath();
-#endif
         log_server_ = nullptr;
-        if (core_config_.bootstrap)
-        {
-            std::error_code ec;
-#if defined(LOG_STATE_TYPE_RKDB_ALL)
-            // Remove rocksdb storage path for bootstrap mode
-            LOG(INFO) << "Removing rocksdb storage path after bootstrap: "
-                      << rocksdb_storage_path;
-            std::filesystem::remove_all(rocksdb_storage_path, ec);
-            if (ec)
-            {
-                LOG(ERROR) << "Failed to remove rocksdb storage path: "
-                           << ec.message();
-            }
-#endif
-            // Remove log storage path for bootstrap mode
-            LOG(INFO) << "Removing log storage path after bootstrap: "
-                      << storage_path;
-            if (storage_path.find("local://") == 0)
-            {
-                storage_path = storage_path.substr(8);
-            }
-            std::filesystem::remove_all(storage_path, ec);
-            if (ec)
-            {
-                LOG(ERROR) << "Failed to remove log storage path: "
-                           << ec.message();
-            }
-        }
+        RemoveBootstrapLogData();
         LOG(INFO) << "Internal logservice shut down.";
     }
 #endif

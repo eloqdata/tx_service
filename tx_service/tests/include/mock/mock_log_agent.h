@@ -102,7 +102,7 @@ public:
 
     uint32_t GetLogGroupId(uint64_t tx_number) override
     {
-        return tx_number % log_agent_.LogGroupCount();
+        return log_agent_.LogGroupIdOfTx(tx_number);
     }
 
     void RefreshLeader(uint32_t log_group_id) override

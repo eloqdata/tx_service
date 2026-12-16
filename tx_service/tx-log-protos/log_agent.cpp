@@ -41,6 +41,7 @@
 
 #include "log.pb.h"
 #include "log_util.h"
+#include "tx_number.h"
 
 DEFINE_bool(
     txlog_bundle_data_logs,
@@ -75,6 +76,85 @@ DEFINE_int32(txlog_bundle_max_bytes,
              4 << 20,
              "Most bytes of data logs in one WriteLogBundle RPC, unless a "
              "single log is larger.");
+
+/**
+ * @brief Number of log groups (see ComputeLogGroupLayout).
+ *
+ * This and the three flags below are read by
+ * LogUtil::GenerateLogRaftGroupConfig, the one place where both the log agent
+ * (tx side) and the log service derive the log groups from the node list, so
+ * a process can never disagree with itself. They are defined here because
+ * log_agent.cpp is linked into every binary that hosts either side
+ * (data_substrate, whose built-in log server also reads them, and launch_sv).
+ * Every process of a cluster must set the same values when the cluster is
+ * created: they decide how many groups exist, which nodes replicate each,
+ * which node leads it and which group a transaction logs to.
+ */
+DEFINE_uint32(
+    txlog_group_count,
+    0,
+    "Number of log groups, at most the log node count. A smaller value than "
+    "ceil(nodes / replicas), including 0 (the default), means "
+    "ceil(nodes / replicas), so that every node replicates a group: group g "
+    "is then the replica-count nodes from node g * replicas, the layout "
+    "clusters have always had. Above it, group g starts at node "
+    "floor(g * nodes / count), spreading the groups evenly; count = nodes "
+    "starts a group on every node, so each node leads one group and follows "
+    "replicas-1 others. Set it identically on every log and tx node, and only "
+    "when the cluster is created.");
+
+/**
+ * @brief Whether a transaction's log group follows its node group.
+ *
+ * Read by LogAgent::Init (the rule of LogAgent::LogGroupIdOfTx) and by
+ * LogUtil::GenerateLogRaftGroupConfig (log group g is then led by tx node g).
+ * An explicit setting on purpose: a rule derived from the number of node
+ * groups would differ between the running nodes and a node added later.
+ *
+ * @warning A restart, even of the whole cluster, cannot change it safely:
+ * recovery would resume unfinished operations in another log group than the
+ * one that holds them (docs/10-log-service.md).
+ */
+DEFINE_bool(
+    txlog_route_by_node_group,
+    false,
+    "Which log group a transaction writes to: the one numbered like its "
+    "coordinator's node group (modulo the log group count) if true, the one "
+    "at transaction number % log group count if false. True suits tx nodes "
+    "that run the log servers themselves, with one log group per tx node: a "
+    "tx node's log server then leads the log group its transactions write "
+    "to, if it replicates that group. Set it identically on every tx node, "
+    "and only when the cluster is created: changing it later, even with a "
+    "full-cluster restart, needs a new log service "
+    "(docs/10-log-service.md).");
+
+/**
+ * @brief Each log node's availability zone, for --txlog_leader_zone.
+ */
+DEFINE_string(txlog_node_zones,
+              "",
+              "Availability zone of each log node: a comma-separated list in "
+              "log node order, the same on every log and tx node. Leaders go "
+              "to the leader zone: --txlog_leader_zone, or else the zone of "
+              "the log nodes that run in tx processes.");
+
+/**
+ * @brief The availability zone the log groups' leaders should run in.
+ */
+DEFINE_string(
+    txlog_leader_zone,
+    "",
+    "Availability zone the log group leaders should run in; needs "
+    "--txlog_node_zones. A tx process may leave it empty when tx nodes run "
+    "log servers in process: the leader zone is then their zone, which they "
+    "must share. A standalone log server (launch_sv) cannot derive that "
+    "zone, so whenever zones are given, give it the leader zone the tx "
+    "processes use. With --txlog_route_by_node_group, group g is led by tx "
+    "node g's log server if that node belongs to group g and is in the zone; "
+    "otherwise by its start node if in the zone, else by one of its nodes in "
+    "the zone, spreading leaders as evenly as possible; a group with no node "
+    "in the zone keeps its start node. Do not combine with the "
+    "WITH_CLOUD_AZ_INFO prefer_zone/current_zone settings.");
 
 namespace txlog
 {
@@ -114,6 +194,17 @@ void LogAgent::Init(std::vector<std::string> &ip_list,
         bundled_group_ids.push_back(group.first);
     }
     AddBundlers(bundled_group_ids);
+
+    const bool route_by_node_group = FLAGS_txlog_route_by_node_group;
+    {
+        std::unique_lock<std::shared_mutex> lock(config_map_mutex_);
+        route_by_node_group_ = route_by_node_group;
+        first_log_group_id_ = start_log_group_id;
+    }
+    LOG(INFO) << "Log agent: " << log_group_cnt_
+              << " log groups; a transaction logs to log group "
+              << (route_by_node_group ? "(its node group % count)"
+                                      : "(its number % count)");
 
     for (auto &[log_group_id, raft_group_config] : log_raft_group_config.first)
     {
@@ -185,6 +276,25 @@ void LogAgent::Init(std::vector<std::string> &ip_list,
             }
         }
     }
+}
+
+uint32_t LogAgent::LogGroupIdOfTx(uint64_t tx_number)
+{
+    std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
+    assert(log_group_cnt_ > 0 && log_group_cnt_ <= log_group_ids_.size());
+    if (txservice::TxNumberPinnedToLogGroup0(tx_number))
+    {
+        return first_log_group_id_;
+    }
+    if (route_by_node_group_)
+    {
+        // The node group id is the log group id, modulo the group count: a
+        // node group added at runtime, as log groups cannot be, shares an
+        // existing group. Group ids run from first_log_group_id_.
+        const uint32_t ng = txservice::TxNumberNodeGroup(tx_number);
+        return first_log_group_id_ + ng % log_group_cnt_;
+    }
+    return log_group_ids_[tx_number % log_group_cnt_];
 }
 
 std::shared_ptr<brpc::Channel> LogAgent::GetChannel(uint32_t log_group_id)

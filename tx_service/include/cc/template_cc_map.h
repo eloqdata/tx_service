@@ -62,6 +62,7 @@
 #include "table_statistics.h"
 #include "tx_id.h"
 #include "tx_key.h"
+#include "tx_number.h"
 #include "tx_object.h"
 #include "tx_operation_result.h"
 #include "tx_record.h"
@@ -501,7 +502,7 @@ public:
                 // For 2PL, a conflict blocks the tx by putting it into the
                 // lock's blocking queue.
 
-                uint32_t tx_node = (req.Txn() >> 32L) >> 10;
+                uint32_t tx_node = TxNumberNodeGroup(req.Txn());
                 if (tx_node != req.NodeGroupId())
                 {
                     // If the acquire request comes from a remote node,
@@ -799,7 +800,8 @@ public:
             return hd_res->SetError(CcErrorCode::REQUESTED_NODE_NOT_LEADER);
         }
 
-        uint16_t tx_core_id = ((req.Txn() >> 32L) & 0x3FF) % shard_->core_cnt_;
+        uint16_t tx_core_id =
+            (TxNumberGlobalCoreId(req.Txn()) & 0x3FF) % shard_->core_cnt_;
 
         LockType acquired_lock = LockType::NoLock;
         CcErrorCode err_code = CcErrorCode::NO_ERROR;
@@ -1368,7 +1370,7 @@ public:
         TX_TRACE_DUMP(&req);
 
         CODE_FAULT_INJECTOR("before_post_read", {
-            NodeGroupId ng = (req.Txn() >> 32L) >> 10;
+            NodeGroupId ng = TxNumberNodeGroup(req.Txn());
             if (ng != cc_ng_id_)
             {
                 LOG(INFO) << "FaultInject before_post_read: skip executing "

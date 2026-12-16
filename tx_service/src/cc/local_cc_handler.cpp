@@ -36,6 +36,7 @@
 #include "sharder.h"
 #include "tx_id.h"
 #include "tx_key.h"
+#include "tx_number.h"
 #include "tx_record.h"
 #include "tx_trace.h"
 #include "type.h"
@@ -202,7 +203,7 @@ void txservice::LocalCcHandler::PostWriteAll(
 #endif
 
     uint32_t dest_node_id = Sharder::Instance().LeaderNodeId(ng_id);
-    uint32_t shard_code = tx_number >> 32L;
+    uint32_t shard_code = TxNumberGlobalCoreId(tx_number);
     uint32_t cc_ng_id = shard_code >> 10;
     if (dest_node_id == cc_shards_.node_id_)
     {
@@ -619,7 +620,7 @@ bool txservice::LocalCcHandler::ReadLocal(const TableName &table_name,
         ccs = cc_shards_.cc_shards_[thd_id_].get();
     }
     int64_t term;
-    uint32_t shard_code = tx_number >> 32L;
+    uint32_t shard_code = TxNumberGlobalCoreId(tx_number);
     uint32_t cc_ng_id = shard_code >> 10;
     if (is_recovering)
     {
@@ -769,7 +770,7 @@ bool txservice::LocalCcHandler::ReadLocal(const TableName &table_name,
         ccs = cc_shards_.cc_shards_[thd_id_].get();
     }
     int64_t term = -1;
-    uint32_t shard_code = tx_number >> 32L;
+    uint32_t shard_code = TxNumberGlobalCoreId(tx_number);
     uint32_t cc_ng_id = shard_code >> 10;
     if (is_recovering)
     {
@@ -873,7 +874,7 @@ void txservice::LocalCcHandler::ScanOpen(
     const std::string_view &scan_pattern)
 {
     CcShard &local_shard = *cc_shards_.cc_shards_[thd_id_];
-    uint32_t shard_code = tx_number >> 32L;
+    uint32_t shard_code = TxNumberGlobalCoreId(tx_number);
     uint32_t cc_ng_id = shard_code >> 10;
     bool is_standby_tx = IsStandbyTx(tx_term);
 
@@ -1046,7 +1047,7 @@ void txservice::LocalCcHandler::ScanOpenLocal(
     }
 
     CcShard &local_shard = *cc_shards_.cc_shards_.at(thd_id_);
-    uint32_t shard_code = tx_number >> 32L;
+    uint32_t shard_code = TxNumberGlobalCoreId(tx_number);
     uint32_t cc_ng_id = shard_code >> 10;
 
     const KeySchema *schema = nullptr;
@@ -1403,12 +1404,16 @@ void txservice::LocalCcHandler::NewTxn(CcHandlerResult<InitTxResult> &hres,
         // NewTx reads each ccshard's next_tx_ident_, which is set concurrently
         // by log replay thread when native cc node finishes log replay. The two
         // events are synchronized by leader_term_.
-        TEntry &tx = ccs.NewTx(tx_ng_id,
-                               log_group_id,
-                               term,
-                               iso_level == IsolationLevel::Snapshot);
+        TEntry &tx = ccs.NewTx(term, iso_level == IsolationLevel::Snapshot);
+        uint32_t global_core_id = ccs.GlobalCoreId(tx_ng_id);
+        if (log_group_id != UINT32_MAX)
+        {
+            // Every pinned transaction logs to log group 0 (InitTxRequest).
+            assert(log_group_id == 0);
+            global_core_id |= kGlobalCoreIdPinnedToLogGroup0;
+        }
         InitTxResult &init_tx_res = hres.Value();
-        init_tx_res.txid_ = tx.GetTxId(ccs.GlobalCoreId(tx_ng_id));
+        init_tx_res.txid_ = tx.GetTxId(global_core_id);
         TxNumber txn = init_tx_res.txid_.TxNumber();
         init_tx_res.start_ts_ = tx.lower_bound_;
         init_tx_res.term_ = tx.term_;

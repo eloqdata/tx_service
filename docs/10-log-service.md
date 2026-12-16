@@ -34,14 +34,180 @@ checkpoint, replay, transaction-recovery, and membership operations through the
 
 The log service may be started in process by Data Substrate or reached through
 configured external endpoints. Both modes use the same protobuf and `LogAgent`
-boundary. A log group is an independent braft replication group and therefore
-an independent availability and throughput unit. The in-process service also
-maintains recovery metadata when transaction WAL is disabled.
+boundary. Without `txlog_service_list` the log nodes are the members of every
+cc node group, each running a log server at its tx port + 2: the tx nodes and,
+if the cluster has them, their standbys (`tx_standby_ip_port_list`) and
+voter-only nodes. Standbys therefore raise the default number of log groups;
+they also keep the log available when a cluster with a single tx node loses it.
+With the list, a node runs a log server in process exactly when its address (tx
+port + 2) is in the list, with its index as the log node id; the other entries
+are standalone log servers (`launch_sv`). A list may therefore mix the two, e.g. leaders inside the tx
+processes of one zone and followers on log-only nodes in other zones. A log
+group is an independent braft replication group and therefore an independent
+availability and throughput unit. The in-process service also maintains
+recovery metadata when transaction WAL is disabled.
 
 Each transaction writes its durable record to one selected log group, even when
 its affected data spans several CC NGs. Consequently, recovery of one CC NG
 must inspect every log group: records relevant to that NG may have been written
 by transactions coordinated elsewhere.
+
+`LogUtil::GenerateLogRaftGroupConfig` derives the log groups from the log node
+list, for both the log service and `LogAgent`; nothing is exchanged at runtime.
+The rules are in `ComputeLogGroupLayout` (`log_group_layout.h`). With N nodes,
+R replicas and G groups (`--txlog_group_count`), group g replicates the R
+consecutive nodes from its start node, wrapping. There are at least ceil(N/R)
+groups, so that every node replicates one; a smaller G, including the default
+0, means ceil(N/R):
+
+- G = ceil(N/R): group g starts at node g·R, the layout clusters have always
+  had. Four nodes with three replicas form (0,1,2) and (3,0,1).
+- G > ceil(N/R): group g starts at node floor(g·N/G), which spreads the starts
+  evenly. G = N starts a group on every node (the ring layout), so every node
+  leads one group and follows R-1 others: the co-located deployment.
+
+No two groups share a start node, and any two nodes replicate numbers of groups
+that differ by at most one. G cannot exceed N.
+
+Each group lists its designated leader first, which makes it the preferred
+leader that braft's election and the leader transfer return leadership to
+(`LogInstance::IsPreferLeader`). `--txlog_node_zones` gives every node's
+availability zone, in node order, and `--txlog_leader_zone` the zone leaders
+should run in. Zones assume that the tx nodes run in one zone, with the log
+groups' leaders there and their followers in other zones. When zones are given,
+the log nodes in tx processes must share one zone (otherwise the node refuses to
+start), and the leader zone defaults to it; a named leader zone overrides it,
+with a warning when they differ. A separate log service, with no log node in a
+tx process, names the zone. A group's candidates are its nodes in the leader
+zone, or all of its nodes without one, and group g is led by:
+
+1. its start node, if it has no candidate;
+2. else tx node g's log server, if it is a candidate;
+3. else its start node, if that is a candidate not chosen in step 2;
+4. else the candidate that makes the largest number of groups one node leads
+   as small as possible, counting steps 2 and 3 (ties to the lower node).
+
+Tx node g is the preferred leader of node group g: the group's first election
+candidate, which is not always the node whose id is g
+(`DataSubstrate::NodeGroupLogAddresses`). Step 2 applies only with
+`--txlog_route_by_node_group` (below), because only then does group g serve node
+group g. Without step 2 and without zones the start node leads, as it always
+has. Steps 2 and 4 can move a group's leader off its start
+node, and with fewer leader-zone nodes than groups one node leads several
+groups.
+
+A standalone log server is not given the tx node list
+(`LogUtil::SetNodeGroupLogAddresses`, set by `log_init.cpp`): it skips step 2
+and cannot default the leader zone to the tx nodes' zone. In a list that mixes
+standalone servers with log servers in tx processes, every process must still
+compute the same leaders, so whoever creates the cluster, knowing both lists,
+sets up the standalone servers to match:
+
+- with zones, give every standalone server the same `--txlog_node_zones`, and
+  with `--txlog_leader_zone` the leader zone the tx processes use. A tx process
+  may leave that flag empty only when the leader zone is the tx nodes' own
+  zone, its default; any other leader zone is named on every process;
+- with `--txlog_route_by_node_group`, order the log node list so that tx node
+  g's log server is the start node of log group g. Step 3 on a standalone
+  server then picks the node step 2 picks in a tx process.
+
+Otherwise a standalone replica can take another node for the preferred leader;
+the groups and the transaction rule are unaffected, but after a failover the
+leadership can stay on that replica, as a leader transfer resolves the
+preferred leader in the receiving server's own order. `--txlog_group_count` and
+`--txlog_node_zones` are set identically on every log and tx node, and all
+three flags only when the cluster is created. The older `WITH_CLOUD_AZ_INFO`
+build option (each node's `prefer_zone`/`current_zone`, with every
+preferred-zone node racing for leadership) is separate; do not combine the two.
+
+A transaction's log group is a function of its number alone
+(`TxLog::GetLogGroupId`, `LogAgent::LogGroupIdOfTx`), the same on every node:
+orphan lock recovery asks that group whether the transaction committed, and a
+group without the transaction's record answers that it did not. The number is
+`(global core id << 32) | identity`, with the coordinator's node group in bits
+42-62 and its core in bits 32-41 (`tx_number.h`). A transaction pinned to log
+group 0 carries bit 63 and always maps to log group 0; cluster-scale, data
+migration and cluster gate transactions are pinned, because their progress
+lives in log group 0's state. Any other number follows one of two rules, chosen
+by `--txlog_route_by_node_group`:
+
+- the hash rule (the default): the group at index `number % G`, which spreads
+  every node group's transactions over all log groups;
+- the node group rule: the group whose id is the coordinator's node group,
+  modulo the group count. It is meant for tx nodes that run the log servers
+  themselves, with one log group per tx node (`--txlog_group_count`): step 2
+  then lets tx node g lead log group g if it replicates it, so a commit record
+  goes to the log leader in the coordinator's own process. A node group added
+  later shares an existing log group, because log groups cannot be added.
+
+The rule is a setting, not derived from the cluster's shape, because the number
+of node groups changes while the cluster runs: a node added at runtime starts
+with more node groups than the running nodes started with, and nodes that
+disagree on the rule look for a transaction's record in the wrong log group.
+Every tx node must therefore be given the same value, and it must not change
+after the cluster is created. Nothing stores or checks it: keeping it is up to
+the operator. Code that decodes a node group from a number goes through the
+`tx_number.h` helpers, which skip the pin bit.
+
+Restarting the whole cluster is not enough to change the rule. Each log write
+computes its group from the transaction's number, and recovery resumes an
+unfinished schema operation or range split under its original number. Under
+another rule its remaining stages, cleanup included, go to another log group,
+while the group that holds the operation keeps returning it for replay. Changing
+the rule needs a new log service (below).
+
+Binaries from before the pin bit read bit 63 as part of the node group id. While
+such binaries run next to current ones, during an upgrade or a downgrade, do not
+scale the cluster, migrate data, or pause or resume the cluster gate. Before a
+downgrade, finish every cluster-scale and cluster gate operation started on a
+current binary: an old binary misreads its number and can skip its recovery.
+
+Binaries from before `--txlog_group_count` always compute ceil(N/R) log groups
+and always use the hash rule. A cluster with more log groups, or one that routes
+by node group, cannot be downgraded to them on its existing log data, by a
+rolling or a full restart: they never replay the extra groups, so writes not yet
+checkpointed are lost, and they resume unfinished operations in the wrong group.
+
+Such a downgrade, and any change of the group count or the routing rule, needs a
+new, empty log service:
+
+1. Stop all writes and schema operations, and let every unfinished operation
+   finish: schema operations, range splits, cluster scaling with its data
+   migration, and cluster gate operations.
+2. If the cluster gate is paused, resume it. Only the log keeps a pause, so an
+   empty log would drop it silently.
+3. Checkpoint everything in the log.
+4. Let every change data capture consumer read to the end of the log, or plan to
+   initialize it again from a full copy: the changes kept for consumers
+   (`--txlog_cdc_retention_seconds`) go with the log, checkpointed or not.
+5. Stop the whole cluster and remove the log service's data on every log node,
+   and its objects in cloud storage.
+6. Start the cluster with the new settings or the old binaries.
+
+This procedure has not been tested.
+
+If `txlog_service_list` names tx nodes, the old tx nodes start no log server.
+Run `launch_sv` in their place, with the same address and node id, on the tx
+node's log directory.
+
+In a tx node's config file the four layout settings sit under `[cluster]`,
+next to `txlog_service_list` and `txlog_group_replica_num`, under their gflag
+names (`DataSubstrate::ApplyLogGroupLayoutSettings`); a flag set on the command
+line keeps its value. A standalone log server takes the group count and the zones
+as flags; it routes no transactions.
+
+Bootstrap (`--bootstrap`) runs one node before the rest of the cluster is up,
+with WAL disabled, but still logs schema operations. If that node would host a
+log server, it starts a temporary log service of its own instead
+(`DataSubstrate::StartBootstrapLogService`): one log node, one log group, its
+log state in memory whatever the build's log state is, and its raft log in a new
+directory of its own, `bootstrap_log_service.<unique>` next to the node's
+`log_service` directory, removed at the end. An interrupted bootstrap leaves its
+directory behind, and the next attempt neither uses it nor resumes what the
+interrupted one logged. The cluster's log node list, layout settings and cloud settings do not
+apply to it, and bootstrap neither opens nor removes the cluster's log data. If
+`txlog_service_list` names only other nodes, bootstrap uses them, and they must
+be running.
 
 A log server process may host replicas of several log groups. Each group has its
 own raft and log-state directories (`<path>/<group id>`). A RocksDB Cloud log
@@ -240,7 +406,9 @@ replica and `cdc_scan_parked_requests` on the leader, labelled by `lg_id`.
 | `LogAgent` implements the tx-side `TxLog` client boundary and leader refresh | `tx_service/include/txlog.h`; `tx_service/tx-log-protos/log_agent.h`; `tx_service/tx-log-protos/log_agent.cpp` |
 | WAL, replay, checkpoint, recovery, and staged-operation wire contracts are defined in protobuf | `tx_service/tx-log-protos/log.proto` |
 | Replay records are selected and shipped back to tx recovery services | `eloq_log_service/include/log_shipping_agent.h`; `eloq_log_service/src/log_instance.cpp`; `tx_service/src/fault/log_replay_service.cpp` |
-| Startup selects in-process or external log-service deployment | `core/src/log_init.cpp`; `build_eloq_log_service.cmake`; `CMakeLists.txt` |
+| Startup selects in-process, external or mixed log-service deployment | `core/src/log_init.cpp`; `build_eloq_log_service.cmake`; `CMakeLists.txt` |
+| Log group count, start nodes and zone leaders; a transaction number's log group and the log group 0 pin | `tx_service/tx-log-protos/log_group_layout.h`; `tx_service/tx-log-protos/log_util.h`; `tx_service/tx-log-protos/log_agent.cpp`; `tx_service/tx-log-protos/tx_number.h`; `tx_service/src/cc/local_cc_handler.cpp`; `tx_service/tests/LogGroupLayout-Test.cpp` |
+| The log group layout settings are read under [cluster] | `core/src/data_substrate.cpp`; `tx_service/tests/LogGroupLayoutConfig-Test.cpp` |
 | `CdcScan` merges data and DDL records up to the arrival-complete timestamp, with continuations | `eloq_log_service/include/cdc_scan.h`; `eloq_log_service/src/cdc_scan.cpp`; `eloq_log_service/src/log_instance.cpp`; `eloq_log_service/include/log_service.h` |
 | Idle scans park until the checkpoint advances, a deadline, cancellation or leader stop | `eloq_log_service/include/cdc_long_poll.h`; `eloq_log_service/src/cdc_long_poll.cpp` |
 | The DDL history, the CDC retention floor and the cluster gate slot live in the log state and its snapshot | `eloq_log_service/include/log_state.h`; `eloq_log_service/src/log_state_rocksdb_impl.cpp`; `eloq_log_service/src/log_state_rocksdb_cloud_impl.cpp` |

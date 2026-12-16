@@ -30,6 +30,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if (defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB_CLOUD_S3) ||  \
@@ -176,6 +177,48 @@ public:
     static DataSubstrate &Instance();
     static bool Init(const std::string &config_file_path);
 
+    /**
+     * @brief Applies the log group layout settings of the config file.
+     *
+     * txlog_group_count, txlog_route_by_node_group, txlog_node_zones and
+     * txlog_leader_zone are read under [cluster], under their gflag names, and
+     * set those gflags, which the log service and the log agent read. A flag
+     * already set (on the command line, or earlier) keeps its value, as for
+     * every other config-file setting. Init() calls it before it reads any
+     * other setting.
+     *
+     * @param config_reader The parsed config file.
+     * @return false if a value is invalid for its flag; the settings before
+     * it have been applied then.
+     */
+    static bool ApplyLogGroupLayoutSettings(const INIReader &config_reader);
+
+    /**
+     * @brief Sets the log group layout gflags that
+     * ApplyLogGroupLayoutSettings() handles back to their defaults, wherever
+     * their values came from.
+     *
+     * Bootstrap does so (StartBootstrapLogService).
+     */
+    static void ResetLogGroupLayoutSettings();
+
+    /**
+     * @brief Where a log server inside each cc node group's tx node listens:
+     * the preferred leader's host and tx port + 2.
+     *
+     * The preferred leader is the group's first election candidate: every
+     * config lists the tx node before its standbys, and voters are no
+     * candidates. If the tx node was removed, its first standby takes its
+     * place.
+     *
+     * @param ng_configs The members of each cc node group, by group id.
+     * @return Host and port, indexed by node group id; an empty host for an id
+     * without a node group, or whose group has no candidate.
+     */
+    static std::vector<std::pair<std::string, uint16_t>> NodeGroupLogAddresses(
+        const std::unordered_map<uint32_t, std::vector<txservice::NodeConfig>>
+            &ng_configs);
+
     // Complete initialization by starting all services
     // Must be called after Init() and all engines have registered
     // Uses config file path saved during Init()
@@ -260,6 +303,34 @@ private:
     bool LoadCoreAndNetworkConfig(const INIReader &config_file_reader);
     bool InitializeStorageHandler(const INIReader &config_file_reader);
     bool InitializeLogService(const INIReader &config_file_reader);
+#if defined(WITH_LOG_SERVICE)
+    /**
+     * @brief Starts bootstrap's log service: this node alone, with one log
+     * group whose state is kept in memory.
+     *
+     * Bootstrap runs on one node before the cluster is up, with WAL disabled,
+     * but still logs schema operations. It cannot use the cluster's log
+     * service: the other log nodes may not run yet, the layout settings
+     * describe the cluster's log nodes, and the configured log directory and
+     * cloud paths belong to the cluster's log groups, whose data a bootstrap
+     * must neither write nor remove. Replaces the log node list and the layout
+     * settings for this process, so that the log agent follows.
+     *
+     * @param data_root The directory that holds the node's log data; the raft
+     * log goes to a new subdirectory, bootstrap_log_service.<unique>, which
+     * Shutdown() removes. An interrupted bootstrap leaves its own behind; no
+     * later one uses it.
+     * @return false if the directory could not be created or the log server
+     * did not start.
+     */
+    bool StartBootstrapLogService(const std::string &data_root);
+
+    /**
+     * @brief Removes the directory StartBootstrapLogService() created, if any,
+     * once the log server that uses it is gone.
+     */
+    void RemoveBootstrapLogData();
+#endif
     bool InitializeTxService(const INIReader &config_file_reader);
     bool InitializeMetrics(const INIReader &config_file_reader);
     bool RegisterKvStoreMetrics();
@@ -293,6 +364,8 @@ private:
     std::unique_ptr<EloqDS::DataStoreService> data_store_service_;
 #endif
     std::unique_ptr<txlog::LogServer> log_server_;
+    /** The directory StartBootstrapLogService() created; empty if none. */
+    std::string bootstrap_log_dir_;
     std::shared_ptr<metrics::MetricsRegistry> metrics_registry_{nullptr};
 
     // Engine registry

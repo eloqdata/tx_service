@@ -207,6 +207,14 @@ struct InitTxRequest : public TemplateTxRequest<InitTxRequest, size_t>
     IsolationLevel iso_level_{IsolationLevel::ReadCommitted};
     CcProtocol protocol_{CcProtocol::OCC};
     uint32_t tx_ng_id_{UINT32_MAX};
+    /**
+     * UINT32_MAX (the default) lets the log agent's rule pick the
+     * transaction's log group from its number. 0 pins the transaction to log
+     * group 0: its number carries bit 63 (tx_number.h), which every node maps
+     * to log group 0. Log group 0 is the only pin target; cluster-scale, data
+     * migration and cluster gate transactions use it, because their progress
+     * lives in that group's state.
+     */
     uint32_t log_group_id_{UINT32_MAX};
 };
 

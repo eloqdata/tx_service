@@ -28,6 +28,7 @@
 #include "log.pb.h"
 #include "log_shipping_agent.h"
 #include "log_state.h"
+#include "log_state_memory_impl.h"
 #include "meter.h"
 #include "metrics.h"
 
@@ -37,10 +38,6 @@
 
 #if defined(LOG_STATE_TYPE_RKDB_ALL)
 #include "log_state_rocksdb_impl.h"
-#endif
-
-#if defined(LOG_STATE_TYPE_MEM)
-#include "log_state_memory_impl.h"
 #endif
 
 namespace txlog
@@ -119,7 +116,8 @@ public:
                          bool enable_request_checkpoint,
                          uint32_t check_replay_log_size_interval_sec,
                          uint64_t notify_checkpointer_threshold_size,
-                         uint64_t cdc_retention_seconds)
+                         uint64_t cdc_retention_seconds,
+                         bool in_memory_log_state = false)
         : log_group_id_(log_group_id),
           node_id_(node_id),
           node_(NULL),
@@ -168,31 +166,37 @@ public:
         }
 
 #if defined(LOG_STATE_TYPE_RKDB_ALL)
+        if (!in_memory_log_state)
+        {
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-        log_state_ = std::make_unique<LogStateRocksDBCloudImpl>(
-            rocksdb_storage_path_,
-            rocksdb_cloud_config,
-            term_if_is_lg_leader_,
-            this,
-            in_mem_data_log_queue_size_high_watermark,
-            rocksdb_max_write_buffer_number,
-            rocksdb_max_background_jobs,
-            rocksdb_target_file_size_base,
-            rocksdb_scan_threads);
+            auto cloud_log_state = std::make_unique<LogStateRocksDBCloudImpl>(
+                rocksdb_storage_path_,
+                rocksdb_cloud_config,
+                term_if_is_lg_leader_,
+                this,
+                in_mem_data_log_queue_size_high_watermark,
+                rocksdb_max_write_buffer_number,
+                rocksdb_max_background_jobs,
+                rocksdb_target_file_size_base,
+                rocksdb_scan_threads);
+            cloud_log_state_ = cloud_log_state.get();
+            log_state_ = std::move(cloud_log_state);
 #else
-        // specify log_state rocksdb path from braft storage path, trimming
-        // "local://" prefix.
-        log_state_ = std::make_unique<LogStateRocksDBImpl>(
-            rocksdb_storage_path_,
-            sst_files_size_limit,
-            rocksdb_scan_threads,
-            rocksdb_max_write_buffer_number,
-            rocksdb_max_background_jobs);
+            // specify log_state rocksdb path from braft storage path, trimming
+            // "local://" prefix.
+            log_state_ = std::make_unique<LogStateRocksDBImpl>(
+                rocksdb_storage_path_,
+                sst_files_size_limit,
+                rocksdb_scan_threads,
+                rocksdb_max_write_buffer_number,
+                rocksdb_max_background_jobs);
 #endif
-
-#else
-        log_state_ = std::make_unique<LogStateMemoryImpl>();
+        }
 #endif
+        if (log_state_ == nullptr)
+        {
+            log_state_ = std::make_unique<LogStateMemoryImpl>();
+        }
         log_state_->SetCdcRetentionSeconds(cdc_retention_seconds);
     }
 
@@ -475,16 +479,19 @@ private:
      * leader_lease_valid() instead.
      */
     butil::atomic<int64_t> term_if_is_lg_leader_;
+    /**
+     * The log state: the RocksDB one the binary is built with, or the
+     * in-memory one (LogServer's in-memory constructor, and builds without
+     * RocksDB).
+     */
+    std::unique_ptr<LogState> log_state_;
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-    std::unique_ptr<LogStateRocksDBCloudImpl> log_state_;
+    /** log_state_ if it is the RocksDB Cloud one, else null. */
+    LogStateRocksDBCloudImpl *cloud_log_state_{nullptr};
 #ifdef WITH_CLOUD_AZ_INFO
     std::string prefer_zone_;
     std::string current_zone_;
 #endif
-#elif defined(LOG_STATE_TYPE_RKDB)
-    std::unique_ptr<LogStateRocksDBImpl> log_state_;
-#else
-    std::unique_ptr<LogState> log_state_;
 #endif
     std::string ip_;
     uint32_t port_;
@@ -613,7 +620,10 @@ private:
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
         // Open RocksDB Cloud in async manner, and log item will be cached in
         // in-memory state
-        log_state_->AsyncStartCloudDB(term - 1, term);
+        if (cloud_log_state_ != nullptr)
+        {
+            cloud_log_state_->AsyncStartCloudDB(term - 1, term);
+        }
 #endif
         LogGroupLeaderUpdate();
         if (enable_request_checkpoint_ &&
