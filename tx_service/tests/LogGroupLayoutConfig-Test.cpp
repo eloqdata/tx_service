@@ -140,10 +140,11 @@ TEST_CASE("The layout settings can be set back to their defaults",
     CHECK(FLAGS_txlog_leader_zone.empty());
 }
 
-TEST_CASE("A node group's tx node is its first election candidate",
+TEST_CASE("A node group's tx node is its preferred leader",
           "[LogGroupLayoutConfig]")
 {
     using txservice::NodeConfig;
+    using txservice::NodeRole;
     using Addresses = std::vector<std::pair<std::string, uint16_t>>;
     /** The members of each cc node group. */
     std::unordered_map<uint32_t, std::vector<NodeConfig>> ng_configs;
@@ -167,24 +168,27 @@ TEST_CASE("A node group's tx node is its first election candidate",
         // leads node group 3, where standby a1, node 3, is a voter.
         REQUIRE(txservice::ParseNgConfig(
             "a:10,b:20,c:30", "a1:40,b1:50,c1:60", "", ng_configs, 3));
-        ng_configs.try_emplace(3,
-                               std::vector<NodeConfig>{{6, "d", 70, true},
-                                                       {3, "a1", 40, false},
-                                                       {4, "b1", 50, false}});
+        ng_configs.try_emplace(
+            3,
+            std::vector<NodeConfig>{{6, "d", 70, NodeRole::PreferredLeader},
+                                    {3, "a1", 40, NodeRole::Voter},
+                                    {4, "b1", 50, NodeRole::Voter}});
         const Addresses expected{{"a", 12}, {"b", 22}, {"c", 32}, {"d", 72}};
         CHECK(DataSubstrate::NodeGroupLogAddresses(ng_configs) == expected);
     }
 
     SECTION("After a tx node was removed")
     {
-        // Node group 0 lost its tx node, and its standby a1 is now its first
-        // candidate, listed after a voter. Node group 1 is gone.
+        // Standby a1, listed after a voter, succeeded node group 0's tx node.
+        // Node group 1 is gone.
         ng_configs.try_emplace(
             0,
-            std::vector<NodeConfig>{{2, "c", 30, false}, {3, "a1", 40, true}});
+            std::vector<NodeConfig>{{2, "c", 30, NodeRole::Voter},
+                                    {3, "a1", 40, NodeRole::PreferredLeader}});
         ng_configs.try_emplace(
             2,
-            std::vector<NodeConfig>{{2, "c", 30, true}, {3, "a1", 40, false}});
+            std::vector<NodeConfig>{{2, "c", 30, NodeRole::PreferredLeader},
+                                    {3, "a1", 40, NodeRole::Voter}});
         const Addresses expected{{"a1", 42}, {"", 0}, {"c", 32}};
         CHECK(DataSubstrate::NodeGroupLogAddresses(ng_configs) == expected);
     }

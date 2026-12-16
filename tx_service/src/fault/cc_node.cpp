@@ -610,7 +610,7 @@ bool CcNode::Failover(const std::string &target_host,
             node_config.port_ == target_port + 10000)
         {
             // CHECK #2: Target node must be a candidate node
-            if (!node_config.is_candidate_)
+            if (!node_config.IsCandidate())
             {
                 error_message = "ERR target node is not a candidate";
                 RecoverLeaderTerm(leader_term);

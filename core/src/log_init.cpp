@@ -157,10 +157,11 @@ DataSubstrate::NodeGroupLogAddresses(
         // Not the member whose node id is ng_id: standbys take node ids
         // without adding a node group, so a tx node added later gets a larger
         // node id than its node group's, and that id can be a standby's.
-        const auto leader = std::find_if(members.begin(),
-                                         members.end(),
-                                         [](const txservice::NodeConfig &member)
-                                         { return member.is_candidate_; });
+        const auto leader = std::find_if(
+            members.begin(),
+            members.end(),
+            [](const txservice::NodeConfig &member)
+            { return member.role_ == txservice::NodeRole::PreferredLeader; });
         if (leader != members.end())
         {
             addresses.at(ng_id) = {leader->host_name_,

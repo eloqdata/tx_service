@@ -22,6 +22,19 @@ membership decisions; the tx service interacts with it only through the
 `HostMangerService` RPC contract and receives leader transition callbacks
 through `CcRpcService`.
 
+A member has one role in each NG it belongs to (`NodeRole`): the preferred
+leader is the tx node the NG was created for, a standby keeps a warm copy of its
+cc maps and takes over from it, and a voter, usually another NG's tx node, only
+votes. The first two are the NG's election candidates. An NG with fewer members
+than `node_group_replica_num` is filled up with other NGs' tx nodes as voters.
+Standbys take node ids without adding an NG, so a node id says nothing about
+the NG the node leads once a tx node is added to a cluster with standbys. The
+cluster config file, the cluster config record, the cluster-scale log and the
+RPCs store a candidate flag, not the role: every config lists the preferred
+leader before the standbys, so an NG's first candidate is its preferred leader
+(`NodeConfig::RoleOfCandidate`). When a preferred leader is removed from the
+cluster, its first standby takes the role.
+
 Data placement has two levels:
 
 1. A key hash, or a range identifier for a range-partitioned table, maps to one
@@ -109,7 +122,10 @@ locked metadata path, synchronizes durable data and any transferable cache
 state, then publishes the new owner and removes obsolete state from the old
 owner. WAL records preserve the durable stages needed to resume an interrupted
 scale or migration; replay uses the stored version and stage instead of
-restarting from an assumed process-local state.
+restarting from an assumed process-local state. The record also holds the new
+cluster config with every member's address (`cluster_scale_log.h`): a recovering
+node with an older config installs it, and the coordinator's successor resumes
+the scale with it.
 
 Adding election peers without changing bucket ownership does not require data
 migration. Changes that do move ownership must not expose the new owner before
@@ -169,6 +185,7 @@ candidate becomes a complete in-memory replica.
 | Election and membership cross the host-manager RPC boundary | `tx_service/include/proto/cc_request.proto`; `tx_service/src/remote/cc_node_service.cpp`; `tx_service/src/sharder.cpp` |
 | An NG becomes serviceable only after leader recovery completes | `tx_service/include/fault/cc_node.h`; `tx_service/src/fault/cc_node.cpp`; `tx_service/src/fault/log_replay_service.cpp` |
 | Local and remote requests converge on the CC-request/shard execution model | `tx_service/include/remote/remote_cc_handler.h`; `tx_service/include/remote/remote_cc_request.h`; `tx_service/src/remote/cc_stream_sender.cpp`; `tx_service/src/remote/cc_stream_receiver.cpp` |
+| Every NG member has a role, which the stored forms give back | `tx_service/include/sharder.h`; `tx_service/include/util.h`; `tx_service/include/cluster_scale_log.h`; `tx_service/tests/NodeRole-Test.cpp` |
 | Cluster configuration and bucket ownership are transactional metadata | `tx_service/include/cc/cluster_config_cc_map.h`; `tx_service/include/cluster_config_record.h`; `tx_service/include/cc/range_bucket_cc_map.h`; `tx_service/src/cc/local_cc_shards.cpp` |
 | Scaling and data migration are resumable transaction operations | `tx_service/include/tx_operation.h`; `tx_service/src/tx_operation.cpp`; `tx_service/tx-log-protos/log.proto` |
 | Leader updates carry terms; lookups ask the named node for its term | `tx_service/src/sharder.cpp`; `tx_service/src/remote/cc_node_service.cpp`; `tx_service/src/tx_operation.cpp` |

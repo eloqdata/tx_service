@@ -23,6 +23,7 @@
 
 #include "cc_map.h"
 #include "cluster_config_record.h"
+#include "cluster_scale_log.h"
 #include "log.pb.h"
 #include "template_cc_map.h"
 #include "tx_key.h"
@@ -500,40 +501,11 @@ public:
         if (update_local_config &&
             Sharder::Instance().ClusterConfigVersion() < req.CommitTs())
         {
-            // Read new cluster config from log
-            int ng_cnt = scale_op_msg.new_ng_configs_size();
             auto new_ng_configs_uptr = std::make_unique<
-                std::unordered_map<NodeGroupId, std::vector<NodeConfig>>>();
-            std::unordered_map<uint32_t, std::vector<NodeConfig>>
+                std::unordered_map<NodeGroupId, std::vector<NodeConfig>>>(
+                ReadClusterConfig(scale_op_msg));
+            const std::unordered_map<NodeGroupId, std::vector<NodeConfig>>
                 &new_ng_configs = *new_ng_configs_uptr;
-            std::unordered_map<uint32_t, NodeConfig> node_configs;
-            for (int idx = 0; idx < scale_op_msg.node_configs_size(); idx++)
-            {
-                auto &node_config = scale_op_msg.node_configs(idx);
-                node_configs.try_emplace(node_config.node_id(),
-                                         node_config.node_id(),
-                                         node_config.host_name(),
-                                         node_config.port());
-            }
-            for (int ng_idx = 0; ng_idx < ng_cnt; ng_idx++)
-            {
-                int node_cnt =
-                    scale_op_msg.new_ng_configs(ng_idx).member_nodes_size();
-                int ng_id = scale_op_msg.new_ng_configs(ng_idx).ng_id();
-                std::vector<NodeConfig> ng_nodes;
-                for (int nidx = 0; nidx < node_cnt; nidx++)
-                {
-                    int member_nid =
-                        scale_op_msg.new_ng_configs(ng_idx).member_nodes(nidx);
-                    auto &member_node_msg = node_configs[member_nid];
-                    ng_nodes.emplace_back(
-                        member_node_msg.node_id_,
-                        member_node_msg.host_name_,
-                        member_node_msg.port_,
-                        scale_op_msg.new_ng_configs(ng_idx).is_candidate(nidx));
-                }
-                new_ng_configs.try_emplace(ng_id, std::move(ng_nodes));
-            }
             // This will update cluster config in sharder asynchronouslly
             // Temporarily cache the new_ng_configs in neg_inf_.payload_
             ClusterConfigRecord *config_rec =

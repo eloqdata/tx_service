@@ -248,7 +248,7 @@ public:
                 for (uint16_t j = 0; j < node_count; j++)
                 {
                     NodeConfig node_config;
-                    node_config.Deserialize(buf, offset);
+                    node_config.Deserialize(buf, offset, node_configs);
                     node_configs.push_back(std::move(node_config));
                 }
                 node_group_configs_uptr_->emplace(ng_id,

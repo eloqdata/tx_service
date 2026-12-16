@@ -230,17 +230,16 @@ void CcNodeService::OnLeaderStart(::google::protobuf::RpcController *controller,
     }
     for (const auto &ng_config : request->cluster_config())
     {
-        ng_configs.try_emplace(ng_config.ng_id());
+        std::vector<NodeConfig> &members =
+            ng_configs.try_emplace(ng_config.ng_id()).first->second;
         for (const auto &node : ng_config.member_nodes())
         {
-            ng_configs.at(ng_config.ng_id()).emplace_back();
-            ng_configs.at(ng_config.ng_id()).back().node_id_ = node.node_id();
-            ng_configs.at(ng_config.ng_id()).back().host_name_ =
-                node_configs->at(node.node_id()).host_name_;
-            ng_configs.at(ng_config.ng_id()).back().port_ =
-                node_configs->at(node.node_id()).port_;
-            ng_configs.at(ng_config.ng_id()).back().is_candidate_ =
-                node.is_candidate();
+            const NodeConfig &address = node_configs->at(node.node_id());
+            members.emplace_back(
+                node.node_id(),
+                address.host_name_,
+                address.port_,
+                NodeConfig::RoleOfCandidate(members, node.is_candidate()));
         }
     }
 
@@ -667,7 +666,7 @@ void CcNodeService::ClusterRemoveNode(
             {
                 for (auto &member : it->second)
                 {
-                    if (member.is_candidate_)
+                    if (member.IsCandidate())
                     {
                         delta_nodes.emplace_back(member.host_name_,
                                                  member.port_);
@@ -2600,8 +2599,8 @@ void CcNodeService::UpdateClusterConfig(
         {
             NodeConfig tmp_node_conf =
                 node_configs->at(ng_config_buf.member_nodes(nid).node_id());
-            tmp_node_conf.is_candidate_ =
-                ng_config_buf.member_nodes(nid).is_candidate();
+            tmp_node_conf.role_ = NodeConfig::RoleOfCandidate(
+                members, ng_config_buf.member_nodes(nid).is_candidate());
             members.push_back(std::move(tmp_node_conf));
         }
         new_ng_configs.try_emplace(ng_config_buf.ng_id(), std::move(members));

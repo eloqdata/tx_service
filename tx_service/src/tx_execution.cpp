@@ -31,6 +31,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "cc_protocol.h"
 #include "ccm_scanner.h"
+#include "cluster_scale_log.h"
 #include "error_messages.h"  //CcErrorCode
 #include "local_cc_shards.h"
 #include "log.pb.h"
@@ -8017,36 +8018,8 @@ void TransactionExecution::RecoverClusterScale(
     bool dm_started,
     bool dm_finished)
 {
-    // Read new cluster config from log
-    int ng_cnt = scale_op_msg.new_ng_configs_size();
-    std::unordered_map<uint32_t, std::vector<NodeConfig>> new_ng_configs;
-    std::unordered_map<uint32_t, NodeConfig> node_configs;
-    for (int idx = 0; idx < scale_op_msg.node_configs_size(); idx++)
-    {
-        auto &node_config = scale_op_msg.node_configs(idx);
-        node_configs.try_emplace(node_config.node_id(),
-                                 node_config.node_id(),
-                                 node_config.host_name(),
-                                 node_config.port());
-    }
-    for (int ng_idx = 0; ng_idx < ng_cnt; ng_idx++)
-    {
-        int node_cnt = scale_op_msg.new_ng_configs(ng_idx).member_nodes_size();
-        int ng_id = scale_op_msg.new_ng_configs(ng_idx).ng_id();
-        std::vector<NodeConfig> ng_nodes;
-        for (int nidx = 0; nidx < node_cnt; nidx++)
-        {
-            int member_nid =
-                scale_op_msg.new_ng_configs(ng_idx).member_nodes(nidx);
-            auto &member_node_msg = node_configs[member_nid];
-            ng_nodes.emplace_back(
-                member_node_msg.node_id_,
-                member_node_msg.host_name_,
-                member_node_msg.port_,
-                scale_op_msg.new_ng_configs(ng_idx).is_candidate(nidx));
-        }
-        new_ng_configs.try_emplace(ng_id, std::move(ng_nodes));
-    }
+    std::unordered_map<uint32_t, std::vector<NodeConfig>> new_ng_configs =
+        ReadClusterConfig(scale_op_msg);
     LocalCcShards *local_shards = Sharder::Instance().GetLocalCcShards();
 
     std::unique_lock<std::mutex> lk(local_shards->op_pool_mux_);

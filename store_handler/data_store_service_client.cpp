@@ -201,7 +201,7 @@ void DataStoreServiceClient::TxConfigsToDssClusterConfig(
         bool contain_this_node = false;
         for (auto &node_config : ng_members)
         {
-            if (node_config.is_candidate_)
+            if (node_config.IsCandidate())
             {
                 if (node_config.node_id_ == node_id)
                 {

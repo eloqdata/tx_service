@@ -87,9 +87,9 @@ zone, or all of its nodes without one, and group g is led by:
 4. else the candidate that makes the largest number of groups one node leads
    as small as possible, counting steps 2 and 3 (ties to the lower node).
 
-Tx node g is the preferred leader of node group g: the group's first election
-candidate, which is not always the node whose id is g
-(`DataSubstrate::NodeGroupLogAddresses`). Step 2 applies only with
+Tx node g is the preferred leader of node group g
+([06](06-distribution-and-clustering.md)), which is not always the node whose id
+is g (`DataSubstrate::NodeGroupLogAddresses`). Step 2 applies only with
 `--txlog_route_by_node_group` (below), because only then does group g serve node
 group g. Without step 2 and without zones the start node leads, as it always
 has. Steps 2 and 4 can move a group's leader off its start
