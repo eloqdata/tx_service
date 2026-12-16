@@ -70,12 +70,7 @@ LogServer::LogServer(uint32_t node_id,
                      uint32_t check_replay_log_size_interval_sec,
                      uint64_t notify_checkpointer_threshold_size,
                      uint64_t cdc_retention_seconds)
-    : port_(port),
-      storage_path_(storage_path)
-#if defined(LOG_STATE_TYPE_RKDB_ALL)
-      ,
-      rocksdb_storage_path_(rocksdb_storage_path)
-#endif
+    : port_(port), storage_path_(storage_path)
 {
     if (log_group_replica_num < 1)
     {
@@ -113,6 +108,46 @@ LogServer::LogServer(uint32_t node_id,
         check_replay_log_size_interval_sec,
         notify_checkpointer_threshold_size,
         cdc_retention_seconds);
+}
+
+LogServer::LogServer(const std::string &ip,
+                     uint16_t port,
+                     const std::string &storage_path)
+    : port_(port), storage_path_(storage_path)
+{
+    constexpr uint32_t kSnapshotIntervalSeconds = 600;
+    // The RocksDB arguments are ignored with an in-memory log state, and it
+    // never asks for a checkpoint.
+    group_cloud_paths_valid_ =
+        raft_log_service_.AddLogReplicas(0,
+                                         {ip},
+                                         {port},
+                                         storage_path,
+                                         0,
+                                         1,
+#ifdef WITH_CLOUD_AZ_INFO
+                                         "",
+                                         "",
+#endif
+#if defined(LOG_STATE_TYPE_RKDB_ALL)
+                                         "",
+                                         0,
+#if defined(LOG_STATE_TYPE_RKDB_CLOUD)
+                                         RocksDBCloudConfig(),
+                                         0,
+#else
+                                         0,
+#endif
+                                         0,
+                                         0,
+                                         0,
+#endif
+                                         kSnapshotIntervalSeconds,
+                                         false,
+                                         0,
+                                         0,
+                                         0,
+                                         true);
 }
 
 int LogServer::Start(bool enable_brpc_builtin_services)

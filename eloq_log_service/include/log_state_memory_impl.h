@@ -4,10 +4,8 @@
 #include <memory>
 #include <utility>
 
-#include "log_utils.h"
-
-#if defined(LOG_STATE_TYPE_MEM)
 #include "log_state.h"
+#include "log_utils.h"
 
 namespace txlog
 {
@@ -108,6 +106,11 @@ private:
     size_t data_next_idx_;
 };
 
+/**
+ * @brief A log state without RocksDB: the only one of a build with
+ * WITH_LOG_STATE=MEMORY, and bootstrap's in every build. It is rebuilt from
+ * the raft log and snapshots after a restart.
+ */
 class LogStateMemoryImpl : public LogState
 {
 public:
@@ -163,4 +166,3 @@ private:
     void WriteSnapshotStatesTo(std::ofstream &os);
 };
 }  // namespace txlog
-#endif

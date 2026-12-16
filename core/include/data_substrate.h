@@ -198,8 +198,7 @@ public:
      * ApplyLogGroupLayoutSettings() handles back to their defaults, wherever
      * their values came from.
      *
-     * Bootstrap does so for its temporary log service, which has a single log
-     * node: the settings describe the cluster's log nodes.
+     * Bootstrap does so (StartBootstrapLogService).
      */
     static void ResetLogGroupLayoutSettings();
 
@@ -304,6 +303,26 @@ private:
     bool LoadCoreAndNetworkConfig(const INIReader &config_file_reader);
     bool InitializeStorageHandler(const INIReader &config_file_reader);
     bool InitializeLogService(const INIReader &config_file_reader);
+#if defined(WITH_LOG_SERVICE)
+    /**
+     * @brief Starts bootstrap's log service: this node alone, with one log
+     * group whose state is kept in memory.
+     *
+     * Bootstrap runs on one node before the cluster is up, with WAL disabled,
+     * but still logs schema operations. It cannot use the cluster's log
+     * service: the other log nodes may not run yet, the layout settings
+     * describe the cluster's log nodes, and the configured log directory and
+     * cloud paths belong to the cluster's log groups, whose data a bootstrap
+     * must neither write nor remove. Replaces the log node list and the layout
+     * settings for this process, so that the log agent follows.
+     *
+     * @param data_root The directory that holds the node's log data; the raft
+     * log goes to its subdirectory bootstrap_log_service, which Shutdown()
+     * removes.
+     * @return false if the log server did not start.
+     */
+    bool StartBootstrapLogService(const std::string &data_root);
+#endif
     bool InitializeTxService(const INIReader &config_file_reader);
     bool InitializeMetrics(const INIReader &config_file_reader);
     bool RegisterKvStoreMetrics();

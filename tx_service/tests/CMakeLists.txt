@@ -118,18 +118,23 @@ set(OWN_MAIN_TESTS
     CkptCycle-Test
 )
 
+# How Catch2 reports a test case that skipped: "test cases: 1 | 1 skipped". Not
+# its exit code, 4: Catch2 also exits with the number of failed assertions, so a
+# test case with four failures would count as skipped.
+set(CATCH_SKIPPED_REGEX "1 [|] 1 skipped")
+
 function(add_substrate_test name catch_lib)
     add_executable(${name} ${TESTS_DIR}/${name}.cpp)
     target_include_directories(${name} PRIVATE ${TESTS_DIR} ${HARNESS_DIR})
     target_link_libraries(${name} PRIVATE test_harness ${catch_lib})
     set_property(TARGET ${name} PROPERTY CXX_STANDARD 20)
     set_property(TARGET ${name} PROPERTY CXX_EXTENSIONS OFF)
-    # Catch2 exits 4 when every selected test skipped. Without this, a test that
-    # correctly opts out -- because the build lacks the backend it covers, or
-    # because it needs an env var to touch real storage -- is reported as a
-    # failure.
+    # Without this, a test that correctly opts out -- because the build lacks the
+    # backend it covers, or because it needs an env var to touch real storage --
+    # is reported as a failure.
     catch_discover_tests(${name}
-        PROPERTIES LABELS "${name}" SKIP_RETURN_CODE 4)
+        PROPERTIES LABELS "${name}"
+                   SKIP_REGULAR_EXPRESSION "${CATCH_SKIPPED_REGEX}")
 endfunction()
 
 foreach(name ${CATCH_MAIN_TESTS})
@@ -186,4 +191,5 @@ set_property(TARGET ClusterCrossNg-Test PROPERTY CXX_STANDARD 20)
 set_property(TARGET ClusterCrossNg-Test PROPERTY CXX_EXTENSIONS OFF)
 add_dependencies(ClusterCrossNg-Test txnode)
 catch_discover_tests(ClusterCrossNg-Test
-    PROPERTIES LABELS "ClusterCrossNg-Test" SKIP_RETURN_CODE 4)
+    PROPERTIES LABELS "ClusterCrossNg-Test"
+               SKIP_REGULAR_EXPRESSION "${CATCH_SKIPPED_REGEX}")

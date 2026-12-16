@@ -194,12 +194,15 @@ line keeps its value. A standalone log server takes the group count and the zone
 as flags; it routes no transactions.
 
 Bootstrap (`--bootstrap`) runs one node before the rest of the cluster is up,
-with WAL disabled. If that node would host a log server, it starts a temporary
-log service of its own instead: one log node, one log group, default layout, the
-first entry of a list of cloud paths, its data removed at the end. The cluster's
-log node list and layout settings do not apply to it, so they can already be in
-the config file. If `txlog_service_list` names only other nodes, bootstrap uses
-them, and they must be running.
+with WAL disabled, but still logs schema operations. If that node would host a
+log server, it starts a temporary log service of its own instead
+(`DataSubstrate::StartBootstrapLogService`): one log node, one log group, its
+log state in memory whatever the build's log state is, and its raft log in
+`bootstrap_log_service` next to the node's `log_service` directory, removed at
+the end. The cluster's log node list, layout settings and cloud settings do not
+apply to it, and bootstrap neither opens nor removes the cluster's log data. If
+`txlog_service_list` names only other nodes, bootstrap uses them, and they must
+be running.
 
 A log server process may host replicas of several log groups. Each group has its
 own raft and log-state directories (`<path>/<group id>`). A RocksDB Cloud log

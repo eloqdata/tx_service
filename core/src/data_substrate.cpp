@@ -381,25 +381,12 @@ void DataSubstrate::Shutdown()
     {
         LOG(INFO) << "Shutting down the internal logservice.";
         std::string storage_path = log_server_->GetStoragePath();
-#if defined(LOG_STATE_TYPE_RKDB_ALL)
-        std::string rocksdb_storage_path = log_server_->GetRocksDBStoragePath();
-#endif
         log_server_ = nullptr;
         if (core_config_.bootstrap)
         {
             std::error_code ec;
-#if defined(LOG_STATE_TYPE_RKDB_ALL)
-            // Remove rocksdb storage path for bootstrap mode
-            LOG(INFO) << "Removing rocksdb storage path after bootstrap: "
-                      << rocksdb_storage_path;
-            std::filesystem::remove_all(rocksdb_storage_path, ec);
-            if (ec)
-            {
-                LOG(ERROR) << "Failed to remove rocksdb storage path: "
-                           << ec.message();
-            }
-#endif
-            // Remove log storage path for bootstrap mode
+            // The data of bootstrap's own log service
+            // (StartBootstrapLogService).
             LOG(INFO) << "Removing log storage path after bootstrap: "
                       << storage_path;
             if (storage_path.find("local://") == 0)

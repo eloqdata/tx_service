@@ -24,10 +24,10 @@
  * @brief Bootstrap of a multi-node cluster with log group layout settings.
  *
  * Bootstrap starts one node of the cluster alone, with a temporary log
- * service, so neither the cluster's log node list nor its log group layout
- * may reach that log service: the layout would be invalid for a single log
- * node, and log groups with replicas on nodes that do not run elect no
- * leader.
+ * service, so nothing the cluster's log service is configured with may reach
+ * it: the layout would be invalid for a single log node, log groups with
+ * replicas on nodes that do not run elect no leader, and the log directory and
+ * cloud paths belong to the cluster's log groups.
  */
 
 // clang-format off
@@ -59,6 +59,7 @@ enum ExitCode
     kInitFailed = 10,
     kStartFailed = 11,
     kWrongLogService = 12,
+    kLogDataTouched = 13,
 };
 
 /**
@@ -67,10 +68,12 @@ enum ExitCode
  *
  * @param cluster_settings Lines for the config file's [cluster] section; each
  * LOG1, LOG2 and LOG3 is replaced with a tx node's log address.
+ * @param local_settings Lines for its [local] section.
  * @return The child's exit code, or the negated signal that ended it: SIGALRM
  * if it did not finish in time.
  */
-int Bootstrap(std::string cluster_settings)
+int Bootstrap(std::string cluster_settings,
+              const std::string &local_settings = "")
 {
     const uint16_t port = txservice::test::ReserveTxPortWindow();
     const std::string host = "127.0.0.1:";
@@ -94,7 +97,11 @@ int Bootstrap(std::string cluster_settings)
     const std::filesystem::path dir =
         std::filesystem::temp_directory_path() /
         ("log_bootstrap_test_" + std::to_string(getpid()));
-    std::filesystem::create_directories(dir);
+    // What the node's own log service keeps, also in a RocksDB log state.
+    const std::filesystem::path log_data =
+        dir / "data" / "log_service" / "rocksdb" / "0" / "CURRENT";
+    std::filesystem::create_directories(log_data.parent_path());
+    std::ofstream(log_data) << "MANIFEST-000001";
     const std::string config = (dir / "node.ini").string();
     std::ofstream(config) << "[local]\n"
                           << "bootstrap = true\n"
@@ -107,7 +114,7 @@ int Bootstrap(std::string cluster_settings)
                           << "node_memory_limit_mb = 1024\n"
                           << "enable_data_store = false\n"
                           << "enable_cache_replacement = false\n"
-                          << "[cluster]\n"
+                          << local_settings << "[cluster]\n"
                           << "tx_ip_port_list = " << tx_nodes << "\n"
                           << cluster_settings;
 
@@ -134,34 +141,49 @@ int Bootstrap(std::string cluster_settings)
     }
     int status = 0;
     REQUIRE(waitpid(child, &status, 0) == child);
+    int result = WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+    if (result == kBootstrapped &&
+        (!std::filesystem::exists(log_data) ||
+         std::filesystem::exists(dir / "data" / "bootstrap_log_service")))
+    {
+        result = kLogDataTouched;
+    }
     std::filesystem::remove_all(dir);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status);
+    return result;
 }
 }  // namespace
 
-TEST_CASE("Bootstrap needs no other node, whatever the log layout",
+TEST_CASE("Bootstrap without log settings", "[LogBootstrap]")
+{
+    CHECK(Bootstrap("") == kBootstrapped);
+}
+
+TEST_CASE("Bootstrap of a cluster with a log group per tx node",
           "[LogBootstrap]")
 {
-    SECTION("No layout settings")
-    {
-        CHECK(Bootstrap("") == kBootstrapped);
-    }
+    CHECK(Bootstrap("txlog_group_count = 3\n"
+                    "txlog_route_by_node_group = true\n") == kBootstrapped);
+}
 
-    SECTION("A log group per tx node")
-    {
-        CHECK(Bootstrap("txlog_group_count = 3\n"
-                        "txlog_route_by_node_group = true\n") == kBootstrapped);
-    }
+TEST_CASE("Bootstrap of a cluster with zones", "[LogBootstrap]")
+{
+    CHECK(Bootstrap("txlog_node_zones = a,a,a\n"
+                    "txlog_leader_zone = a\n") == kBootstrapped);
+}
 
-    SECTION("Zones")
-    {
-        CHECK(Bootstrap("txlog_node_zones = a,a,a\n"
-                        "txlog_leader_zone = a\n") == kBootstrapped);
-    }
+TEST_CASE("Bootstrap with a log node list that names the tx nodes",
+          "[LogBootstrap]")
+{
+    CHECK(Bootstrap("txlog_service_list = LOG1,LOG2,LOG3\n"
+                    "txlog_group_count = 3\n") == kBootstrapped);
+}
 
-    SECTION("A log node list that names the tx nodes")
-    {
-        CHECK(Bootstrap("txlog_service_list = LOG1,LOG2,LOG3\n"
-                        "txlog_group_count = 3\n") == kBootstrapped);
-    }
+TEST_CASE("Bootstrap uses no cloud storage for its log", "[LogBootstrap]")
+{
+    // Nothing listens on the endpoint's port, and the first path is empty: a
+    // build with a RocksDB Cloud log state could not open either.
+    CHECK(Bootstrap("txlog_group_count = 3\n",
+                    "txlog_rocksdb_cloud_s3_endpoint_url = http://127.0.0.1:1\n"
+                    "txlog_rocksdb_cloud_object_path = ,g1,g2\n") ==
+          kBootstrapped);
 }

@@ -63,6 +63,24 @@ public:
               uint64_t notify_checkpointer_threshold_size = 128 * 1024 * 1024,
               uint64_t cdc_retention_seconds = 0);
 
+    /**
+     * @brief A log server of one node that keeps its log state in memory.
+     *
+     * For a log service that does not outlive this process's run, as
+     * bootstrap's: whatever the binary's log state is, it opens no RocksDB and
+     * no cloud storage. Its raft log is on disk, under the storage path. It
+     * hosts one log group; the log group layout flags must be at their
+     * defaults, as any other layout is invalid for one node.
+     *
+     * @param ip The address it listens on.
+     * @param port The port it listens on.
+     * @param storage_path Directory of the raft log, with its "local://"
+     * prefix.
+     */
+    LogServer(const std::string &ip,
+              uint16_t port,
+              const std::string &storage_path);
+
     ~LogServer()
     {
         brpc_server_.Stop(0);  // legacy parameter. Just pass in 0.
@@ -99,13 +117,6 @@ public:
         return storage_path_;
     }
 
-#if defined(LOG_STATE_TYPE_RKDB_ALL)
-    const std::string &GetRocksDBStoragePath() const
-    {
-        return rocksdb_storage_path_;
-    }
-#endif
-
 private:
     brpc::Server brpc_server_;
     LogServiceImpl raft_log_service_;
@@ -120,9 +131,6 @@ private:
     bool group_cloud_paths_valid_{false};
 
     std::string storage_path_{""};
-#if defined(LOG_STATE_TYPE_RKDB_ALL)
-    std::string rocksdb_storage_path_{""};
-#endif
 
     void SetCommandLineOptions();
 };

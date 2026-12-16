@@ -1,7 +1,5 @@
 #include "log_state_memory_impl.h"
 
-#if defined(LOG_STATE_TYPE_MEM)
-
 namespace txlog
 {
 void LogStateMemoryImpl::AddLogItem(uint32_t cc_ng_id,
@@ -253,4 +251,3 @@ void LogStateMemoryImpl::WriteSnapshotStatesTo(std::ofstream &os)
     }
 }
 }  // namespace txlog
-#endif

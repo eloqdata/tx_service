@@ -88,6 +88,8 @@ public:
      * @param notify_checkpointer_threshold_size Replay log size that asks for
      * a checkpoint.
      * @param cdc_retention_seconds How long change data is kept for CDC scans.
+     * @param in_memory_log_state Keeps the log state in memory, whatever the
+     * binary's log state is; the RocksDB and cloud settings are ignored.
      * @return false if the cloud paths are invalid for this node; nothing has
      * been added then.
      */
@@ -118,7 +120,8 @@ public:
                         bool enable_request_checkpoint,
                         uint32_t check_replay_log_size_interval_sec,
                         uint64_t notify_checkpointer_threshold_size,
-                        uint64_t cdc_retention_seconds = 0)
+                        uint64_t cdc_retention_seconds = 0,
+                        bool in_memory_log_state = false)
     {
         std::pair<std::unordered_map<uint32_t, LogUtil::RaftGroupConfig>,
                   uint32_t>
@@ -144,15 +147,18 @@ public:
         // ignored then (LogStateRocksDBCloudImpl parses the URL on open).
         const bool by_url = rocksdb_cloud_config.IsOssUrlConfigured();
         std::unordered_map<uint32_t, GroupCloudPaths> cloud_paths;
-        const std::string cloud_err = ResolveGroupCloudPaths(
-            by_url ? rocksdb_cloud_config.oss_url_
-                   : rocksdb_cloud_config.object_path_,
-            by_url,
-            rocksdb_cloud_config.archive_object_path_,
-            start_log_group_id,
-            static_cast<uint32_t>(log_raft_group_config.first.size()),
-            hosted_group_ids,
-            &cloud_paths);
+        const std::string cloud_err =
+            in_memory_log_state
+                ? ""
+                : ResolveGroupCloudPaths(
+                      by_url ? rocksdb_cloud_config.oss_url_
+                             : rocksdb_cloud_config.object_path_,
+                      by_url,
+                      rocksdb_cloud_config.archive_object_path_,
+                      start_log_group_id,
+                      static_cast<uint32_t>(log_raft_group_config.first.size()),
+                      hosted_group_ids,
+                      &cloud_paths);
         if (!cloud_err.empty())
         {
             LOG(ERROR) << "Log service node " << node_id
@@ -195,18 +201,21 @@ public:
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
                     RocksDBCloudConfig group_cloud_config =
                         rocksdb_cloud_config;
-                    const GroupCloudPaths &group_paths =
-                        cloud_paths.at(log_group_id);
-                    (by_url ? group_cloud_config.oss_url_
-                            : group_cloud_config.object_path_) =
-                        group_paths.location;
-                    group_cloud_config.archive_object_path_ =
-                        group_paths.archive_path;
-                    LOG(INFO)
-                        << "Log group " << log_group_id << " RocksDB Cloud "
-                        << (by_url ? "OSS URL " : "object path ")
-                        << group_paths.location << ", archive path "
-                        << group_paths.archive_path;
+                    if (!in_memory_log_state)
+                    {
+                        const GroupCloudPaths &group_paths =
+                            cloud_paths.at(log_group_id);
+                        (by_url ? group_cloud_config.oss_url_
+                                : group_cloud_config.object_path_) =
+                            group_paths.location;
+                        group_cloud_config.archive_object_path_ =
+                            group_paths.archive_path;
+                        LOG(INFO)
+                            << "Log group " << log_group_id << " RocksDB Cloud "
+                            << (by_url ? "OSS URL " : "object path ")
+                            << group_paths.location << ", archive path "
+                            << group_paths.archive_path;
+                    }
 #endif
 
                     std::string log_group("lg");
@@ -241,7 +250,8 @@ public:
                         enable_request_checkpoint,
                         check_replay_log_size_interval_sec,
                         notify_checkpointer_threshold_size,
-                        cdc_retention_seconds);
+                        cdc_retention_seconds,
+                        in_memory_log_state);
                 }
             }
         }

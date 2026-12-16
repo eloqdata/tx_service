@@ -162,6 +162,33 @@ DataSubstrate::NodeGroupLogAddresses(
     return addresses;
 }
 
+#if defined(WITH_LOG_SERVICE)
+bool DataSubstrate::StartBootstrapLogService(const std::string &data_root)
+{
+    const std::string &ip = network_config_.local_ip;
+    const uint16_t port = network_config_.local_port + 2;
+    log_service_config_.txlog_ips.assign(1, ip);
+    log_service_config_.txlog_ports.assign(1, port);
+    log_service_config_.txlog_group_replica_num = 1;
+    // The log agent, too, computes the log groups from the settings.
+    ResetLogGroupLayoutSettings();
+
+    // Not the directory the node's log server will use: Shutdown() removes
+    // this one.
+    const std::string log_path =
+        "local://" + data_root + "/bootstrap_log_service";
+    log_server_ = std::make_unique<::txlog::LogServer>(ip, port, log_path);
+    LOG(INFO) << "Bootstrap runs its own log service on port " << port
+              << ", in " << log_path;
+    if (log_server_->Start() != 0)
+    {
+        LOG(ERROR) << "Failed to start the log service of bootstrap.";
+        return false;
+    }
+    return true;
+}
+#endif
+
 bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
 {
     std::string txlog_service =
@@ -180,16 +207,10 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
         !CheckCommandLineFlagIsDefault("log_service_data_path")
             ? FLAGS_log_service_data_path
             : config_reader.GetString("local", "log_service_data_path", "");
-    std::string log_path("local://");
-    if (log_service_data_path.empty())
-    {
-        log_path.append(core_config_.data_path);
-    }
-    else
-    {
-        log_path.append(log_service_data_path);
-    }
-    log_path.append("/log_service");
+    const std::string &log_data_root = log_service_data_path.empty()
+                                           ? core_config_.data_path
+                                           : log_service_data_path;
+    const std::string log_path = "local://" + log_data_root + "/log_service";
     log_service_config_.txlog_group_replica_num = txlog_group_replica_num;
     std::vector<std::string> &txlog_ips = log_service_config_.txlog_ips;
     std::vector<uint16_t> &txlog_ports = log_service_config_.txlog_ports;
@@ -270,19 +291,9 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
             }
         }
 
-        // Bootstrap runs on one node before the cluster is up, and removes its
-        // log server's data at the end. That log server forms a log service of
-        // its own: the other log nodes may not run yet, and the layout
-        // settings describe the cluster's log nodes. A bootstrapping node that
-        // hosts no log server uses the listed ones, as they are.
-        [[maybe_unused]] const bool bootstrap_log_service =
-            core_config_.bootstrap && host_log_server;
-        if (bootstrap_log_service)
+        if (core_config_.bootstrap && host_log_server)
         {
-            txlog_node_id = 0;
-            txlog_ips.assign(1, network_config_.local_ip);
-            txlog_ports.assign(1, log_server_port);
-            ResetLogGroupLayoutSettings();
+            return StartBootstrapLogService(log_data_root);
         }
 
         // The log group layout uses them for the leader zone and, when
@@ -520,21 +531,11 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
                 txlog_rocksdb_cloud_config.log_purger_starting_second_ =
                     log_purger_tm.tm_sec;
             }
-            // Bootstrap's own log service has one log group: of a list with
-            // one location per log group it uses the first, group 0's.
-            if (bootstrap_log_service)
-            {
-                txlog_rocksdb_cloud_config.object_path_ =
-                    txlog::SplitCloudPathList(
-                        txlog_rocksdb_cloud_config.object_path_)
-                        .front();
-            }
             // A single OSS URL is used without surrounding blanks, as each
             // entry of a list is (SplitCloudPathList), so that the URL parsed
             // here is the one each log group opens.
-            if (bootstrap_log_service ||
-                txlog_rocksdb_cloud_config.oss_url_.find(',') ==
-                    std::string::npos)
+            if (txlog_rocksdb_cloud_config.oss_url_.find(',') ==
+                std::string::npos)
             {
                 txlog_rocksdb_cloud_config.oss_url_ =
                     txlog::SplitCloudPathList(
@@ -619,13 +620,6 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
                           "txlog_rocksdb_cloud_archive_object_path",
                           txlog::DefaultArchivePaths(
                               txlog_rocksdb_cloud_config.object_path_));
-            if (bootstrap_log_service)
-            {
-                txlog_rocksdb_cloud_config.archive_object_path_ =
-                    txlog::SplitCloudPathList(
-                        txlog_rocksdb_cloud_config.archive_object_path_)
-                        .front();
-            }
 
             txlog_rocksdb_cloud_config.archive_move_interval_seconds_ =
                 !CheckCommandLineFlagIsDefault(
@@ -636,56 +630,30 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
                           "txlog_rocksdb_cloud_archive_move_interval_seconds",
                           FLAGS_txlog_rocksdb_cloud_archive_move_interval_seconds);
 
-            if (core_config_.bootstrap)
-            {
-                log_server_ = std::make_unique<::txlog::LogServer>(
-                    txlog_node_id,
-                    log_server_port,
-                    txlog_ips,
-                    txlog_ports,
-                    log_path,
-                    0,
-                    txlog_group_replica_num,
+            log_server_ = std::make_unique<::txlog::LogServer>(
+                txlog_node_id,
+                log_server_port,
+                txlog_ips,
+                txlog_ports,
+                log_path,
+                0,
+                txlog_group_replica_num,
 #ifdef WITH_CLOUD_AZ_INFO
-                    FLAGS_txlog_rocksdb_cloud_prefer_zone,
-                    FLAGS_txlog_rocksdb_cloud_current_zone,
+                FLAGS_txlog_rocksdb_cloud_prefer_zone,
+                FLAGS_txlog_rocksdb_cloud_current_zone,
 #endif
-                    txlog_rocksdb_storage_path,
-                    txlog_rocksdb_scan_threads,
-                    txlog_rocksdb_cloud_config,
-                    FLAGS_txlog_in_mem_data_log_queue_size_high_watermark,
-                    txlog_rocksdb_max_write_buffer_number,
-                    txlog_rocksdb_max_background_jobs,
-                    txlog_rocksdb_target_file_size_base_val,
-                    logserver_snapshot_interval);
-            }
-            else
-            {
-                log_server_ = std::make_unique<::txlog::LogServer>(
-                    txlog_node_id,
-                    log_server_port,
-                    txlog_ips,
-                    txlog_ports,
-                    log_path,
-                    0,
-                    txlog_group_replica_num,
-#ifdef WITH_CLOUD_AZ_INFO
-                    FLAGS_txlog_rocksdb_cloud_prefer_zone,
-                    FLAGS_txlog_rocksdb_cloud_current_zone,
-#endif
-                    txlog_rocksdb_storage_path,
-                    txlog_rocksdb_scan_threads,
-                    txlog_rocksdb_cloud_config,
-                    FLAGS_txlog_in_mem_data_log_queue_size_high_watermark,
-                    txlog_rocksdb_max_write_buffer_number,
-                    txlog_rocksdb_max_background_jobs,
-                    txlog_rocksdb_target_file_size_base_val,
-                    logserver_snapshot_interval,
-                    enable_txlog_request_checkpoint,
-                    check_replay_log_size_interval_sec,
-                    notify_checkpointer_threshold_size_val,
-                    txlog_cdc_retention_seconds);
-            }
+                txlog_rocksdb_storage_path,
+                txlog_rocksdb_scan_threads,
+                txlog_rocksdb_cloud_config,
+                FLAGS_txlog_in_mem_data_log_queue_size_high_watermark,
+                txlog_rocksdb_max_write_buffer_number,
+                txlog_rocksdb_max_background_jobs,
+                txlog_rocksdb_target_file_size_base_val,
+                logserver_snapshot_interval,
+                enable_txlog_request_checkpoint,
+                check_replay_log_size_interval_sec,
+                notify_checkpointer_threshold_size_val,
+                txlog_cdc_retention_seconds);
 #else
             size_t txlog_rocksdb_sst_files_size_limit_val =
                 !CheckCommandLineFlagIsDefault(
@@ -698,46 +666,25 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
                           FLAGS_txlog_rocksdb_sst_files_size_limit));
 
             // Start internal logserver.
-            if (core_config_.bootstrap)
-            {
-                log_server_ = std::make_unique<::txlog::LogServer>(
-                    txlog_node_id,
-                    log_server_port,
-                    txlog_ips,
-                    txlog_ports,
-                    log_path,
-                    0,
-                    txlog_group_replica_num,
-                    txlog_rocksdb_storage_path,
-                    txlog_rocksdb_scan_threads,
-                    txlog_rocksdb_sst_files_size_limit_val,
-                    txlog_rocksdb_max_write_buffer_number,
-                    txlog_rocksdb_max_background_jobs,
-                    txlog_rocksdb_target_file_size_base_val,
-                    logserver_snapshot_interval);
-            }
-            else
-            {
-                log_server_ = std::make_unique<::txlog::LogServer>(
-                    txlog_node_id,
-                    log_server_port,
-                    txlog_ips,
-                    txlog_ports,
-                    log_path,
-                    0,
-                    txlog_group_replica_num,
-                    txlog_rocksdb_storage_path,
-                    txlog_rocksdb_scan_threads,
-                    txlog_rocksdb_sst_files_size_limit_val,
-                    txlog_rocksdb_max_write_buffer_number,
-                    txlog_rocksdb_max_background_jobs,
-                    txlog_rocksdb_target_file_size_base_val,
-                    logserver_snapshot_interval,
-                    enable_txlog_request_checkpoint,
-                    check_replay_log_size_interval_sec,
-                    notify_checkpointer_threshold_size_val,
-                    txlog_cdc_retention_seconds);
-            }
+            log_server_ = std::make_unique<::txlog::LogServer>(
+                txlog_node_id,
+                log_server_port,
+                txlog_ips,
+                txlog_ports,
+                log_path,
+                0,
+                txlog_group_replica_num,
+                txlog_rocksdb_storage_path,
+                txlog_rocksdb_scan_threads,
+                txlog_rocksdb_sst_files_size_limit_val,
+                txlog_rocksdb_max_write_buffer_number,
+                txlog_rocksdb_max_background_jobs,
+                txlog_rocksdb_target_file_size_base_val,
+                logserver_snapshot_interval,
+                enable_txlog_request_checkpoint,
+                check_replay_log_size_interval_sec,
+                notify_checkpointer_threshold_size_val,
+                txlog_cdc_retention_seconds);
 #endif
 #endif
             DLOG(INFO) << "Log server started, node_id: " << txlog_node_id
