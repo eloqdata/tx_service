@@ -288,13 +288,28 @@ uint32_t LogAgent::LogGroupIdOfTx(uint64_t tx_number)
     }
     if (route_by_node_group_)
     {
-        // The node group id is the log group id, modulo the group count: a
-        // node group added at runtime, as log groups cannot be, shares an
-        // existing group. Group ids run from first_log_group_id_.
-        const uint32_t ng = txservice::TxNumberNodeGroup(tx_number);
-        return first_log_group_id_ + ng % log_group_cnt_;
+        return NodeGroupRuleLogGroupId(txservice::TxNumberNodeGroup(tx_number));
     }
     return log_group_ids_[tx_number % log_group_cnt_];
+}
+
+std::optional<uint32_t> LogAgent::LogGroupIdOfNodeGroup(uint32_t cc_ng_id)
+{
+    std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
+    if (!route_by_node_group_)
+    {
+        return std::nullopt;
+    }
+    return NodeGroupRuleLogGroupId(cc_ng_id);
+}
+
+uint32_t LogAgent::NodeGroupRuleLogGroupId(uint32_t cc_ng_id) const
+{
+    assert(log_group_cnt_ > 0);
+    // The node group id is the log group id, modulo the group count: a node
+    // group added at runtime, as log groups cannot be, shares an existing
+    // group. Group ids run from first_log_group_id_.
+    return first_log_group_id_ + cc_ng_id % log_group_cnt_;
 }
 
 std::shared_ptr<brpc::Channel> LogAgent::GetChannel(uint32_t log_group_id)

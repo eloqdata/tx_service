@@ -105,6 +105,11 @@ public:
         return log_agent_.LogGroupIdOfTx(tx_number);
     }
 
+    std::optional<uint32_t> LogGroupIdOfNodeGroup(uint32_t cc_ng_id) override
+    {
+        return log_agent_.LogGroupIdOfNodeGroup(cc_ng_id);
+    }
+
     void RefreshLeader(uint32_t log_group_id) override
     {
         log_agent_.RefreshLeader(log_group_id);

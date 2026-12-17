@@ -184,6 +184,23 @@ public:
     virtual uint32_t GetLogGroupId(uint64_t tx_number) = 0;
 
     /**
+     * @brief The log group of a node group's unpinned transactions, if the
+     * routing rule gives them one.
+     *
+     * A recovering leader uses it to tell which log groups can know its
+     * node group's latest transaction numbers: this group and log group 0,
+     * which holds the pinned ones, or every group.
+     * @param cc_ng_id The node group that coordinated the transactions.
+     * @return With --txlog_route_by_node_group, the group GetLogGroupId()
+     * maps them to; otherwise std::nullopt: they spread over every group.
+     */
+    virtual std::optional<uint32_t> LogGroupIdOfNodeGroup(
+        [[maybe_unused]] uint32_t cc_ng_id)
+    {
+        return std::nullopt;
+    }
+
+    /**
      * @brief Id of the log group at an index, for walking all groups (e.g.
      * per-group metrics).
      * @param log_group_idx index in [0, LogGroupCount())

@@ -39,7 +39,9 @@
 #include "local_cc_shards.h"
 #include "metrics.h"
 #include "sharder.h"
+#include "tx_number.h"
 #include "tx_service_common.h"
+#include "txlog.h"
 #include "util.h"
 
 namespace txservice::fault
@@ -101,18 +103,20 @@ void CcNode::FinishLogGroupReplay(uint32_t log_group_id,
     // log groups
     UpdateCkptTs(last_ckpt_ts);
 
-    // native cc node finishes log replay from its bound log group, set
-    // starting txn numbers of local cc shards. Since only native cc_node can
-    // start transaction. The native node group is the one this node leads or
-    // is a standby of; its id need not be the node's.
-    // each ccshard reads tx_ident_ in NewTx(), which is concurrent with this
-    // write, native cc node's leader_term_ synchronizes them.
-    // Since cc_node is not bound to specific log node group, finally the
-    // cc_shard will be setup with the MAX last_committed_txn_no from all log
-    // groups
-    if (ng_id_ == Sharder::Instance().NativeNodeGroup())
+    // Only the native node group's transactions take their numbers from this
+    // node's counters. The native node group is the one this node leads or is
+    // a standby of; its id need not be the node's. A report counts if its log
+    // group can hold the node group's transactions, and is compared with the
+    // ones before it, allowing for the counter wrapping around. The order the
+    // reports arrive in does not matter: under the hash rule every log
+    // group's number is recent, and under node group routing at most two
+    // count. The counters are set once every log group has reported.
+    const bool native = ng_id_ == Sharder::Instance().NativeNodeGroup();
+    if (native && ReportsLatestTxIdentity(log_group_id) &&
+        (!replay_latest_txn_no_.has_value() ||
+         TxIdentityNotBefore(latest_committed_txn_no, *replay_latest_txn_no_)))
     {
-        local_cc_shards_.SetTxIdent(latest_committed_txn_no);
+        replay_latest_txn_no_ = latest_committed_txn_no;
     }
 
     auto lg_it = recovered_log_groups_.emplace(log_group_id);
@@ -121,6 +125,13 @@ void CcNode::FinishLogGroupReplay(uint32_t log_group_id,
         // reset the recovered_log_groups_ since we have finished the log replay
         // work for the current term.
         recovered_log_groups_.clear();
+
+        // NewTx() reads the counters once the leader term is set below.
+        if (native && replay_latest_txn_no_.has_value())
+        {
+            local_cc_shards_.SetTxIdent(*replay_latest_txn_no_);
+        }
+        replay_latest_txn_no_.reset();
 
         candidate_term = Sharder::Instance().CandidateLeaderTerm(ng_id_);
         Sharder::Instance().SetLeaderTerm(ng_id_, candidate_term);
@@ -131,6 +142,24 @@ void CcNode::FinishLogGroupReplay(uint32_t log_group_id,
 
         Sharder::Instance().NodeGroupFinishRecovery(ng_id_);
     }
+}
+
+bool CcNode::ReportsLatestTxIdentity(uint32_t log_group_id) const
+{
+    TxLog *txlog = Sharder::Instance().GetLogAgent();
+    if (txlog == nullptr)
+    {
+        return true;
+    }
+    const std::optional<uint32_t> own_log_group =
+        txlog->LogGroupIdOfNodeGroup(ng_id_);
+    if (!own_log_group.has_value())
+    {
+        return true;
+    }
+    // Log group 0 is the one any pinned transaction number maps to.
+    return log_group_id == *own_log_group ||
+           log_group_id == txlog->GetLogGroupId(kTxNumberPinnedToLogGroup0);
 }
 
 int64_t CcNode::PinData()
@@ -391,6 +420,7 @@ bool CcNode::OnLeaderStart(int64_t term,
         // new leader will send ReplayLog request to logservice to replay logs.
         // It should reset the recovered_log_groups_ ahead.
         recovered_log_groups_.clear();
+        replay_latest_txn_no_.reset();
     }
 
     if (metrics::enable_metrics)

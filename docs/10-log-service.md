@@ -316,6 +316,18 @@ in parallel. The tx side orders metadata before ordinary data and publishes its
 leader term only after all groups finish. The replay list carries the cluster
 gate slot after cluster-scale and before schema metadata.
 
+Each group's finish message also carries the latest transaction identity it has
+committed for the NG: the low 32 bits of a transaction number, a per-core
+counter that wraps around. The log service tracks it with a wraparound-aware
+comparison (`TxIdentityNotBefore`, `tx_number.h`), which assumes identities in
+use span less than half the counter's range. The recovering leader combines the
+reports with the same comparison and, just before it publishes its leader term,
+sets its cores' counters to the next identity (`CcNode::FinishLogGroupReplay`).
+Only groups that can hold the NG's transactions count: every group under the
+hash rule; under `--txlog_route_by_node_group` the NG's own group and log group
+0, which holds its pinned transactions, as the others report identities they
+never saw.
+
 The tx node sends each log group one bounded replay request per attempt
 (`LogAgent::ReplayLogOnce`) and asks again only a group that opened no replay
 stream, since a lost request, a group without a leader and a lost reply look
@@ -415,5 +427,6 @@ replica and `cdc_scan_parked_requests` on the leader, labelled by `lg_id`.
 | Per-log-group CDC metrics | `eloq_log_service/include/log_service_metrics.h` |
 | Data-log bundling: the sender's bundler, the bundle RPC and its apply path, with focused tests | `tx_service/tx-log-protos/log_agent.cpp`; `eloq_log_service/src/log_instance.cpp`; `tx_service/tx-log-protos/log_util.h`; `tx_service/tests/LogAgentBundle-Test.cpp`; `eloq_log_service/test/LogBundleFraming-Test.cpp` |
 | Bounded replay requests and shipping replacement | `tx_service/tx-log-protos/log_agent.cpp`; `eloq_log_service/include/log_shipping_agent.h`; `tx_service/src/fault/log_replay_service.cpp` |
+| A recovering leader continues its NG's transaction identities across the counter's wraparound | `tx_service/src/fault/cc_node.cpp`; `tx_service/tx-log-protos/tx_number.h`; `eloq_log_service/include/log_state.h`; `tx_service/tests/NodeRole-Test.cpp` |
 | CDC scan, long poll, gate slot and schema-op state have focused tests | `eloq_log_service/test/CdcScan-Test.cpp`; `eloq_log_service/test/CdcLongPoll-Test.cpp`; `eloq_log_service/test/LogStateClusterGate-Test.cpp`; `eloq_log_service/test/LogStateSchemaOp-Test.cpp`; `tx_service/tests/LogAgentCdc-Test.cpp` |
 | Replicated writes, replay and snapshot recovery have focused service tests | `eloq_log_service/test/write_log_test.cpp`; `eloq_log_service/test/async_write_log_test.cpp`; `eloq_log_service/test/rocksdb_test.cpp`; `eloq_log_service/test/log_server_rocksdb_cloud_tests.cpp`; `eloq_log_service/test/log_snapshot_test.cpp`; `eloq_log_service/test/log_snapshot_stream_test.cpp` |

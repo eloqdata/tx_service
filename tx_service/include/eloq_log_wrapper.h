@@ -162,6 +162,11 @@ public:
         return log_agent_.LogGroupIdOfTx(tx_number);
     }
 
+    std::optional<uint32_t> LogGroupIdOfNodeGroup(uint32_t cc_ng_id) override
+    {
+        return log_agent_.LogGroupIdOfNodeGroup(cc_ng_id);
+    }
+
     uint32_t LogGroupIdAt(uint32_t log_group_idx) override
     {
         return log_agent_.LogGroupId(log_group_idx);

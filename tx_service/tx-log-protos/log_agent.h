@@ -279,6 +279,16 @@ public:
     uint32_t LogGroupIdOfTx(uint64_t tx_number);
 
     /**
+     * @brief The log group of a node group's unpinned transactions, if the
+     * routing rule gives them one.
+     * @param cc_ng_id The node group that coordinated the transactions.
+     * @return With --txlog_route_by_node_group, the group LogGroupIdOfTx()
+     * maps them to; with the hash rule, std::nullopt: they spread over every
+     * group.
+     */
+    std::optional<uint32_t> LogGroupIdOfNodeGroup(uint32_t cc_ng_id);
+
+    /**
      * @brief The number of log group replica. Default value is 3, which is
      * defined in log_server.h.
      */
@@ -588,6 +598,16 @@ private:
      * group count, rather than to the group at tx_number % group count.
      */
     bool route_by_node_group_{false};
+
+    /**
+     * @brief The node group rule: the log group of a node group's unpinned
+     * transactions under --txlog_route_by_node_group.
+     * @note The caller holds config_map_mutex_.
+     * @param cc_ng_id The coordinator's node group.
+     * @return The log group id.
+     */
+    uint32_t NodeGroupRuleLogGroupId(uint32_t cc_ng_id) const;
+
     std::unordered_map<uint32_t, LogUtil::RaftGroupConfig>
         log_group_config_map_;
 

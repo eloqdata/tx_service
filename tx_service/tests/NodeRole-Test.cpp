@@ -25,10 +25,12 @@
  * with standbys: assigned from the config, given back by every stored form,
  * which holds a candidate flag only, and kept up by scaling. Also the cluster
  * scale log, which must hold every member's address, and the transaction
- * numbers of a standby that takes over a node group whose id is not its own.
+ * numbers of a standby that takes over a node group whose id is not its own,
+ * which log replay restores across the counter's wraparound.
  */
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <catch2/catch_all.hpp>
@@ -58,6 +60,12 @@
 #include "util.h"
 #undef private
 #undef protected
+
+#include <gflags/gflags.h>
+
+#include <optional>
+
+#include "eloq_log_wrapper.h"
 
 namespace txservice
 {
@@ -158,6 +166,106 @@ struct ShardsFixture
     NgConfigs ng_configs{ThreeTxNodesWithStandbys()};   ///< The cluster.
     LocalCcShards shards;  ///< The shards of node 3, standby a1.
 };
+
+/** The term in which a node group recovers. */
+constexpr int64_t kTerm = 5;
+
+/** A log group's id and its latest committed identity for a node group. */
+using ReplayReport = std::pair<uint32_t, uint32_t>;
+
+/**
+ * Makes a node group this node's native one, and puts the Sharder state and
+ * log agent back when the test ends.
+ */
+struct NativeNodeGroup
+{
+    /**
+     * @brief Sets the native node group.
+     * @param ng_id The node group this node leads or is a standby of.
+     */
+    explicit NativeNodeGroup(NodeGroupId ng_id)
+    {
+        Sharder &sharder = Sharder::Instance();
+        sharder.native_ng_ = ng_id;
+        sharder.cc_nodes_init_.store(true);  // terms read as -1 before
+    }
+
+    ~NativeNodeGroup()
+    {
+        Sharder &sharder = Sharder::Instance();
+        for (NodeGroupId ng : {0, 1, 2})
+        {
+            sharder.SetLeaderTerm(ng, -1);
+            sharder.SetCandidateTerm(ng, -1);
+        }
+        sharder.cc_nodes_init_.store(false);
+        sharder.log_agent_.reset();
+    }
+
+    NativeNodeGroup(const NativeNodeGroup &) = delete;
+    NativeNodeGroup &operator=(const NativeNodeGroup &) = delete;
+};
+
+/**
+ * @brief Recovers a node group from the reports the log groups send at the
+ * end of their replay.
+ * @param shards The node's shards.
+ * @param ng_id The recovering node group.
+ * @param reports One report per log group, in arrival order.
+ * @return The identity every core starts its next transaction with.
+ */
+uint32_t Recover(LocalCcShards &shards,
+                 NodeGroupId ng_id,
+                 const std::vector<ReplayReport> &reports)
+{
+    Sharder &sharder = Sharder::Instance();
+    sharder.SetLeaderTerm(ng_id, -1);
+    sharder.SetCandidateTerm(ng_id, kTerm);
+    const uint32_t before = shards.cc_shards_.front()->next_tx_ident_;
+    fault::CcNode node(ng_id, 3, shards, static_cast<uint32_t>(reports.size()));
+    for (const auto &[log_group_id, identity] : reports)
+    {
+        // Nothing changes until every log group has reported.
+        REQUIRE(sharder.LeaderTerm(ng_id) == -1);
+        REQUIRE(shards.cc_shards_.front()->next_tx_ident_ == before);
+        node.FinishLogGroupReplay(log_group_id, kTerm, identity, 1);
+    }
+    REQUIRE(sharder.LeaderTerm(ng_id) == kTerm);
+    const uint32_t next = shards.cc_shards_.front()->next_tx_ident_;
+    for (const auto &shard : shards.cc_shards_)
+    {
+        REQUIRE(shard->next_tx_ident_ == next);
+    }
+    return next;
+}
+
+/**
+ * @brief Recovers a node group from the same reports in every arrival
+ * order, and checks that each order gives the same start.
+ * @param shards The node's shards.
+ * @param ng_id The recovering node group.
+ * @param reports One report per log group.
+ * @return The identity every core starts its next transaction with.
+ */
+uint32_t RecoverInEveryOrder(LocalCcShards &shards,
+                             NodeGroupId ng_id,
+                             std::vector<ReplayReport> reports)
+{
+    std::sort(reports.begin(), reports.end());
+    const uint32_t next = Recover(shards, ng_id, reports);
+    while (std::next_permutation(reports.begin(), reports.end()))
+    {
+        std::string order;
+        for (const auto &[log_group_id, identity] : reports)
+        {
+            order += std::to_string(log_group_id) + ":" +
+                     std::to_string(identity) + " ";
+        }
+        INFO("reports in arrival order: " << order);
+        REQUIRE(Recover(shards, ng_id, reports) == next);
+    }
+    return next;
+}
 }  // namespace
 
 TEST_CASE("The config gives every member a role", "[NodeRole]")
@@ -331,37 +439,67 @@ TEST_CASE("A standby that takes over continues the transaction numbers",
     // Node 3, standby a1, becomes the leader of node group 0, its native
     // node group, and of node group 1 too.
     ShardsFixture fixture;
-    Sharder &sharder = Sharder::Instance();
-    sharder.native_ng_ = 0;
-    sharder.cc_nodes_init_.store(true);  // terms read as -1 before
-    constexpr int64_t kTerm = 5;
-    for (NodeGroupId ng : {0, 1})
-    {
-        sharder.SetLeaderTerm(ng, -1);
-        sharder.SetCandidateTerm(ng, kTerm);
-    }
+    NativeNodeGroup native(0);
 
-    // One of two log groups finishes its replay, so recovery goes on. This
-    // node's transactions carry its native node group's id: another group's
-    // numbers do not matter.
-    fault::CcNode other(1, 3, fixture.shards, 2);
-    other.FinishLogGroupReplay(0, kTerm, 1000, 1);
+    // This node's transactions carry its native node group's id: another
+    // group's numbers do not matter.
+    REQUIRE(Recover(fixture.shards, 1, {{0, 1000}, {1, 1000}}) == 0);
+    REQUIRE(Recover(fixture.shards, 0, {{0, 41}, {1, 40}}) == 42);
+}
+
+TEST_CASE("Log replay continues the transaction numbers across a wraparound",
+          "[NodeRole]")
+{
+    ShardsFixture fixture;
+    NativeNodeGroup native(0);
+
+    // Without a log agent every log group counts, as under the hash rule.
+    // 4294967295 is the latest, and the counter goes on at 0.
+    REQUIRE(RecoverInEveryOrder(
+                fixture.shards, 0, {{0, 4294967294u}, {1, 4294967295u}}) == 0);
+    // Past the wraparound, the latest is the smaller number.
+    REQUIRE(RecoverInEveryOrder(
+                fixture.shards, 0, {{0, 4294967295u}, {1, 2}}) == 3);
+
+    // Counters kept from an earlier term are replaced, not raised: another
+    // leader went past the wraparound meanwhile.
     for (const auto &shard : fixture.shards.cc_shards_)
     {
-        REQUIRE(shard->next_tx_ident_ == 0);
+        shard->next_tx_ident_ = 4294967000u;
     }
+    REQUIRE(Recover(fixture.shards, 0, {{0, 1000}, {1, 999}}) == 1001);
+}
 
-    fault::CcNode native(0, 3, fixture.shards, 2);
-    native.FinishLogGroupReplay(0, kTerm, 41, 1);
-    for (const auto &shard : fixture.shards.cc_shards_)
-    {
-        REQUIRE(shard->next_tx_ident_ == 42);
-    }
+TEST_CASE("Routed by node group, other log groups' reports do not count",
+          "[NodeRole]")
+{
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    FLAGS_txlog_group_count = 3;
+    FLAGS_txlog_route_by_node_group = true;
+    // This node takes over node group 1, whose transactions log to log group
+    // 1, and its pinned ones to log group 0.
+    ShardsFixture fixture;
+    NativeNodeGroup native(1);
+    std::vector<std::string> ips(3, "127.0.0.1");
+    std::vector<uint16_t> ports = {1, 2, 3};
+    auto agent = std::make_unique<EloqLogAgent>(3);
+    agent->Init(ips, ports, 0);
+    REQUIRE(agent->LogGroupIdOfNodeGroup(1) == std::optional<uint32_t>(1));
+    Sharder::Instance().log_agent_ = std::move(agent);
 
-    for (NodeGroupId ng : {0, 1})
-    {
-        sharder.SetCandidateTerm(ng, -1);
-    }
-    sharder.cc_nodes_init_.store(false);
+    // Log group 0's number is from the last scale-out, long ago. Log group 2
+    // never saw node group 1 and reports 0.
+    REQUIRE(RecoverInEveryOrder(fixture.shards,
+                                1,
+                                {{1, 3000000000u}, {0, 1500000000u}, {2, 0}}) ==
+            3000000001u);
+    // Node group 1 went past the wraparound since: the stale number is now
+    // the larger one.
+    REQUIRE(RecoverInEveryOrder(
+                fixture.shards, 1, {{1, 1000000u}, {0, 3500000000u}, {2, 0}}) ==
+            1000001u);
+    // Its latest transaction was a pinned one.
+    REQUIRE(RecoverInEveryOrder(
+                fixture.shards, 1, {{1, 1000}, {0, 1005}, {2, 0}}) == 1006);
 }
 }  // namespace txservice

@@ -1528,6 +1528,18 @@ public:
         return range_entry->AcceptsDirtyRangeData(dirty_version);
     }
 
+    /**
+     * @brief Starts every core's transaction identities right after a
+     * committed one.
+     *
+     * Assigns rather than raises: the counters a node kept from an earlier
+     * term say nothing about the identities committed since, and comparing
+     * them with the log's numbers breaks when the counter wraps around.
+     * @note Called before the native node group's leader term is set, so no
+     * core starts a transaction meanwhile.
+     * @param latest_committed_txn_no The native node group's latest
+     * committed identity, as log replay reported it.
+     */
     void SetTxIdent(uint32_t latest_committed_txn_no);
 
     /**

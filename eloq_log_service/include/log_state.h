@@ -1074,10 +1074,9 @@ public:
         }
         CcNgInfo &info = it->second;
 
-        // to handle the situation that committed txn number wraps around
-        // uint32, assuming that active txn numbers won't span half of
-        // UINT32_MAX
-        if (tx_ident - info.latest_txn_no_ < (UINT32_MAX >> 1))
+        // The identity wraps around; a recovering leader combines the log
+        // groups' reports with the same rule.
+        if (txservice::TxIdentityNotBefore(tx_ident, info.latest_txn_no_))
         {
             info.latest_txn_no_ = tx_ident;
         }
