@@ -77,6 +77,50 @@ namespace fault
 {
 thread_local CcRequestPool<ReplayLogCc> replay_cc_pool_;
 thread_local CcRequestPool<ParseDataLogCc> parse_datalog_cc_pool_;
+
+std::vector<TxNumber> ResumedPinnedTxs(const ::txlog::ReplayMessage &msg,
+                                       uint64_t now_ts)
+{
+    const uint32_t ng_id = msg.cc_node_group_id();
+    std::vector<TxNumber> resumed_txs;
+    if (msg.has_cluster_scale_op_msg())
+    {
+        const ::txlog::ReplayClusterScaleMsg &scale =
+            msg.cluster_scale_op_msg();
+        if (TxNumberNodeGroup(scale.txn()) == ng_id)
+        {
+            resumed_txs.push_back(scale.txn());
+        }
+        // The conditions under which RangeBucketCcMap's replay restarts this
+        // node group's migration transactions.
+        ::txlog::ClusterScaleOpMessage scale_op;
+        if (scale_op.ParseFromString(scale.cluster_scale_op_blob()))
+        {
+            const auto &migrations =
+                scale_op.node_group_bucket_migrate_process();
+            const auto it = migrations.find(ng_id);
+            if (it != migrations.end() &&
+                it->second.stage() ==
+                    ::txlog::NodeGroupMigrateMessage_Stage_Prepared)
+            {
+                resumed_txs.insert(resumed_txs.end(),
+                                   it->second.migration_txns().begin(),
+                                   it->second.migration_txns().end());
+            }
+        }
+    }
+    if (msg.has_cluster_gate_msg())
+    {
+        const ::txlog::ReplayClusterGateMsg &gate = msg.cluster_gate_msg();
+        if (TxNumberNodeGroup(gate.txn()) == ng_id &&
+            now_ts < gate.commit_ts() + kGateTxResumeWindowUs)
+        {
+            resumed_txs.push_back(gate.txn());
+        }
+    }
+    return resumed_txs;
+}
+
 RecoveryService::RecoveryService(LocalCcShards &local_shards,
                                  TxLog *log_agent,
                                  std::string ip,
@@ -540,6 +584,19 @@ int RecoveryService::on_received_messages(brpc::StreamId stream_id,
 
         uint32_t cc_ng_id = msg.cc_node_group_id();
         int64_t cc_ng_term = msg.cc_node_group_term();
+
+        // Before the finish message, which sets the counters once every log
+        // group has sent its own.
+        if (!is_lock_recovery)
+        {
+            const std::vector<TxNumber> resumed_txs =
+                ResumedPinnedTxs(msg, LocalCcShards::ClockTs());
+            if (!resumed_txs.empty())
+            {
+                Sharder::Instance().CountResumedTxs(
+                    cc_ng_id, cc_ng_term, resumed_txs);
+            }
+        }
 
         // process cluster scale ops first
         if (msg.has_cluster_scale_op_msg())

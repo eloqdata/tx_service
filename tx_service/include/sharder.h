@@ -39,6 +39,7 @@
 #include "butil/third_party/murmurhash3/murmurhash3.h"
 #include "proto/cc_request.pb.h"
 #include "remote/cc_message_pool.h"
+#include "tx_id.h"
 #include "tx_serialize.h"
 #include "txlog.h"
 #include "type.h"
@@ -526,6 +527,17 @@ public:
                          uint32_t latest_txn_no,
                          uint64_t latest_commit_ts,
                          uint64_t last_ckpt_ts);
+
+    /**
+     * @brief Passes the transactions a replay resumes to the recovering node
+     * group's cc node (fault::CcNode::CountResumedTxs).
+     * @param cc_ng_id The recovering node group.
+     * @param cc_ng_term The term of the replay.
+     * @param tx_numbers The resumed transactions.
+     */
+    void CountResumedTxs(uint32_t cc_ng_id,
+                         int64_t cc_ng_term,
+                         const std::vector<TxNumber> &tx_numbers);
 
     bool CheckLogGroupReplayFinished(uint32_t cc_ng_id,
                                      uint32_t log_group_id,

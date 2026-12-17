@@ -763,6 +763,19 @@ void Sharder::FinishLogReplay(uint32_t cc_ng_id,
     local_shards_->UpdateTsBase(ts_base);
 }
 
+void Sharder::CountResumedTxs(uint32_t cc_ng_id,
+                              int64_t cc_ng_term,
+                              const std::vector<TxNumber> &tx_numbers)
+{
+    std::shared_lock<std::shared_mutex> cnf_lk(cluster_cnf_mux_);
+
+    auto find_it = cluster_config_.cc_nodes_.find(cc_ng_id);
+    if (find_it != cluster_config_.cc_nodes_.end())
+    {
+        find_it->second->CountResumedTxs(cc_ng_term, tx_numbers);
+    }
+}
+
 bool Sharder::CheckLogGroupReplayFinished(uint32_t cc_ng_id,
                                           uint32_t log_group_id,
                                           int64_t cc_ng_term)

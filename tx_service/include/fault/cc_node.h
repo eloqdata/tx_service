@@ -27,10 +27,12 @@
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include <vector>
 
 #include "cc_request.pb.h"
 #include "log_replay_service.h"
 #include "sharder.h"
+#include "tx_id.h"
 
 namespace txservice::fault
 {
@@ -63,6 +65,20 @@ public:
                               int64_t ng_term,
                               uint32_t latest_committed_txn_no,
                               uint64_t last_ckpt_ts);
+
+    /**
+     * @brief Keeps the numbers of transactions that replay resumes from being
+     * given to new ones: the counters start after them too.
+     *
+     * Call it before the FinishLogGroupReplay() of the log group that
+     * replayed them. Ignored unless this is the native node group, recovering
+     * at that term.
+     * @param ng_term The term of the replay.
+     * @param tx_numbers The resumed transactions, all this node group's
+     * (ResumedPinnedTxs).
+     */
+    void CountResumedTxs(int64_t ng_term,
+                         const std::vector<TxNumber> &tx_numbers);
 
     /**
      * Pin data of this node group if this ccnode is group leader.
@@ -106,21 +122,24 @@ public:
 
 private:
     /**
-     * @brief Whether a log group's replay report can carry this node group's
+     * @brief Whether a log group's replay report carries this node group's
      * latest transaction identity.
      *
      * Under the hash rule every log group holds some of the node group's
      * transactions. Under --txlog_route_by_node_group only its own log group
-     * and log group 0, which holds its pinned transactions, do; the others
-     * report an identity they never saw. Pinned identities are never 0, so
-     * when log group 0 is not the node group's own, its 0 means the node
-     * group never committed a pinned transaction, and does not count.
+     * does. Log group 0 then holds its pinned transactions, whose numbers
+     * matter only while they run: CountResumedTxs() covers those.
      * @param log_group_id The reporting log group.
-     * @param latest_committed_txn_no The identity the log group reports.
      * @return true if the report counts.
      */
-    bool ReportsLatestTxIdentity(uint32_t log_group_id,
-                                 uint32_t latest_committed_txn_no) const;
+    bool ReportsLatestTxIdentity(uint32_t log_group_id) const;
+
+    /**
+     * @brief Makes replay_latest_txn_no_ no older than an identity, allowing
+     * for the counter wrapping around. The caller holds recovery_mux_.
+     * @param identity An identity new transactions must start after.
+     */
+    void CountTxIdentity(uint32_t identity);
 
     void NotifyNewLeaderStart(uint32_t leader_ng_id,
                               uint32_t leader_node_id,
@@ -153,10 +172,11 @@ private:
     // recovery.
     std::unordered_set<uint32_t> recovered_log_groups_;
     /**
-     * The latest committed transaction identity the log groups have reported
-     * for this node group in the current recovery, combined with
-     * TxIdentityNotBefore(). Empty until a counted report arrives; only the
-     * native node group's recovery fills it. Guarded by recovery_mux_.
+     * The latest transaction identity in use that the current recovery has
+     * found: the latest committed one the log groups have reported for this
+     * node group and those of the transactions replay resumes, combined with
+     * TxIdentityNotBefore(). Empty until one counts; only the native node
+     * group's recovery fills it. Guarded by recovery_mux_.
      */
     std::optional<uint32_t> replay_latest_txn_no_;
     // recovery_mux_ is used to protect recovered_log_groups_,

@@ -56,6 +56,7 @@
 #include "cluster_config_record.h"
 #include "cluster_scale_log.h"
 #include "fault/cc_node.h"
+#include "fault/log_replay_service.h"
 #include "sharder.h"
 #include "util.h"
 #undef private
@@ -66,6 +67,7 @@
 #include <optional>
 
 #include "eloq_log_wrapper.h"
+#include "tx_number.h"
 
 namespace txservice
 {
@@ -214,12 +216,14 @@ struct NativeNodeGroup
  * @param counter The identity every core would start its next transaction
  * with before the replay.
  * @param reports One report per log group, in arrival order.
+ * @param resumed The transactions the replay resumes.
  * @return The identity every core starts its next transaction with.
  */
 uint32_t Recover(LocalCcShards &shards,
                  NodeGroupId ng_id,
                  uint32_t counter,
-                 const std::vector<ReplayReport> &reports)
+                 const std::vector<ReplayReport> &reports,
+                 const std::vector<TxNumber> &resumed = {})
 {
     Sharder &sharder = Sharder::Instance();
     sharder.SetLeaderTerm(ng_id, -1);
@@ -229,6 +233,7 @@ uint32_t Recover(LocalCcShards &shards,
         shard->next_tx_ident_ = counter;
     }
     fault::CcNode node(ng_id, 3, shards, static_cast<uint32_t>(reports.size()));
+    node.CountResumedTxs(kTerm, resumed);
     for (const auto &[log_group_id, identity] : reports)
     {
         // Nothing changes until every log group has reported.
@@ -243,6 +248,32 @@ uint32_t Recover(LocalCcShards &shards,
         REQUIRE(shard->next_tx_ident_ == next);
     }
     return next;
+}
+
+/**
+ * @brief The number of a pinned transaction on a node group's second core.
+ * @param ng_id The coordinator's node group.
+ * @param identity The transaction's identity.
+ * @return The transaction number.
+ */
+TxNumber PinnedTx(NodeGroupId ng_id, uint32_t identity)
+{
+    return kTxNumberPinnedToLogGroup0 |
+           static_cast<uint64_t>((ng_id << 10) | 1) << 32 | identity;
+}
+
+/**
+ * @brief Gives the Sharder a log agent with three log groups that routes by
+ * node group. The caller saves and sets the flags; NativeNodeGroup removes
+ * the agent.
+ */
+void UseLogAgentRoutingByNodeGroup()
+{
+    std::vector<std::string> ips(3, "127.0.0.1");
+    std::vector<uint16_t> ports = {1, 2, 3};
+    auto agent = std::make_unique<EloqLogAgent>(3);
+    agent->Init(ips, ports, 0);
+    Sharder::Instance().log_agent_ = std::move(agent);
 }
 
 /**
@@ -274,20 +305,6 @@ uint32_t RecoverInEveryOrder(LocalCcShards &shards,
         REQUIRE(Recover(shards, ng_id, counter, reports) == next);
     }
     return next;
-}
-
-/**
- * @brief Gives the Sharder a log agent with three log groups that routes by
- * node group. The caller saves and sets the flags; NativeNodeGroup removes
- * the agent.
- */
-void UseLogAgentRoutingByNodeGroup()
-{
-    std::vector<std::string> ips(3, "127.0.0.1");
-    std::vector<uint16_t> ports = {1, 2, 3};
-    auto agent = std::make_unique<EloqLogAgent>(3);
-    agent->Init(ips, ports, 0);
-    Sharder::Instance().log_agent_ = std::move(agent);
 }
 }  // namespace
 
@@ -512,90 +529,165 @@ TEST_CASE("Log replay never moves the transaction numbers back", "[NodeRole]")
             5);
 }
 
-TEST_CASE("Routed by node group, other log groups' reports do not count",
+TEST_CASE("Routed by node group, only the own log group's report counts",
           "[NodeRole]")
 {
     GFLAGS_NAMESPACE::FlagSaver saver;
     FLAGS_txlog_group_count = 3;
     FLAGS_txlog_route_by_node_group = true;
-    // This node takes over node group 1, whose transactions log to log group
-    // 1, and its pinned ones to log group 0.
     ShardsFixture fixture;
-    NativeNodeGroup native(1);
-    UseLogAgentRoutingByNodeGroup();
-    REQUIRE(Sharder::Instance().GetLogAgent()->LogGroupIdOfNodeGroup(1) ==
-            std::optional<uint32_t>(1));
 
-    // Log group 0's number is from the last scale-out, long ago. Log group 2
-    // never saw node group 1 and reports 0.
-    REQUIRE(RecoverInEveryOrder(fixture.shards,
+    SECTION("a node group on log group 1")
+    {
+        NativeNodeGroup native(1);
+        UseLogAgentRoutingByNodeGroup();
+        REQUIRE(Sharder::Instance().GetLogAgent()->LogGroupIdOfNodeGroup(1) ==
+                std::optional<uint32_t>(1));
+        // Log group 0's number is from the last scale-out, long ago. Log group
+        // 2 never saw node group 1 and reports 0.
+        REQUIRE(
+            RecoverInEveryOrder(fixture.shards,
                                 1,
                                 2999999000u,
                                 {{1, 3000000000u}, {0, 1500000000u}, {2, 0}}) ==
             3000000001u);
-    // Node group 1 went past the wraparound since: the stale number is now
-    // the larger one.
-    REQUIRE(RecoverInEveryOrder(fixture.shards,
-                                1,
-                                3000000001u,
-                                {{1, 1000000u}, {0, 3500000000u}, {2, 0}}) ==
-            1000001u);
-    // Its latest transaction was a pinned one.
-    REQUIRE(RecoverInEveryOrder(
-                fixture.shards, 1, 900, {{1, 1000}, {0, 1005}, {2, 0}}) ==
-            1006);
-    // Log group 0 never saw a pinned transaction and reports 0, while node
-    // group 1 is just before the wraparound. Pinned identities are never 0,
-    // so the 0 does not count, though it compares as ahead.
-    REQUIRE(RecoverInEveryOrder(fixture.shards,
-                                1,
-                                4294967000u,
-                                {{1, 4294967294u}, {0, 0}, {2, 0}}) ==
-            4294967295u);
+        // Node group 1 went past the wraparound since.
+        REQUIRE(RecoverInEveryOrder(
+                    fixture.shards,
+                    1,
+                    3000000001u,
+                    {{1, 1000000u}, {0, 3500000000u}, {2, 0}}) == 1000001u);
+        // Log group 0 never saw a pinned transaction. Its 0 compares as ahead
+        // just before the wraparound.
+        REQUIRE(RecoverInEveryOrder(fixture.shards,
+                                    1,
+                                    4294967000u,
+                                    {{1, 4294967294u}, {0, 0}, {2, 0}}) ==
+                4294967295u);
+        // The newest transaction was a pinned one that has finished.
+        REQUIRE(RecoverInEveryOrder(
+                    fixture.shards, 1, 900, {{1, 1000}, {0, 1005}, {2, 0}}) ==
+                1001);
+    }
+    SECTION("a node group on log group 0")
+    {
+        // Its latest transaction took identity 0 after the wraparound.
+        NativeNodeGroup native(0);
+        UseLogAgentRoutingByNodeGroup();
+        REQUIRE(RecoverInEveryOrder(fixture.shards,
+                                    0,
+                                    4294967000u,
+                                    {{0, 0}, {1, 4294967290u}, {2, 7}}) == 1);
+    }
 }
 
-TEST_CASE(
-    "Routed by node group, a 0 from the node group's own log group counts",
-    "[NodeRole]")
+TEST_CASE("New transactions start after the ones replay resumes", "[NodeRole]")
 {
     GFLAGS_NAMESPACE::FlagSaver saver;
     FLAGS_txlog_group_count = 3;
     FLAGS_txlog_route_by_node_group = true;
-    // Node group 0's transactions, pinned or not, log to log group 0.
     ShardsFixture fixture;
-    NativeNodeGroup native(0);
+    NativeNodeGroup native(1);
     UseLogAgentRoutingByNodeGroup();
-    REQUIRE(Sharder::Instance().GetLogAgent()->LogGroupIdOfNodeGroup(0) ==
-            std::optional<uint32_t>(0));
 
-    // Its latest transaction took identity 0 after the wraparound.
-    REQUIRE(RecoverInEveryOrder(fixture.shards,
-                                0,
-                                4294967000u,
-                                {{0, 0}, {1, 4294967290u}, {2, 7}}) == 1);
+    // A scale and its migration transactions, newer than the log's latest.
+    REQUIRE(
+        Recover(fixture.shards,
+                1,
+                0,
+                {{0, 1007}, {1, 1000}, {2, 0}},
+                {PinnedTx(1, 1005), PinnedTx(1, 1007), PinnedTx(1, 1006)}) ==
+        1008);
+    // An older one changes nothing.
+    REQUIRE(Recover(fixture.shards,
+                    1,
+                    0,
+                    {{0, 900}, {1, 1000}, {2, 0}},
+                    {PinnedTx(1, 900)}) == 1001);
+    // Across the wraparound.
+    REQUIRE(Recover(fixture.shards,
+                    1,
+                    4294967000u,
+                    {{0, 3}, {1, 4294967294u}, {2, 0}},
+                    {PinnedTx(1, 3)}) == 4);
+
+    // A replay of an earlier term, and one of another node group than the
+    // native one, count nothing.
+    fault::CcNode node(1, 3, fixture.shards, 3);
+    Sharder::Instance().SetCandidateTerm(1, kTerm);
+    node.CountResumedTxs(kTerm - 1, {PinnedTx(1, 5)});
+    REQUIRE_FALSE(node.replay_latest_txn_no_.has_value());
+    fault::CcNode other(2, 3, fixture.shards, 3);
+    Sharder::Instance().SetCandidateTerm(2, kTerm);
+    other.CountResumedTxs(kTerm, {PinnedTx(2, 5)});
+    REQUIRE_FALSE(other.replay_latest_txn_no_.has_value());
 }
 
-TEST_CASE("A pinned transaction's identity is never 0", "[NodeRole]")
+TEST_CASE("The pinned transactions a replay message resumes", "[NodeRole]")
 {
-    ShardsFixture fixture;
-    CcShard &shard = *fixture.shards.cc_shards_.front();
-    // CcShard::Init() fills the transaction slots; the fixture does not run
-    // it.
-    for (uint32_t idx = 0; idx < 4; ++idx)
+    constexpr uint64_t kNow = 1800000000000000ULL;  // in microseconds
+    using Txs = std::vector<TxNumber>;
+    using Migration = ::txlog::NodeGroupMigrateMessage;
+
+    ::txlog::ReplayMessage msg;
+    msg.set_cc_node_group_id(1);
+    REQUIRE(fault::ResumedPinnedTxs(msg, kNow).empty());
+
+    SECTION("cluster scale and data migration")
     {
-        shard.tx_vec_.emplace_back(idx);
+        // Node group 0 coordinates the scale; node groups 1 and 2 migrate.
+        ::txlog::ClusterScaleOpMessage scale_op;
+        auto &migrations =
+            *scale_op.mutable_node_group_bucket_migrate_process();
+        for (NodeGroupId ng : {1, 2})
+        {
+            Migration &migration = migrations.try_emplace(ng).first->second;
+            migration.set_stage(Migration::Prepared);
+            migration.add_migration_txns(PinnedTx(ng, 11));
+            migration.add_migration_txns(PinnedTx(ng, 12));
+        }
+        ::txlog::ReplayClusterScaleMsg &scale =
+            *msg.mutable_cluster_scale_op_msg();
+        scale.set_txn(PinnedTx(0, 10));
+        // However long ago it started: the log replays only unfinished ones.
+        scale.set_commit_ts(1);
+        scale.set_cluster_scale_op_blob(scale_op.SerializeAsString());
+
+        REQUIRE(fault::ResumedPinnedTxs(msg, kNow) ==
+                Txs{PinnedTx(1, 11), PinnedTx(1, 12)});
+        msg.set_cc_node_group_id(0);
+        REQUIRE(fault::ResumedPinnedTxs(msg, kNow) == Txs{PinnedTx(0, 10)});
+
+        // Node group 1 has finished its migration, node group 2 not.
+        migrations.at(1).set_stage(Migration::Cleaned);
+        scale.set_cluster_scale_op_blob(scale_op.SerializeAsString());
+        msg.set_cc_node_group_id(1);
+        REQUIRE(fault::ResumedPinnedTxs(msg, kNow).empty());
+        msg.set_cc_node_group_id(2);
+        REQUIRE(fault::ResumedPinnedTxs(msg, kNow) ==
+                Txs{PinnedTx(2, 11), PinnedTx(2, 12)});
     }
+    SECTION("the cluster gate, for an hour")
+    {
+        const bool paused = GENERATE(true, false);
+        ::txlog::ClusterGateLogMessage value;
+        value.set_paused(paused);
+        ::txlog::ReplayClusterGateMsg &gate = *msg.mutable_cluster_gate_msg();
+        gate.set_txn(PinnedTx(1, 20));
+        gate.set_cluster_gate_blob(value.SerializeAsString());
 
-    shard.next_tx_ident_ = 0;
-    REQUIRE(shard.NewTx(kTerm).ident_ == 0);
-    shard.next_tx_ident_ = 0;
-    REQUIRE(shard.NewTx(kTerm, false, /*pinned_to_log_group_0=*/true).ident_ ==
-            1);
-    REQUIRE(shard.next_tx_ident_ == 2);
+        gate.set_commit_ts(kNow - fault::kGateTxResumeWindowUs + 1);
+        REQUIRE(fault::ResumedPinnedTxs(msg, kNow) == Txs{PinnedTx(1, 20)});
+        // The coordinator's clock may be ahead of this node's.
+        gate.set_commit_ts(kNow + 1000);
+        REQUIRE(fault::ResumedPinnedTxs(msg, kNow) == Txs{PinnedTx(1, 20)});
+        gate.set_commit_ts(kNow - fault::kGateTxResumeWindowUs);
+        REQUIRE(fault::ResumedPinnedTxs(msg, kNow).empty());
 
-    // Across the wraparound too.
-    shard.next_tx_ident_ = 4294967295u;
-    REQUIRE(shard.NewTx(kTerm, false, true).ident_ == 4294967295u);
-    REQUIRE(shard.NewTx(kTerm, false, true).ident_ == 1);
+        // Another node group coordinated it.
+        gate.set_commit_ts(kNow);
+        msg.set_cc_node_group_id(0);
+        REQUIRE(fault::ResumedPinnedTxs(msg, kNow).empty());
+    }
 }
 }  // namespace txservice
