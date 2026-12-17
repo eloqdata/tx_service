@@ -777,9 +777,15 @@ public:
      * @param read_snapshot Whether the transaction reads a snapshot at its
      * start timestamp (snapshot isolation): its start timestamp is then no
      * older than the wall clock, which also advances the timestamp base.
+     * @param pinned_to_log_group_0 Whether the transaction is pinned to log
+     * group 0. Its identity is then never 0, so that log group 0 reporting 0
+     * for a node group means the node group never committed a pinned
+     * transaction (see CcNode::ReportsLatestTxIdentity).
      * @return The transaction's entry.
      */
-    TEntry &NewTx(int64_t term, bool read_snapshot = false);
+    TEntry &NewTx(int64_t term,
+                  bool read_snapshot = false,
+                  bool pinned_to_log_group_0 = false);
 
     /**
      * @brief Find an available NonBlockingLock in lock array and initialize it.

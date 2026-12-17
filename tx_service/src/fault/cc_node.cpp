@@ -111,13 +111,15 @@ void CcNode::FinishLogGroupReplay(uint32_t log_group_id,
     // reports arrive in does not matter: under the hash rule every log
     // group's number is recent, and under node group routing at most two
     // count. Log group 0's number can be stale, from the node group's last
-    // pinned transaction or 0 if it never had one. A stale number wins only
-    // when it compares as ahead of the latest, by less than half the
-    // counter's range, so it moves the start forward and skips identities; it
-    // never hands out a recent one again. The counters are set once every log
-    // group has reported, and only move forward (LocalCcShards::SetTxIdent).
+    // pinned transaction; a 0 from it, meaning it never had one, does not
+    // count. A stale number wins only when it compares as ahead of the
+    // latest, by less than half the counter's range, so it moves the start
+    // forward and skips identities; it never hands out a recent one again.
+    // The counters are set once every log group has reported, and only move
+    // forward (LocalCcShards::SetTxIdent).
     const bool native = ng_id_ == Sharder::Instance().NativeNodeGroup();
-    if (native && ReportsLatestTxIdentity(log_group_id) &&
+    if (native &&
+        ReportsLatestTxIdentity(log_group_id, latest_committed_txn_no) &&
         (!replay_latest_txn_no_.has_value() ||
          TxIdentityNotBefore(latest_committed_txn_no, *replay_latest_txn_no_)))
     {
@@ -149,7 +151,8 @@ void CcNode::FinishLogGroupReplay(uint32_t log_group_id,
     }
 }
 
-bool CcNode::ReportsLatestTxIdentity(uint32_t log_group_id) const
+bool CcNode::ReportsLatestTxIdentity(uint32_t log_group_id,
+                                     uint32_t latest_committed_txn_no) const
 {
     TxLog *txlog = Sharder::Instance().GetLogAgent();
     if (txlog == nullptr)
@@ -162,9 +165,15 @@ bool CcNode::ReportsLatestTxIdentity(uint32_t log_group_id) const
     {
         return true;
     }
-    // Log group 0 is the one any pinned transaction number maps to.
-    return log_group_id == *own_log_group ||
-           log_group_id == txlog->GetLogGroupId(kTxNumberPinnedToLogGroup0);
+    if (log_group_id == *own_log_group)
+    {
+        return true;
+    }
+    // Log group 0 is the one any pinned transaction number maps to. It holds
+    // only the node group's pinned transactions here, whose identities are
+    // never 0 (CcShard::NewTx), so 0 means it never committed one.
+    return log_group_id == txlog->GetLogGroupId(kTxNumberPinnedToLogGroup0) &&
+           latest_committed_txn_no != 0;
 }
 
 int64_t CcNode::PinData()

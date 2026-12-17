@@ -328,12 +328,15 @@ can hold the NG's transactions count: every group under the hash rule; under
 `--txlog_route_by_node_group` the NG's own group and log group 0, which holds
 its pinned transactions, as the others report identities they never saw.
 
-Log group 0's report can be stale: the NG's last pinned transaction may be long
-past, or the group reports 0 if it never saw one. A stale report wins only when
-it compares as ahead of the latest, by less than half the range. The start then
-moves forward and skips identities, and each identity handed out was last used
-at least 2^31 transactions earlier on that core, the margin the log service's
-comparison already relies on. A counter never moves back: a core's finished
+A pinned transaction's identity is never 0 (`CcShard::NewTx`), so under node
+group routing a 0 from log group 0, when it is not the NG's own group, means
+the NG never committed a pinned transaction, and does not count. Log group 0's
+report can still be stale: the NG's last pinned transaction may be long past.
+A stale report wins only when it compares as ahead of the latest, by less than
+half the range. The start then moves forward and skips identities, and each
+identity handed out was last used at least 2^31 transactions earlier on that
+core, the margin the log service's comparison already relies on. A counter
+never moves back: a core's finished
 transactions keep their identities, and `CcShard::LocateTx` matches a
 transaction number by identity alone, so a node that leads its NG again, or a
 standby that ran its own transactions, keeps a counter that is already ahead.

@@ -1404,9 +1404,11 @@ void txservice::LocalCcHandler::NewTxn(CcHandlerResult<InitTxResult> &hres,
         // NewTx reads each ccshard's next_tx_ident_, which is set concurrently
         // by log replay thread when native cc node finishes log replay. The two
         // events are synchronized by leader_term_.
-        TEntry &tx = ccs.NewTx(term, iso_level == IsolationLevel::Snapshot);
+        const bool pinned = log_group_id != UINT32_MAX;
+        TEntry &tx =
+            ccs.NewTx(term, iso_level == IsolationLevel::Snapshot, pinned);
         uint32_t global_core_id = ccs.GlobalCoreId(tx_ng_id);
-        if (log_group_id != UINT32_MAX)
+        if (pinned)
         {
             // Every pinned transaction logs to log group 0 (InitTxRequest).
             assert(log_group_id == 0);

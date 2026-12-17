@@ -948,7 +948,9 @@ void CcShard::AbortCcRequests(std::vector<CcRequestBase *> &&reqs,
     Enqueue(request_aborter);
 }
 
-TEntry &CcShard::NewTx(int64_t term, bool read_snapshot)
+TEntry &CcShard::NewTx(int64_t term,
+                       bool read_snapshot,
+                       bool pinned_to_log_group_0)
 {
     // allocate start timestamp.
     uint64_t start_ts = Now();
@@ -1009,6 +1011,12 @@ TEntry &CcShard::NewTx(int64_t term, bool read_snapshot)
     }
 
     TEntry &tentry = tx_vec_.at(next_tx_idx_);
+    // A pinned transaction's identity is never 0: log group 0 reports 0 for a
+    // node group that never committed one.
+    if (pinned_to_log_group_0 && next_tx_ident_ == 0)
+    {
+        ++next_tx_ident_;
+    }
     // Reset() set lower_bound ts and commit ts.
     tentry.Reset(start_ts, next_tx_ident_, term);
     ++next_tx_ident_;

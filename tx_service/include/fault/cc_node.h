@@ -112,11 +112,15 @@ private:
      * Under the hash rule every log group holds some of the node group's
      * transactions. Under --txlog_route_by_node_group only its own log group
      * and log group 0, which holds its pinned transactions, do; the others
-     * report an identity they never saw.
+     * report an identity they never saw. Pinned identities are never 0, so
+     * when log group 0 is not the node group's own, its 0 means the node
+     * group never committed a pinned transaction, and does not count.
      * @param log_group_id The reporting log group.
+     * @param latest_committed_txn_no The identity the log group reports.
      * @return true if the report counts.
      */
-    bool ReportsLatestTxIdentity(uint32_t log_group_id) const;
+    bool ReportsLatestTxIdentity(uint32_t log_group_id,
+                                 uint32_t latest_committed_txn_no) const;
 
     void NotifyNewLeaderStart(uint32_t leader_ng_id,
                               uint32_t leader_node_id,

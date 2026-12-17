@@ -275,6 +275,20 @@ uint32_t RecoverInEveryOrder(LocalCcShards &shards,
     }
     return next;
 }
+
+/**
+ * @brief Gives the Sharder a log agent with three log groups that routes by
+ * node group. The caller saves and sets the flags; NativeNodeGroup removes
+ * the agent.
+ */
+void UseLogAgentRoutingByNodeGroup()
+{
+    std::vector<std::string> ips(3, "127.0.0.1");
+    std::vector<uint16_t> ports = {1, 2, 3};
+    auto agent = std::make_unique<EloqLogAgent>(3);
+    agent->Init(ips, ports, 0);
+    Sharder::Instance().log_agent_ = std::move(agent);
+}
 }  // namespace
 
 TEST_CASE("The config gives every member a role", "[NodeRole]")
@@ -508,12 +522,9 @@ TEST_CASE("Routed by node group, other log groups' reports do not count",
     // 1, and its pinned ones to log group 0.
     ShardsFixture fixture;
     NativeNodeGroup native(1);
-    std::vector<std::string> ips(3, "127.0.0.1");
-    std::vector<uint16_t> ports = {1, 2, 3};
-    auto agent = std::make_unique<EloqLogAgent>(3);
-    agent->Init(ips, ports, 0);
-    REQUIRE(agent->LogGroupIdOfNodeGroup(1) == std::optional<uint32_t>(1));
-    Sharder::Instance().log_agent_ = std::move(agent);
+    UseLogAgentRoutingByNodeGroup();
+    REQUIRE(Sharder::Instance().GetLogAgent()->LogGroupIdOfNodeGroup(1) ==
+            std::optional<uint32_t>(1));
 
     // Log group 0's number is from the last scale-out, long ago. Log group 2
     // never saw node group 1 and reports 0.
@@ -534,11 +545,57 @@ TEST_CASE("Routed by node group, other log groups' reports do not count",
                 fixture.shards, 1, 900, {{1, 1000}, {0, 1005}, {2, 0}}) ==
             1006);
     // Log group 0 never saw a pinned transaction and reports 0, while node
-    // group 1 is just before the wraparound. 0 compares as ahead, so the
-    // start skips 4294967295 and 0; it hands out no recent identity again.
+    // group 1 is just before the wraparound. Pinned identities are never 0,
+    // so the 0 does not count, though it compares as ahead.
     REQUIRE(RecoverInEveryOrder(fixture.shards,
                                 1,
                                 4294967000u,
-                                {{1, 4294967294u}, {0, 0}, {2, 0}}) == 1);
+                                {{1, 4294967294u}, {0, 0}, {2, 0}}) ==
+            4294967295u);
+}
+
+TEST_CASE(
+    "Routed by node group, a 0 from the node group's own log group counts",
+    "[NodeRole]")
+{
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    FLAGS_txlog_group_count = 3;
+    FLAGS_txlog_route_by_node_group = true;
+    // Node group 0's transactions, pinned or not, log to log group 0.
+    ShardsFixture fixture;
+    NativeNodeGroup native(0);
+    UseLogAgentRoutingByNodeGroup();
+    REQUIRE(Sharder::Instance().GetLogAgent()->LogGroupIdOfNodeGroup(0) ==
+            std::optional<uint32_t>(0));
+
+    // Its latest transaction took identity 0 after the wraparound.
+    REQUIRE(RecoverInEveryOrder(fixture.shards,
+                                0,
+                                4294967000u,
+                                {{0, 0}, {1, 4294967290u}, {2, 7}}) == 1);
+}
+
+TEST_CASE("A pinned transaction's identity is never 0", "[NodeRole]")
+{
+    ShardsFixture fixture;
+    CcShard &shard = *fixture.shards.cc_shards_.front();
+    // CcShard::Init() fills the transaction slots; the fixture does not run
+    // it.
+    for (uint32_t idx = 0; idx < 4; ++idx)
+    {
+        shard.tx_vec_.emplace_back(idx);
+    }
+
+    shard.next_tx_ident_ = 0;
+    REQUIRE(shard.NewTx(kTerm).ident_ == 0);
+    shard.next_tx_ident_ = 0;
+    REQUIRE(shard.NewTx(kTerm, false, /*pinned_to_log_group_0=*/true).ident_ ==
+            1);
+    REQUIRE(shard.next_tx_ident_ == 2);
+
+    // Across the wraparound too.
+    shard.next_tx_ident_ = 4294967295u;
+    REQUIRE(shard.NewTx(kTerm, false, true).ident_ == 4294967295u);
+    REQUIRE(shard.NewTx(kTerm, false, true).ident_ == 1);
 }
 }  // namespace txservice

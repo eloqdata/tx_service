@@ -30,7 +30,10 @@
  * - bit 63: the log group 0 pin. A pinned transaction writes its log to log
  *   group 0, whatever the rule that maps other transactions to log groups.
  *   Cluster-scale, data migration and cluster gate transactions are pinned:
- *   their progress lives in log group 0's state.
+ *   their progress lives in log group 0's state. A pinned transaction's
+ *   identity is never 0 (CcShard::NewTx): when log group 0 holds only a node
+ *   group's pinned transactions, as under node group routing, its reporting
+ *   0 for that node group means the node group never committed one.
  *
  * Decode a node group or core only through these helpers: a plain shift
  * would read the pin as part of the node group. A transaction number is a tx
