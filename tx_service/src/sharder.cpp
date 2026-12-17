@@ -25,6 +25,7 @@
 #include <spawn.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -431,7 +432,7 @@ int Sharder::Init(
             {
                 auto *member_node = ng_buf->add_member_nodes();
                 member_node->set_node_id(member.node_id_);
-                member_node->set_is_candidate(member.is_candidate_);
+                member_node->set_is_candidate(member.IsCandidate());
             }
         }
 
@@ -760,6 +761,19 @@ void Sharder::FinishLogReplay(uint32_t cc_ng_id,
     // commit ts of new txns can be set correctly.
     uint64_t ts_base = std::max(latest_commit_ts, last_ckpt_ts);
     local_shards_->UpdateTsBase(ts_base);
+}
+
+void Sharder::CountResumedTxs(uint32_t cc_ng_id,
+                              int64_t cc_ng_term,
+                              const std::vector<TxNumber> &tx_numbers)
+{
+    std::shared_lock<std::shared_mutex> cnf_lk(cluster_cnf_mux_);
+
+    auto find_it = cluster_config_.cc_nodes_.find(cc_ng_id);
+    if (find_it != cluster_config_.cc_nodes_.end())
+    {
+        find_it->second->CountResumedTxs(cc_ng_term, tx_numbers);
+    }
 }
 
 bool Sharder::CheckLogGroupReplayFinished(uint32_t cc_ng_id,
@@ -1146,8 +1160,8 @@ Sharder::AddNodeGroupToCluster(
         }
 
         // Add this node to the new node group as the preferred leader.
-        std::vector<NodeConfig> members{
-            NodeConfig(new_node_id, node.first, node.second, true)};
+        std::vector<NodeConfig> members{NodeConfig(
+            new_node_id, node.first, node.second, NodeRole::PreferredLeader)};
         new_node_id += 1;
         new_ng_configs.try_emplace(new_ng_id, std::move(members));
         new_ng_id += 1;
@@ -1193,7 +1207,7 @@ Sharder::RemoveNodeFromCluster(
         size_t remaining_candidate_node = 0;
         for (const NodeConfig &member : it.second)
         {
-            if (member.is_candidate_)
+            if (member.IsCandidate())
             {
                 remaining_candidate_node++;
                 for (const auto &rm_node : removed_nodes)
@@ -1236,6 +1250,24 @@ Sharder::RemoveNodeFromCluster(
             else
             {
                 member_it++;
+            }
+        }
+
+        // If the preferred leader was removed, its first standby takes its
+        // place, as whoever reads the stored config concludes too
+        // (NodeConfig::RoleOfCandidate).
+        std::vector<NodeConfig> &members = ng_config.second;
+        const auto is_preferred_leader = [](const NodeConfig &member)
+        { return member.role_ == NodeRole::PreferredLeader; };
+        if (std::none_of(members.begin(), members.end(), is_preferred_leader))
+        {
+            const auto successor = std::find_if(
+                members.begin(),
+                members.end(),
+                [](const NodeConfig &member) { return member.IsCandidate(); });
+            if (successor != members.end())
+            {
+                successor->role_ = NodeRole::PreferredLeader;
             }
         }
     }
@@ -1303,9 +1335,9 @@ void Sharder::RebalanceNgMembers(
                 }
             }
             assert(least_node_id != -1);
-            members.emplace_back(nodes_configs[least_node_id]);
-            // the filled member should not be preferred leader.
-            members.back().is_candidate_ = false;
+            members.emplace_back(nodes_configs.at(least_node_id));
+            // Its role in the group it was copied from says nothing here.
+            members.back().role_ = NodeRole::Voter;
             node_ng_count[least_node_id]++;
         }
     }
@@ -1342,10 +1374,11 @@ Sharder::AddNodeGroupPeersToCluster(
         {
             new_node_id += 1;
         }
-        members.emplace_back(new_node_id,
-                             new_nodes[i].first,
-                             new_nodes[i].second,
-                             is_candidate[i]);
+        members.emplace_back(
+            new_node_id,
+            new_nodes[i].first,
+            new_nodes[i].second,
+            NodeConfig::RoleOfCandidate(members, is_candidate[i]));
         new_node_id += 1;
     }
     return new_ng_configs;
@@ -1540,7 +1573,7 @@ void Sharder::UpdateClusterConfig(
                 {
                     auto *member_node = ng_buf->add_member_nodes();
                     member_node->set_node_id(member.node_id_);
-                    member_node->set_is_candidate(member.is_candidate_);
+                    member_node->set_is_candidate(member.IsCandidate());
                 }
             }
 

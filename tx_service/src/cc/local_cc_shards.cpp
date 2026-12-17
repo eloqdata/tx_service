@@ -61,6 +61,7 @@
 #include "store/data_store_handler.h"
 #include "tx_execution.h"
 #include "tx_key.h"
+#include "tx_number.h"
 #include "tx_service.h"
 #include "tx_service_common.h"
 #include "tx_util.h"
@@ -1799,17 +1800,22 @@ uint64_t LocalCcShards::CountSlices(const TableName &table_name,
 
 void LocalCcShards::SetTxIdent(uint32_t latest_committed_tx_no)
 {
-    // Each cc_shard's `next_tx_ident_` is concurrently accessed by log replay
-    // thread in this func when native cc node finishes log replay from its
-    // bound log group, and tx_processor thread in CcShard::NewTx().
-    // They are coordinated by the point when native cc node's `leader_term_`
-    // atomic variable becomes positive so no lock is needed.
-    uint32_t next_tx_ident = latest_committed_tx_no + 1;
+    // Each cc_shard's `next_tx_ident_` is written here by the log replay
+    // thread, once the native cc node has the replay of every log group, and
+    // read by the tx_processor thread in CcShard::NewTx(). The native cc
+    // node's `leader_term_` becomes positive only after this write, so no
+    // lock is needed.
+    // Wraps to 0 after 4294967295.
+    const uint32_t next_tx_ident = latest_committed_tx_no + 1;
     for (const auto &cc_shard : cc_shards_)
     {
-        if (cc_shard->next_tx_ident_ < next_tx_ident)
+        // A counter only moves forward. The finished transactions in this
+        // shard's tx_vec_ keep the identities it gave out, and LocateTx()
+        // matches a transaction number by identity alone, so going back would
+        // let a new transaction be mistaken for a finished one.
+        if (!TxIdentityNotBefore(cc_shard->next_tx_ident_, next_tx_ident))
         {
-            cc_shard->next_tx_ident_ = latest_committed_tx_no + 1;
+            cc_shard->next_tx_ident_ = next_tx_ident;
         }
     }
 }

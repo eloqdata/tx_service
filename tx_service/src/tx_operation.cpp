@@ -38,6 +38,7 @@
 #include "cc/cc_handler_result.h"
 #include "cc_handler.h"
 #include "cc_map.h"
+#include "cluster_scale_log.h"
 #include "error_messages.h"  //CcErrorCode
 #include "fault/fault_inject.h"
 #include "local_cc_shards.h"
@@ -5290,7 +5291,7 @@ void ClusterScaleOp::Forward(TransactionExecution *txm)
                 config_str.append(" ");
 
                 // is candidate
-                config_str.append(std::to_string(node.is_candidate_));
+                config_str.append(std::to_string(node.IsCandidate()));
                 config_str.append(" ");
             }
             config_str.append("\n");
@@ -5791,21 +5792,7 @@ void ClusterScaleOp::FillPrepareLogRequest(TransactionExecution *txm)
     cluster_scale_msg->set_id(id_);
 
     cluster_scale_msg->set_stage(::txlog::ClusterScaleStage::PrepareScale);
-    for (auto conf_pair : new_ng_config_)
-    {
-        ::txlog::NodegroupConfig *ng_conf =
-            cluster_scale_msg->add_new_ng_configs();
-        ng_conf->set_ng_id(conf_pair.first);
-        for (auto &node : conf_pair.second)
-        {
-            ng_conf->add_member_nodes(node.node_id_);
-            ng_conf->add_is_candidate(node.is_candidate_);
-        }
-        ::txlog::NodeConfig *node_conf = cluster_scale_msg->add_node_configs();
-        node_conf->set_node_id(conf_pair.second[0].node_id_);
-        node_conf->set_host_name(conf_pair.second[0].host_name_);
-        node_conf->set_port(conf_pair.second[0].port_);
-    }
+    WriteClusterConfig(new_ng_config_, *cluster_scale_msg);
 
     auto &ng_bucket_migrate_process =
         *cluster_scale_msg->mutable_node_group_bucket_migrate_process();

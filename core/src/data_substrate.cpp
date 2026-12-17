@@ -706,7 +706,7 @@ bool DataSubstrate::LoadNetworkConfig(bool is_bootstrap,
             {
                 network_config.node_id = ng_nodes[i].node_id_;
                 found = true;
-                if (ng_nodes[i].is_candidate_)
+                if (ng_nodes[i].IsCandidate())
                 {
                     // found native_ng_id.
                     network_config.native_ng_id = pair.first;

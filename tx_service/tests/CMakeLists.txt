@@ -90,6 +90,7 @@ set(CATCH_MAIN_TESTS
     RcuReclaim-Test
     LogGroupLayout-Test
     LogGroupLayoutConfig-Test
+    NodeRole-Test
 )
 
 # Bootstrap's temporary log service is the built-in one.

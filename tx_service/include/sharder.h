@@ -39,6 +39,7 @@
 #include "butil/third_party/murmurhash3/murmurhash3.h"
 #include "proto/cc_request.pb.h"
 #include "remote/cc_message_pool.h"
+#include "tx_id.h"
 #include "tx_serialize.h"
 #include "txlog.h"
 #include "type.h"
@@ -73,18 +74,45 @@ class CcNodeService;
 class CcStreamSender;
 class CcStreamReceiver;
 }  // namespace remote
+
+/** @brief What a node is to a cc node group it belongs to. */
+enum class NodeRole : uint8_t
+{
+    /** The tx node the group was created for; leads it when it is up. */
+    PreferredLeader,
+    /** Keeps a warm copy of the group's cc maps and takes over from the
+     * preferred leader. */
+    Standby,
+    /** Votes in the group's elections. Usually another group's tx node. */
+    Voter,
+};
+
+/**
+ * @brief A node as a member of one cc node group. A node can be a member of
+ * several groups, with a role in each.
+ *
+ * In memory every member has a role. The cluster config file, the cluster
+ * scale log, the cluster config record and the RPCs store only whether a
+ * member is an election candidate, as they always have; RoleOfCandidate()
+ * gives the role back from the order of the members.
+ */
 struct NodeConfig
 {
 public:
     NodeConfig() = default;
+
+    /**
+     * @brief Describes a member of a cc node group.
+     * @param node_id The node's id, unrelated to the group's id.
+     * @param host_name The node's host.
+     * @param port The node's tx port.
+     * @param role Its role in the group.
+     */
     NodeConfig(uint32_t node_id,
                const std::string &host_name,
                uint16_t port,
-               bool is_candidate = false)
-        : node_id_(node_id),
-          host_name_(host_name),
-          port_(port),
-          is_candidate_(is_candidate)
+               NodeRole role = NodeRole::Voter)
+        : node_id_(node_id), host_name_(host_name), port_(port), role_(role)
     {
     }
 
@@ -92,8 +120,48 @@ public:
         : node_id_(rhs.node_id_),
           host_name_(rhs.host_name_),
           port_(rhs.port_),
-          is_candidate_(rhs.is_candidate_)
+          role_(rhs.role_)
     {
+    }
+
+    /**
+     * @brief Whether the node may lead the group: its preferred leader or a
+     * standby.
+     * @return false for a voter.
+     */
+    bool IsCandidate() const
+    {
+        return role_ != NodeRole::Voter;
+    }
+
+    /**
+     * @brief The role of a member stored with a candidate flag only.
+     *
+     * Every config lists a group's preferred leader before its standbys, so
+     * the group's first candidate is the preferred leader. This also names
+     * the successor when the preferred leader was removed from the cluster:
+     * the first standby.
+     *
+     * @param listed_before The members the config lists before this one, with
+     * their roles.
+     * @param is_candidate The member's candidate flag.
+     * @return The member's role.
+     */
+    static NodeRole RoleOfCandidate(
+        const std::vector<NodeConfig> &listed_before, bool is_candidate)
+    {
+        if (!is_candidate)
+        {
+            return NodeRole::Voter;
+        }
+        for (const NodeConfig &member : listed_before)
+        {
+            if (member.role_ == NodeRole::PreferredLeader)
+            {
+                return NodeRole::Standby;
+            }
+        }
+        return NodeRole::PreferredLeader;
     }
 
     void Serialize(std::string &buf) const
@@ -101,7 +169,8 @@ public:
         SerializeToStr(&node_id_, buf);
         Serializer<std::string>::Serialize(host_name_, buf);
         SerializeToStr(&port_, buf);
-        SerializeToStr(&is_candidate_, buf);
+        const bool is_candidate = IsCandidate();
+        SerializeToStr(&is_candidate, buf);
     }
 
     size_t SerializedLength() const
@@ -110,19 +179,28 @@ public:
                sizeof(uint16_t) + sizeof(bool);
     }
 
-    void Deserialize(const char *buf, size_t &offset)
+    /**
+     * @brief Reads a member that Serialize() wrote.
+     * @param buf The buffer.
+     * @param[in,out] offset Where the member starts; receives its end.
+     * @param listed_before The group's members read before this one.
+     */
+    void Deserialize(const char *buf,
+                     size_t &offset,
+                     const std::vector<NodeConfig> &listed_before)
     {
         DesrializeFrom(buf, offset, &node_id_);
         host_name_ = Serializer<std::string>::Deserialize(buf, offset);
         DesrializeFrom(buf, offset, &port_);
-        DesrializeFrom(buf, offset, &is_candidate_);
+        bool is_candidate = false;
+        DesrializeFrom(buf, offset, &is_candidate);
+        role_ = RoleOfCandidate(listed_before, is_candidate);
     }
 
     uint32_t node_id_{UINT32_MAX};
     std::string host_name_{""};
     uint16_t port_{0};
-    // Identify this is a candidate of node_group.
-    bool is_candidate_{false};
+    NodeRole role_{NodeRole::Voter};  ///< The node's role in the group.
 };
 struct ClusterConfig
 {
@@ -450,6 +528,17 @@ public:
                          uint64_t latest_commit_ts,
                          uint64_t last_ckpt_ts);
 
+    /**
+     * @brief Passes the transactions a replay resumes to the recovering node
+     * group's cc node (fault::CcNode::CountResumedTxs).
+     * @param cc_ng_id The recovering node group.
+     * @param cc_ng_term The term of the replay.
+     * @param tx_numbers The resumed transactions.
+     */
+    void CountResumedTxs(uint32_t cc_ng_id,
+                         int64_t cc_ng_term,
+                         const std::vector<TxNumber> &tx_numbers);
+
     bool CheckLogGroupReplayFinished(uint32_t cc_ng_id,
                                      uint32_t log_group_id,
                                      int64_t cc_ng_term);
@@ -579,7 +668,9 @@ public:
 
     /**
      * @brief Calculate new node group config after removing nodes from current
-     * cluster.
+     * cluster. If a node group's preferred leader is removed, its first
+     * standby becomes the preferred leader; a node group without a candidate
+     * left is removed.
      * @return New cluster node group configs.
      */
     std::unordered_map<uint32_t, std::vector<NodeConfig>> RemoveNodeFromCluster(

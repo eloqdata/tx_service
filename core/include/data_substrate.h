@@ -206,14 +206,9 @@ public:
      * @brief Where a log server inside each cc node group's tx node listens:
      * the preferred leader's host and tx port + 2.
      *
-     * The preferred leader is the group's first election candidate: every
-     * config lists the tx node before its standbys, and voters are no
-     * candidates. If the tx node was removed, its first standby takes its
-     * place.
-     *
      * @param ng_configs The members of each cc node group, by group id.
      * @return Host and port, indexed by node group id; an empty host for an id
-     * without a node group, or whose group has no candidate.
+     * without a node group, or whose group has no preferred leader.
      */
     static std::vector<std::pair<std::string, uint16_t>> NodeGroupLogAddresses(
         const std::unordered_map<uint32_t, std::vector<txservice::NodeConfig>>

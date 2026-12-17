@@ -87,9 +87,9 @@ zone, or all of its nodes without one, and group g is led by:
 4. else the candidate that makes the largest number of groups one node leads
    as small as possible, counting steps 2 and 3 (ties to the lower node).
 
-Tx node g is the preferred leader of node group g: the group's first election
-candidate, which is not always the node whose id is g
-(`DataSubstrate::NodeGroupLogAddresses`). Step 2 applies only with
+Tx node g is the preferred leader of node group g
+([06](06-distribution-and-clustering.md)), which is not always the node whose id
+is g (`DataSubstrate::NodeGroupLogAddresses`). Step 2 applies only with
 `--txlog_route_by_node_group` (below), because only then does group g serve node
 group g. Without step 2 and without zones the start node leads, as it always
 has. Steps 2 and 4 can move a group's leader off its start
@@ -316,6 +316,31 @@ in parallel. The tx side orders metadata before ordinary data and publishes its
 leader term only after all groups finish. The replay list carries the cluster
 gate slot after cluster-scale and before schema metadata.
 
+Each group's finish message also carries the latest transaction identity it has
+committed for the NG: the low 32 bits of a transaction number, a per-core
+counter that wraps around. The log service tracks it with a wraparound-aware
+comparison (`TxIdentityNotBefore`, `tx_number.h`), which assumes identities in
+use span less than half the counter's range. The recovering leader combines the
+reports with the same comparison and, just before it publishes its leader term,
+moves its cores' counters forward to the next identity
+(`CcNode::FinishLogGroupReplay`, `LocalCcShards::SetTxIdent`). Only groups that
+hold the NG's ordinary transactions count: every group under the hash rule,
+the NG's own group under `--txlog_route_by_node_group`.
+
+A pinned transaction's number matters only while it runs. It releases its locks
+before its clean log, so a finished one leaves nothing behind. Replay resumes an
+unfinished one under its old number, and the counters start after that number
+too (`ResumedPinnedTxs`, `CcNode::CountResumedTxs`): a cluster scale that the NG
+coordinates and the NG's own migration transactions. The cluster gate slot does
+not record that its transaction finished, so the gate's number counts for an
+hour after its log entry. That limit concerns the number only: replay installs
+the gate and re-sends the install however old the entry is.
+
+A counter never moves back: a core's finished transactions keep their
+identities, and `CcShard::LocateTx` matches a transaction number by identity
+alone, so a node that leads its NG again, or a standby that ran its own
+transactions, keeps a counter that is already ahead.
+
 The tx node sends each log group one bounded replay request per attempt
 (`LogAgent::ReplayLogOnce`) and asks again only a group that opened no replay
 stream, since a lost request, a group without a leader and a lost reply look
@@ -415,5 +440,6 @@ replica and `cdc_scan_parked_requests` on the leader, labelled by `lg_id`.
 | Per-log-group CDC metrics | `eloq_log_service/include/log_service_metrics.h` |
 | Data-log bundling: the sender's bundler, the bundle RPC and its apply path, with focused tests | `tx_service/tx-log-protos/log_agent.cpp`; `eloq_log_service/src/log_instance.cpp`; `tx_service/tx-log-protos/log_util.h`; `tx_service/tests/LogAgentBundle-Test.cpp`; `eloq_log_service/test/LogBundleFraming-Test.cpp` |
 | Bounded replay requests and shipping replacement | `tx_service/tx-log-protos/log_agent.cpp`; `eloq_log_service/include/log_shipping_agent.h`; `tx_service/src/fault/log_replay_service.cpp` |
+| A recovering leader continues its NG's transaction identities across the counter's wraparound | `tx_service/src/fault/cc_node.cpp`; `tx_service/src/fault/log_replay_service.cpp`; `tx_service/tx-log-protos/tx_number.h`; `eloq_log_service/include/log_state.h`; `tx_service/tests/NodeRole-Test.cpp` |
 | CDC scan, long poll, gate slot and schema-op state have focused tests | `eloq_log_service/test/CdcScan-Test.cpp`; `eloq_log_service/test/CdcLongPoll-Test.cpp`; `eloq_log_service/test/LogStateClusterGate-Test.cpp`; `eloq_log_service/test/LogStateSchemaOp-Test.cpp`; `tx_service/tests/LogAgentCdc-Test.cpp` |
 | Replicated writes, replay and snapshot recovery have focused service tests | `eloq_log_service/test/write_log_test.cpp`; `eloq_log_service/test/async_write_log_test.cpp`; `eloq_log_service/test/rocksdb_test.cpp`; `eloq_log_service/test/log_server_rocksdb_cloud_tests.cpp`; `eloq_log_service/test/log_snapshot_test.cpp`; `eloq_log_service/test/log_snapshot_stream_test.cpp` |

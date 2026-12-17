@@ -207,7 +207,7 @@ static inline bool AjustNgConfigs(
         {
             uint32_t nid = (it->first + idx) % ng_cnt;
             NodeConfig tmp_conf = ng_configs.at(nid).front();
-            tmp_conf.is_candidate_ = false;
+            tmp_conf.role_ = NodeRole::Voter;
             it->second.emplace_back(std::move(tmp_conf));
         }
     }
@@ -254,7 +254,8 @@ static inline bool ParseNgConfig(
 
         auto ins_res = ng_configs.try_emplace(ng_id);
         assert(ins_res.second);
-        ins_res.first->second.emplace_back(NodeConfig(node_id, ip, pt, true));
+        ins_res.first->second.emplace_back(
+            NodeConfig(node_id, ip, pt, NodeRole::PreferredLeader));
     }
 
     // parse standby nodes.
@@ -292,7 +293,8 @@ static inline bool ParseNgConfig(
             NodeId node_id = node_map.size();
             node_map.try_emplace(token2, node_id);
 
-            members_vec.emplace_back(NodeConfig(node_id, ip, pt, true));
+            members_vec.emplace_back(
+                NodeConfig(node_id, ip, pt, NodeRole::Standby));
         }
         s_ng_idx++;
     }
@@ -342,7 +344,8 @@ static inline bool ParseNgConfig(
                 }
             }
 
-            members_vec.emplace_back(NodeConfig(node_id, ip, pt, false));
+            members_vec.emplace_back(
+                NodeConfig(node_id, ip, pt, NodeRole::Voter));
         }
         v_ng_idx++;
     }
@@ -377,7 +380,11 @@ static inline bool ReadClusterConfigFile(
             // Parse all nodes in this node group
             while (iss >> node_id >> host_name >> port >> is_candidate)
             {
-                NodeConfig node_config(node_id, host_name, port, is_candidate);
+                NodeConfig node_config(
+                    node_id,
+                    host_name,
+                    port,
+                    NodeConfig::RoleOfCandidate(nodes, is_candidate));
                 nodes.push_back(std::move(node_config));
             }
 

@@ -35,7 +35,9 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
+#include "tx_id.h"
 #include "txlog.h"
 #include "type.h"
 
@@ -99,6 +101,36 @@ struct RecoverTxTask
     // The term of the cc node group in which the lock/intention resides.
     int64_t cc_ng_term_;
 };
+
+/**
+ * @brief How long after its log entry a cluster gate transaction counts as
+ * possibly unfinished, in microseconds.
+ *
+ * The log keeps the last gate transaction's number for good and does not
+ * record that it finished. Its install takes far less than this.
+ */
+inline constexpr uint64_t kGateTxResumeWindowUs = 3600ULL * 1000 * 1000;
+
+/**
+ * @brief The transactions pinned to log group 0 that a node group's replay
+ * resumes under their old numbers, which new transactions must not take.
+ *
+ * - A cluster scale transaction the node group coordinates. The log replays
+ *   one only until its clean stage.
+ * - The node group's data migration transactions, until its migration is
+ *   cleaned.
+ * - The last cluster gate transaction, if the node group coordinated it and
+ *   its log entry is younger than kGateTxResumeWindowUs. Replay re-sends its
+ *   install whatever its age.
+ *
+ * A finished one has released its locks, so its number is free.
+ *
+ * @param msg A replay message.
+ * @param now_ts The current time, in microseconds.
+ * @return Their transaction numbers; empty if the message carries none.
+ */
+std::vector<TxNumber> ResumedPinnedTxs(const ::txlog::ReplayMessage &msg,
+                                       uint64_t now_ts);
 
 class RecoveryService : public brpc::StreamInputHandler,
                         public ::txlog::LogReplayService

@@ -30,6 +30,7 @@
 #include <algorithm>
 #include <catch2/catch_all.hpp>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -767,6 +768,19 @@ TEST_CASE("Tx number fields ignore the log group 0 pin", "[LogGroupLayout]")
           (1u << 21) - 1);
 }
 
+TEST_CASE("Identities compare across the wraparound", "[LogGroupLayout]")
+{
+    using txservice::TxIdentityNotBefore;
+    CHECK(TxIdentityNotBefore(101, 100));
+    CHECK_FALSE(TxIdentityNotBefore(100, 101));
+    CHECK(TxIdentityNotBefore(0, 4294967295u));
+    CHECK_FALSE(TxIdentityNotBefore(4294967295u, 0));
+    CHECK(TxIdentityNotBefore(7, 7));
+    // Less than half the range ahead is later; more is earlier.
+    CHECK(TxIdentityNotBefore(2147483646u, 0));
+    CHECK_FALSE(TxIdentityNotBefore(2147483647u, 0));
+}
+
 TEST_CASE("The agent maps a transaction number to one log group",
           "[LogGroupLayout]")
 {
@@ -848,6 +862,8 @@ TEST_CASE("The setting alone decides how the agent routes a transaction",
                     CHECK(agent.LogGroupIdOfTx(txn) ==
                           agent.LogGroupId(txn % 3));
                 }
+                // A node group's transactions spread over every group.
+                CHECK_FALSE(agent.LogGroupIdOfNodeGroup(ng).has_value());
             }
         }
     }
@@ -871,6 +887,8 @@ TEST_CASE("The setting alone decides how the agent routes a transaction",
                               txn | txservice::kTxNumberPinnedToLogGroup0) ==
                           0);
                 }
+                CHECK(agent.LogGroupIdOfNodeGroup(ng) ==
+                      std::optional<uint32_t>(ng % 3));
             }
         }
     }

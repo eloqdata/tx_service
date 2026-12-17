@@ -97,4 +97,24 @@ inline constexpr bool TxNumberPinnedToLogGroup0(uint64_t tx_number)
 {
     return (tx_number & kTxNumberPinnedToLogGroup0) != 0;
 }
+
+/**
+ * @brief Whether one identity is at or after another, allowing for the
+ * counter wrapping around from 4294967295 to 0.
+ *
+ * Identities that are in use span less than half the counter's range, so
+ * the one less than half the range ahead, counting forward from the other,
+ * is the later one. The log service tracks a node group's latest committed
+ * identity with this rule, and a recovering leader combines the log groups'
+ * reports with it.
+ *
+ * @param identity The identity to test.
+ * @param other The identity it is compared with.
+ * @return true if identity equals other or is less than half the counter's
+ * range ahead of it.
+ */
+inline constexpr bool TxIdentityNotBefore(uint32_t identity, uint32_t other)
+{
+    return static_cast<uint32_t>(identity - other) < (UINT32_MAX >> 1);
+}
 }  // namespace txservice
