@@ -83,6 +83,7 @@ set(CATCH_MAIN_TESTS
     RemoteUploadTxCommands-Test
     TransactionImageLifetime-Test
     CkptLockRegistry-Test
+    OrphanLockRecovery-Test
     ClusterGate-Test
     LogAgentCdc-Test
     LogAgentBundle-Test

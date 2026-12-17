@@ -39,6 +39,25 @@ class LocalCcShards;
 namespace remote
 {
 /**
+ * @brief The status of a transaction that a node group led by this node
+ * coordinates, for orphan lock recovery on this node and on others.
+ *
+ * Waits for the transaction's core to look it up. The lookup compares the
+ * transaction number only, and the core keeps transactions of earlier terms
+ * and may give their numbers out again, so it is done only if this node still
+ * leads the node group in the transaction's term.
+ * @param local_shards This node's shards.
+ * @param tx_number The transaction.
+ * @param tx_term The term of its coordinator's node group when it took the
+ * lock.
+ * @return Its status; NOT_FOUND if this node does not lead the node group in
+ * that term, or the core no longer has the transaction. Ask the log then.
+ */
+CheckTxStatusResponse_TxStatus CoordinatedTxStatus(LocalCcShards &local_shards,
+                                                   uint64_t tx_number,
+                                                   int64_t tx_term);
+
+/**
  * @brief CcNodeService is a RPC service associated with each physical node,
  * providing sync RPCs invoked by remote nodes. It is on the same port as the
  * node's cc stream service, which accepts a stream of cc requests from remote

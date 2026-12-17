@@ -34,6 +34,7 @@
 #include "log.pb.h"
 #include "log_type.h"
 #include "proto/cc_request.pb.h"
+#include "remote/cc_node_service.h"
 #include "sharder.h"
 #include "tx_number.h"
 #include "type.h"
@@ -1110,34 +1111,8 @@ void RecoveryService::ProcessRecoverTxTask(RecoverTxTask &task)
     }
     else if (tx_leader == Sharder::Instance().NodeId())
     {
-        CheckTxStatusCc check_tx_cc(task.tx_number_);
-        local_shards_.EnqueueCcRequest(TxNumberGlobalCoreId(task.tx_number_),
-                                       &check_tx_cc);
-        check_tx_cc.Wait();
-
-        if (check_tx_cc.Exists())
-        {
-            switch (check_tx_cc.TxStatus())
-            {
-            case TxnStatus::Committed:
-                tx_status = remote::CheckTxStatusResponse_TxStatus_COMMITTED;
-                break;
-            case TxnStatus::Unknown:
-                tx_status =
-                    remote::CheckTxStatusResponse_TxStatus_RESULT_UNKNOWN;
-                break;
-            case TxnStatus::Aborted:
-                tx_status = remote::CheckTxStatusResponse_TxStatus_ABORTED;
-                break;
-            default:
-                tx_status = remote::CheckTxStatusResponse_TxStatus_ONGOING;
-                break;
-            }
-        }
-        else
-        {
-            tx_status = remote::CheckTxStatusResponse_TxStatus_NOT_FOUND;
-        }
+        tx_status = remote::CoordinatedTxStatus(
+            local_shards_, task.tx_number_, task.tx_term_);
     }
     else
     {
