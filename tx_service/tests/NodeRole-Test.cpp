@@ -211,23 +211,29 @@ struct NativeNodeGroup
  * end of their replay.
  * @param shards The node's shards.
  * @param ng_id The recovering node group.
+ * @param counter The identity every core would start its next transaction
+ * with before the replay.
  * @param reports One report per log group, in arrival order.
  * @return The identity every core starts its next transaction with.
  */
 uint32_t Recover(LocalCcShards &shards,
                  NodeGroupId ng_id,
+                 uint32_t counter,
                  const std::vector<ReplayReport> &reports)
 {
     Sharder &sharder = Sharder::Instance();
     sharder.SetLeaderTerm(ng_id, -1);
     sharder.SetCandidateTerm(ng_id, kTerm);
-    const uint32_t before = shards.cc_shards_.front()->next_tx_ident_;
+    for (const auto &shard : shards.cc_shards_)
+    {
+        shard->next_tx_ident_ = counter;
+    }
     fault::CcNode node(ng_id, 3, shards, static_cast<uint32_t>(reports.size()));
     for (const auto &[log_group_id, identity] : reports)
     {
         // Nothing changes until every log group has reported.
         REQUIRE(sharder.LeaderTerm(ng_id) == -1);
-        REQUIRE(shards.cc_shards_.front()->next_tx_ident_ == before);
+        REQUIRE(shards.cc_shards_.front()->next_tx_ident_ == counter);
         node.FinishLogGroupReplay(log_group_id, kTerm, identity, 1);
     }
     REQUIRE(sharder.LeaderTerm(ng_id) == kTerm);
@@ -244,15 +250,18 @@ uint32_t Recover(LocalCcShards &shards,
  * order, and checks that each order gives the same start.
  * @param shards The node's shards.
  * @param ng_id The recovering node group.
+ * @param counter The identity every core would start its next transaction
+ * with before the replay.
  * @param reports One report per log group.
  * @return The identity every core starts its next transaction with.
  */
 uint32_t RecoverInEveryOrder(LocalCcShards &shards,
                              NodeGroupId ng_id,
+                             uint32_t counter,
                              std::vector<ReplayReport> reports)
 {
     std::sort(reports.begin(), reports.end());
-    const uint32_t next = Recover(shards, ng_id, reports);
+    const uint32_t next = Recover(shards, ng_id, counter, reports);
     while (std::next_permutation(reports.begin(), reports.end()))
     {
         std::string order;
@@ -262,7 +271,7 @@ uint32_t RecoverInEveryOrder(LocalCcShards &shards,
                      std::to_string(identity) + " ";
         }
         INFO("reports in arrival order: " << order);
-        REQUIRE(Recover(shards, ng_id, reports) == next);
+        REQUIRE(Recover(shards, ng_id, counter, reports) == next);
     }
     return next;
 }
@@ -443,8 +452,11 @@ TEST_CASE("A standby that takes over continues the transaction numbers",
 
     // This node's transactions carry its native node group's id: another
     // group's numbers do not matter.
-    REQUIRE(Recover(fixture.shards, 1, {{0, 1000}, {1, 1000}}) == 0);
-    REQUIRE(Recover(fixture.shards, 0, {{0, 41}, {1, 40}}) == 42);
+    REQUIRE(Recover(fixture.shards, 1, 0, {{0, 1000}, {1, 1000}}) == 0);
+    REQUIRE(Recover(fixture.shards, 0, 0, {{0, 41}, {1, 40}}) == 42);
+    // As a standby it ran transactions of its own, which never reach the
+    // log. Their identities stay behind.
+    REQUIRE(Recover(fixture.shards, 0, 10, {{0, 41}, {1, 40}}) == 42);
 }
 
 TEST_CASE("Log replay continues the transaction numbers across a wraparound",
@@ -455,19 +467,35 @@ TEST_CASE("Log replay continues the transaction numbers across a wraparound",
 
     // Without a log agent every log group counts, as under the hash rule.
     // 4294967295 is the latest, and the counter goes on at 0.
-    REQUIRE(RecoverInEveryOrder(
-                fixture.shards, 0, {{0, 4294967294u}, {1, 4294967295u}}) == 0);
+    REQUIRE(RecoverInEveryOrder(fixture.shards,
+                                0,
+                                4294967000u,
+                                {{0, 4294967294u}, {1, 4294967295u}}) == 0);
     // Past the wraparound, the latest is the smaller number.
     REQUIRE(RecoverInEveryOrder(
-                fixture.shards, 0, {{0, 4294967295u}, {1, 2}}) == 3);
+                fixture.shards, 0, 4294967000u, {{0, 4294967295u}, {1, 2}}) ==
+            3);
+    // The node's counters are from an earlier term, and another leader went
+    // past the wraparound meanwhile: they are behind and move forward.
+    REQUIRE(Recover(fixture.shards, 0, 4294967000u, {{0, 1000}, {1, 999}}) ==
+            1001);
+}
 
-    // Counters kept from an earlier term are replaced, not raised: another
-    // leader went past the wraparound meanwhile.
-    for (const auto &shard : fixture.shards.cc_shards_)
-    {
-        shard->next_tx_ident_ = 4294967000u;
-    }
-    REQUIRE(Recover(fixture.shards, 0, {{0, 1000}, {1, 999}}) == 1001);
+TEST_CASE("Log replay never moves the transaction numbers back", "[NodeRole]")
+{
+    ShardsFixture fixture;
+    NativeNodeGroup native(0);
+
+    // The node leads its node group again. Last time it gave out identities up
+    // to 1049 and committed up to 1000; read-only and aborted transactions
+    // never reach the log. Its finished transactions still hold 1001 to 1049,
+    // so it goes on at 1050.
+    REQUIRE(RecoverInEveryOrder(
+                fixture.shards, 0, 1050, {{0, 1000}, {1, 999}}) == 1050);
+    // The same across the wraparound.
+    REQUIRE(RecoverInEveryOrder(
+                fixture.shards, 0, 5, {{0, 4294967290u}, {1, 4294967295u}}) ==
+            5);
 }
 
 TEST_CASE("Routed by node group, other log groups' reports do not count",
@@ -491,15 +519,26 @@ TEST_CASE("Routed by node group, other log groups' reports do not count",
     // never saw node group 1 and reports 0.
     REQUIRE(RecoverInEveryOrder(fixture.shards,
                                 1,
+                                2999999000u,
                                 {{1, 3000000000u}, {0, 1500000000u}, {2, 0}}) ==
             3000000001u);
     // Node group 1 went past the wraparound since: the stale number is now
     // the larger one.
-    REQUIRE(RecoverInEveryOrder(
-                fixture.shards, 1, {{1, 1000000u}, {0, 3500000000u}, {2, 0}}) ==
+    REQUIRE(RecoverInEveryOrder(fixture.shards,
+                                1,
+                                3000000001u,
+                                {{1, 1000000u}, {0, 3500000000u}, {2, 0}}) ==
             1000001u);
     // Its latest transaction was a pinned one.
     REQUIRE(RecoverInEveryOrder(
-                fixture.shards, 1, {{1, 1000}, {0, 1005}, {2, 0}}) == 1006);
+                fixture.shards, 1, 900, {{1, 1000}, {0, 1005}, {2, 0}}) ==
+            1006);
+    // Log group 0 never saw a pinned transaction and reports 0, while node
+    // group 1 is just before the wraparound. 0 compares as ahead, so the
+    // start skips 4294967295 and 0; it hands out no recent identity again.
+    REQUIRE(RecoverInEveryOrder(fixture.shards,
+                                1,
+                                4294967000u,
+                                {{1, 4294967294u}, {0, 0}, {2, 0}}) == 1);
 }
 }  // namespace txservice

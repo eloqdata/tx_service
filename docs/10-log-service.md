@@ -322,11 +322,21 @@ counter that wraps around. The log service tracks it with a wraparound-aware
 comparison (`TxIdentityNotBefore`, `tx_number.h`), which assumes identities in
 use span less than half the counter's range. The recovering leader combines the
 reports with the same comparison and, just before it publishes its leader term,
-sets its cores' counters to the next identity (`CcNode::FinishLogGroupReplay`).
-Only groups that can hold the NG's transactions count: every group under the
-hash rule; under `--txlog_route_by_node_group` the NG's own group and log group
-0, which holds its pinned transactions, as the others report identities they
-never saw.
+moves its cores' counters forward to the next identity
+(`CcNode::FinishLogGroupReplay`, `LocalCcShards::SetTxIdent`). Only groups that
+can hold the NG's transactions count: every group under the hash rule; under
+`--txlog_route_by_node_group` the NG's own group and log group 0, which holds
+its pinned transactions, as the others report identities they never saw.
+
+Log group 0's report can be stale: the NG's last pinned transaction may be long
+past, or the group reports 0 if it never saw one. A stale report wins only when
+it compares as ahead of the latest, by less than half the range. The start then
+moves forward and skips identities, and each identity handed out was last used
+at least 2^31 transactions earlier on that core, the margin the log service's
+comparison already relies on. A counter never moves back: a core's finished
+transactions keep their identities, and `CcShard::LocateTx` matches a
+transaction number by identity alone, so a node that leads its NG again, or a
+standby that ran its own transactions, keeps a counter that is already ahead.
 
 The tx node sends each log group one bounded replay request per attempt
 (`LogAgent::ReplayLogOnce`) and asks again only a group that opened no replay

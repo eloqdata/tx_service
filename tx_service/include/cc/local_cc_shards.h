@@ -1529,14 +1529,19 @@ public:
     }
 
     /**
-     * @brief Starts every core's transaction identities right after a
-     * committed one.
+     * @brief Moves every core's transaction identities forward to right after
+     * a committed one.
      *
-     * Assigns rather than raises: the counters a node kept from an earlier
-     * term say nothing about the identities committed since, and comparing
-     * them with the log's numbers breaks when the counter wraps around.
-     * @note Called before the native node group's leader term is set, so no
-     * core starts a transaction meanwhile.
+     * Compares with the wraparound-aware TxIdentityNotBefore(): a counter
+     * behind the next identity moves to it, and a counter at or ahead of it,
+     * by less than half the counter's range, stays. A counter never moves
+     * back, because the core's finished transactions keep the identities it
+     * gave out and LocateTx() matches a transaction number by identity alone.
+     * A counter kept from long ago that compares as ahead only skips
+     * identities, as does a stale report (see CcNode::FinishLogGroupReplay).
+     * @note Called before the native node group's leader term is set, and
+     * after OnLeaderStart() has cleared the standby term, so no core starts a
+     * transaction meanwhile.
      * @param latest_committed_txn_no The native node group's latest
      * committed identity, as log replay reported it.
      */

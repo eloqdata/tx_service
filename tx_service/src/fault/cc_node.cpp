@@ -110,7 +110,12 @@ void CcNode::FinishLogGroupReplay(uint32_t log_group_id,
     // ones before it, allowing for the counter wrapping around. The order the
     // reports arrive in does not matter: under the hash rule every log
     // group's number is recent, and under node group routing at most two
-    // count. The counters are set once every log group has reported.
+    // count. Log group 0's number can be stale, from the node group's last
+    // pinned transaction or 0 if it never had one. A stale number wins only
+    // when it compares as ahead of the latest, by less than half the
+    // counter's range, so it moves the start forward and skips identities; it
+    // never hands out a recent one again. The counters are set once every log
+    // group has reported, and only move forward (LocalCcShards::SetTxIdent).
     const bool native = ng_id_ == Sharder::Instance().NativeNodeGroup();
     if (native && ReportsLatestTxIdentity(log_group_id) &&
         (!replay_latest_txn_no_.has_value() ||
