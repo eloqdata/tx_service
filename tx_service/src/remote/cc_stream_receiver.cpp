@@ -129,9 +129,12 @@ void ApplyAcquireBlockCheckStatus(AcquireKeyResult &slot,
         hd_res.SetRemoteError(CcErrorCode::NG_TERM_CHANGED);
         break;
     case AckStatus::Finished:
+    case AckStatus::Granted:
         // The cc request has been executed or aborted on the remote node,
         // the result is unknown. Treat it as the response is lost otherwise
-        // txm might block forever if the response is really lost.
+        // txm might block forever if the response is really lost. Granted
+        // cannot finish the request: the probe reply lacks the key's commit
+        // ts, which the response carries.
         slot.SetRemoteHdResult(true, std::memory_order_release);
         hd_res.SetRemoteError(CcErrorCode::REQUEST_LOST);
         break;
@@ -139,6 +142,121 @@ void ApplyAcquireBlockCheckStatus(AcquireKeyResult &slot,
     case AckStatus::Unknown:
         // Still in the remote node's lock queue: the txm keeps waiting and
         // the slot stays open for the real response and a later re-probe.
+        break;
+    }
+}
+
+void ApplyAcquireAllResponse(CcHandlerResult<AcquireAllResult> &hd_res,
+                             const AcquireAllResponse &resp)
+{
+    AcquireAllResult &acq_all_res = hd_res.Value();
+
+    if (resp.error_code() != 0 && !resp.is_ack())
+    {
+        hd_res.SetError(ToLocalType::ConvertCcErrorCode(resp.error_code()));
+        return;
+    }
+
+    if (acq_all_res.node_term_ < 0)
+    {
+        acq_all_res.node_term_ = resp.node_term();
+        // Uses memory_order_release to ensure the updated node term is
+        // visible to the tx processor, which is in a separate thread.
+        acq_all_res.remote_ack_cnt_->fetch_sub(1, std::memory_order_release);
+    }
+    if (!resp.is_ack())
+    {
+        // For locking-based protocols, when the acquire request is blocked in
+        // a remote node, the remote node will send an acknowledgement message
+        // to notify the sending tx the cce address and the node's term. When
+        // the acquire request is unblocked, the response will send back the
+        // last validation ts of the key.
+        acq_all_res.last_vali_ts_ = resp.vali_ts();
+        acq_all_res.commit_ts_ = resp.commit_ts();
+        hd_res.SetFinished();
+    }
+    else
+    {
+        acq_all_res.blocked_remote_cce_addr_.clear();
+        for (const auto &ack_cce_addr : resp.ack_cce_addr())
+        {
+            auto &cce_addr =
+                acq_all_res.blocked_remote_cce_addr_.emplace_back();
+            cce_addr.SetNodeGroupId(ack_cce_addr.node_group_id());
+            cce_addr.SetCceLock(ack_cce_addr.cce_lock_ptr(),
+                                ack_cce_addr.term(),
+                                ack_cce_addr.core_id());
+        }
+        // Failed on some cores and still waiting on others. The response or
+        // a probe finishes the request.
+        acq_all_res.ack_err_ =
+            ToLocalType::ConvertCcErrorCode(resp.error_code());
+    }
+}
+
+void ApplyReadBlockCheckStatus(CcHandlerResultBase &hd_res, AckStatus status)
+{
+    // Unlike a write lock, a read is not counted as remote when it is sent,
+    // so it finishes with SetError() rather than SetRemoteError().
+    switch (status)
+    {
+    case AckStatus::ErrorTerm:
+        hd_res.SetError(CcErrorCode::NG_TERM_CHANGED);
+        break;
+    case AckStatus::Finished:
+    case AckStatus::Granted:
+        // The cc request has been executed or aborted on the remote node, the
+        // result is unknown. Treat it as the response is lost otherwise txm
+        // might block forever if the response is really lost. Granted cannot
+        // finish the request: the probe reply lacks the record, which the
+        // response carries.
+        hd_res.SetError(CcErrorCode::REQUEST_LOST);
+        break;
+    case AckStatus::BlockQueue:
+    case AckStatus::Unknown:
+        // Still waiting in the remote node's lock queue.
+        break;
+    }
+}
+
+void ApplyAcquireAllBlockCheckStatus(CcHandlerResult<AcquireAllResult> &hd_res,
+                                     AckStatus status,
+                                     uint64_t vali_ts)
+{
+    // Like a read, an acquire-all is not counted as remote when it is sent.
+    AcquireAllResult &value = hd_res.Value();
+    switch (status)
+    {
+    case AckStatus::ErrorTerm:
+        hd_res.SetError(CcErrorCode::NG_TERM_CHANGED);
+        break;
+    case AckStatus::Finished:
+        // The cc request has been executed or aborted on the remote node, the
+        // result is unknown. Treat it as the response is lost otherwise txm
+        // might block forever if the response is really lost.
+        hd_res.SetError(value.ack_err_ != CcErrorCode::NO_ERROR
+                            ? value.ack_err_
+                            : CcErrorCode::REQUEST_LOST);
+        break;
+    case AckStatus::Granted:
+        // Every lock that the acknowledgement listed as waiting is now held,
+        // so the request has completed on the remote node. Finish it without
+        // waiting for its response, with the acknowledgement's error if any.
+        if (value.ack_err_ != CcErrorCode::NO_ERROR)
+        {
+            hd_res.SetError(value.ack_err_);
+        }
+        else
+        {
+            // The response's commit ts is not needed: the local request
+            // returns the same entry's commit ts.
+            value.last_vali_ts_ = std::max(value.last_vali_ts_, vali_ts);
+            hd_res.SetFinished();
+        }
+        break;
+    case AckStatus::BlockQueue:
+    case AckStatus::Unknown:
+        // Still waiting in the remote node's lock queue.
         break;
     }
 }
@@ -657,57 +775,8 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
             assert(txm == hd_res->Txm());
         }
 
-        const AcquireAllResponse &cc_res = msg->acquire_all_resp();
-        AcquireAllResult &acq_all_res = hd_res->Value();
-
-        if (cc_res.error_code() != 0)
-        {
-            hd_res->SetError(
-                ToLocalType::ConvertCcErrorCode(cc_res.error_code()));
-            txm->ReleaseSharedForwardLatch();
-        }
-        else
-        {
-            if (acq_all_res.node_term_ < 0)
-            {
-                acq_all_res.node_term_ = cc_res.node_term();
-                // Uses memory_order_release to ensure the updated node term is
-                // visible to the tx processor, which is in a separate thread.
-                acq_all_res.remote_ack_cnt_->fetch_sub(
-                    1, std::memory_order_release);
-            }
-            if (!cc_res.is_ack())
-            {
-                // For locking-based protocols, when the acquire request is
-                // blocked in a remote node, the remote node will send an
-                // acknowledgement message to notify the sending tx the cce
-                // address and the node's term. When the acquire request is
-                // unblocked, the response will send back the last validation ts
-                // of the key.
-                acq_all_res.last_vali_ts_ = cc_res.vali_ts();
-                acq_all_res.commit_ts_ = cc_res.commit_ts();
-            }
-            else
-            {
-                acq_all_res.blocked_remote_cce_addr_.clear();
-                for (const auto &ack_cce_addr : cc_res.ack_cce_addr())
-                {
-                    auto &cce_addr =
-                        acq_all_res.blocked_remote_cce_addr_.emplace_back();
-                    cce_addr.SetNodeGroupId(ack_cce_addr.node_group_id());
-                    cce_addr.SetCceLock(ack_cce_addr.cce_lock_ptr(),
-                                        ack_cce_addr.term(),
-                                        ack_cce_addr.core_id());
-                }
-            }
-
-            if (!cc_res.is_ack())
-            {
-                hd_res->SetFinished();
-            }
-
-            txm->ReleaseSharedForwardLatch();
-        }
+        ApplyAcquireAllResponse(*hd_res, msg->acquire_all_resp());
+        txm->ReleaseSharedForwardLatch();
 
         msg_pool_.Recycle(std::move(msg));
         break;
@@ -1733,29 +1802,17 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
                 break;
             }
 
-            AckStatus status = (AckStatus) resp.req_status();
-
-            // Unlike acquisitions above, a remote read or acquire-all is not
-            // counted as remote when it is sent (LocalCcHandler::Read and
-            // AcquireWriteAll do not call IncreaseRemoteRef()), and its
-            // normal response finishes with SetError()/SetFinished(); a
-            // terminal probe status does the same.
-            if (status == AckStatus::ErrorTerm)
+            if (type == ResultTemplateType::AcquireAllResult)
             {
-                hd_res->SetError(CcErrorCode::NG_TERM_CHANGED);
+                ApplyAcquireAllBlockCheckStatus(
+                    *static_cast<CcHandlerResult<AcquireAllResult> *>(hd_res),
+                    (AckStatus) resp.req_status(),
+                    resp.vali_ts());
             }
-            else if (status == AckStatus::Finished)
+            else
             {
-                // The cc request has been executed or aborted on the remote
-                // node, the result is unknown. Treat it as the response is
-                // lost otherwise txm might block forever if the response is
-                // really lost.
-                hd_res->SetError(CcErrorCode::REQUEST_LOST);
-            }
-            else if (status == AckStatus::BlockQueue)
-            {
-                // The cc request is still in blocking queue. The txm should
-                // keep waiting.
+                ApplyReadBlockCheckStatus(*hd_res,
+                                          (AckStatus) resp.req_status());
             }
             hd_res->UnsetBlockReqCheckTs();
 

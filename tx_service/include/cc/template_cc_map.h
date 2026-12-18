@@ -803,6 +803,32 @@ public:
         uint16_t tx_core_id =
             (TxNumberGlobalCoreId(req.Txn()) & 0x3FF) % shard_->core_cnt_;
 
+        // Reports this core's first run to a remote request's
+        // acknowledgement. Every core reports exactly once: granted, failed
+        // or waiting.
+        auto try_ack_for_remote_req =
+            [&req](int64_t term = -1,
+                   uint32_t node_group_id = 0,
+                   uint32_t core_id = 0,
+                   uint64_t cce_lock_addr = 0,
+                   CcErrorCode err = CcErrorCode::NO_ERROR)
+        {
+            if (!req.IsLocal() && req.Protocol() == CcProtocol::Locking)
+            {
+                remote::RemoteAcquireAll &remote_req =
+                    static_cast<remote::RemoteAcquireAll &>(req);
+                remote_req.TryAcknowledge(
+                    term, node_group_id, core_id, cce_lock_addr, err);
+            }
+        };
+        // Fails the request on its first run on this core and reports the
+        // failure to the acknowledgement.
+        auto fail_first_run = [&](CcErrorCode err)
+        {
+            try_ack_for_remote_req(-1, 0, 0, 0, err);
+            return hd_res->SetError(err);
+        };
+
         LockType acquired_lock = LockType::NoLock;
         CcErrorCode err_code = CcErrorCode::NO_ERROR;
         if (req.CcePtr(shard_->core_id_) != nullptr)
@@ -872,17 +898,18 @@ public:
                 // This is the first time req is processed on any core,
                 // send the req to rest of the cores.
                 hd_res->SetRefCnt(shard_->core_cnt_);
-                for (uint32_t core_id = 1; core_id < shard_->core_cnt_;
-                     core_id++)
-                {
-                    MoveRequest(&req, core_id);
-                }
-
+                // Set the core count before any other core can run the
+                // request and report to the acknowledgement.
                 if (!req.IsLocal() && req.Protocol() == CcProtocol::Locking)
                 {
                     remote::RemoteAcquireAll &remote_req =
                         static_cast<remote::RemoteAcquireAll &>(req);
                     remote_req.SetCoreCnt(shard_->core_cnt_);
+                }
+                for (uint32_t core_id = 1; core_id < shard_->core_cnt_;
+                     core_id++)
+                {
+                    MoveRequest(&req, core_id);
                 }
             }
 
@@ -903,7 +930,7 @@ public:
                     if (cce_ptr->PayloadStatus() != RecordStatus::Deleted)
                     {
                         // Inserts a duplicate key.
-                        return hd_res->SetError(
+                        return fail_first_run(
                             CcErrorCode::DUPLICATE_INSERT_ERR);
                     }
                     else
@@ -960,20 +987,6 @@ public:
             IsolationLevel iso_lvl = req.Isolation();
             CcProtocol cc_proto = req.Protocol();
             CcOperation cc_op = req.CcOp();
-
-            auto try_ack_for_remote_req = [&req](int64_t term = -1,
-                                                 uint32_t node_group_id = 0,
-                                                 uint32_t core_id = 0,
-                                                 uint64_t cce_lock_addr = 0)
-            {
-                if (!req.IsLocal() && req.Protocol() == CcProtocol::Locking)
-                {
-                    remote::RemoteAcquireAll &remote_req =
-                        static_cast<remote::RemoteAcquireAll &>(req);
-                    remote_req.TryAcknowledge(
-                        term, node_group_id, core_id, cce_lock_addr);
-                }
-            };
 
             // On execution resumption, the write lock has been acquired when
             // being unblocked.
@@ -1063,8 +1076,10 @@ public:
                     << "AcquireAllCc from txn: " << req.Txn()
                     << ", on table: " << table_name_.StringView()
                     << ", key: " << cce_ptr->KeyString() << " conflict.";
-                // lock confilct: back off and retry.
-                return hd_res->SetError(err_code);
+                // lock confilct: back off and retry. A resumed request has
+                // already reported to the acknowledgement on its first run.
+                return resume ? hd_res->SetError(err_code)
+                              : fail_first_run(err_code);
             }
             }  //-- end: switch
         }  //-- end: acquire lock

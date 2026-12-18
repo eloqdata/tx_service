@@ -571,6 +571,15 @@ struct AcquireAllOp : public TransactionOperation
      */
     CcErrorCode RepresentativeError() const;
 
+    /**
+     * @brief After the upload phase timed out, finishes with an error every
+     * remote request that has not been acknowledged.
+     *
+     * Only a remote request can be lost. A local request is always processed,
+     * so the operation waits for it.
+     */
+    void ForceUnacknowledgedRemote();
+
     std::vector<CcHandlerResult<AcquireAllResult>> hd_results_;
     uint32_t upload_cnt_{0};
     std::atomic<uint32_t> finish_cnt_{0};

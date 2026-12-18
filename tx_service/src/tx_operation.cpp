@@ -1839,6 +1839,22 @@ void AcquireAllOp::ResetHandlerTxm(TransactionExecution *txm)
     }
 }
 
+void AcquireAllOp::ForceUnacknowledgedRemote()
+{
+    for (size_t idx = 0; idx < upload_cnt_; ++idx)
+    {
+        CcHandlerResult<AcquireAllResult> &hd_result = hd_results_[idx];
+        const AcquireAllResult &acquire_res = hd_result.Value();
+        // Force only a remote request (remote_ack_cnt_ is null for a local
+        // one) that the node has not acknowledged yet (node_term_ < 0).
+        if (acquire_res.node_term_ < 0 &&
+            acquire_res.remote_ack_cnt_ != nullptr)
+        {
+            hd_result.ForceError();
+        }
+    }
+}
+
 void AcquireAllOp::Forward(TransactionExecution *txm)
 {
     if (!txm->CheckLeaderTerm())
@@ -1884,7 +1900,6 @@ void AcquireAllOp::Forward(TransactionExecution *txm)
             // At least one remote acquire request has not received
             // acknowledgement and the upload phase has timed out. Forces
             // un-acknowledged requests to finish with an error.
-            size_t force_error_cnt = 0;
             for (size_t idx = 0; idx < upload_cnt_; ++idx)
             {
                 CcHandlerResult<AcquireAllResult> &hd_result = hd_results_[idx];
@@ -1911,38 +1926,17 @@ void AcquireAllOp::Forward(TransactionExecution *txm)
                         fail_cnt_.fetch_add(1, std::memory_order_relaxed);
                     }
                 }
-
-                if (acquire_res.node_term_ < 0)
-                {
-                    bool success = hd_result.ForceError();
-                    if (success)
-                    {
-                        ++force_error_cnt;
-                    }
-                    else if (hd_result.ErrorCode() ==
-                             CcErrorCode::REQUESTED_NODE_NOT_LEADER)
-                    {
-                        uint32_t ng_id =
-                            acquire_res.local_cce_addr_.NodeGroupId();
-                        Sharder::Instance().UpdateLeader(ng_id);
-                        if (retry_num_ > 0)
-                        {
-                            ReRunOp(txm);
-                            return;
-                        }
-                    }
-                }
             }
-
-            if (force_error_cnt > 0)
-            {
-                txm->PostProcess(*this);
-            }
-            // Else, all remote requests finish normally, meaning the tx has
-            // been moved from the waiting queue to the execution queue.
-            // Does not forword the tx now, as it will be re-executed when
-            // the tx processor visits the execution queue.
+            ForceUnacknowledgedRemote();
+            // Do not finish the op here: a local request may still be
+            // waiting for its lock. The check below finishes the op once
+            // every request, local ones included, has finished.
         }
+    }
+
+    if (remote_ack_cnt_.load(std::memory_order_relaxed) > 0)
+    {
+        // A remote request is not acknowledged yet.
     }
     else if (finish_cnt_.load(std::memory_order_relaxed) == upload_cnt_)
     {
