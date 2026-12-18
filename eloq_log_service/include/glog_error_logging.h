@@ -1,7 +1,9 @@
 #pragma once
+#include <gflags/gflags.h>
 #include <glog/logging.h>
 #include <unistd.h>
 
+#include <climits>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
@@ -38,6 +40,35 @@ inline void CustomPrefix(std::ostream &s,
 #endif
 };
 
+/**
+ * @brief Sets launch_sv's logging choices as the glog flags' defaults.
+ *
+ * Call it before the command line and the config file are applied, so that
+ * either can still change them: no copy to stderr below FATAL, no buffering,
+ * no log file header.
+ */
+inline void SetGoogleLoggingDefaults()
+{
+    GFLAGS_NAMESPACE::SetCommandLineOptionWithMode(
+        "stderrthreshold",
+        std::to_string(google::GLOG_FATAL).c_str(),
+        GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
+    GFLAGS_NAMESPACE::SetCommandLineOptionWithMode(
+        "logbuflevel", "-1", GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
+    GFLAGS_NAMESPACE::SetCommandLineOptionWithMode(
+        "log_file_header", "false", GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
+}
+
+/**
+ * @brief Starts glog: to stderr only with logtostderr and no log_dir,
+ * otherwise to files under log_dir (by default <binary dir>/../logs).
+ *
+ * The glog flags the command line or config file set stay as set, except
+ * logtostderr and logtostdout, which file logging turns off.
+ * SetGoogleLoggingDefaults() gives launch_sv's defaults.
+ *
+ * @param argv The program's arguments; argv[0] names the logs.
+ */
 inline void InitGoogleLogging(char **argv)
 {
     // If `GLOG_logtostderr` is specified then log to `stderr` only .
@@ -89,27 +120,13 @@ inline void InitGoogleLogging(char **argv)
             }
         }
 
-        // Log to stderr and logfiles
-        // FLAGS_alsologtostderr = true;
-
-        // NOTE: Enable this will log to `stdout` instead of logfiles.
+        // A log_dir means log files, even with logtostderr or logtostdout:
+        // launch_sv names the directory as where its logs are. The other glog
+        // flags (minloglevel, stderrthreshold, logbuflevel, log_file_header)
+        // keep what the command line or the config file set;
+        // SetGoogleLoggingDefaults() gave launch_sv's defaults.
         FLAGS_logtostdout = false;
-
-        // NOTE: Enable this will log to `stderr` instead of logfiles.
         FLAGS_logtostderr = false;
-
-        // Log INFO/WARNING/ERROR/FATAL
-        FLAGS_minloglevel = 0;
-
-        // stderrthreshold (log messages at or above this level are copied to
-        // stderr in addition to logfiles.) default: 2.
-        FLAGS_stderrthreshold = google::GLOG_FATAL;
-
-        // Don't buffer anything. NOTE: If `logtostderr` or `logtostdout` is
-        // `true` then glog will force this value to -1.
-        FLAGS_logbuflevel = -1;
-
-        FLAGS_log_file_header = false;
 
         auto log_file_name_prefix = std::getenv("GLOG_log_file_name_prefix");
         FLAGS_log_file_name_prefix = log_file_name_prefix == NULL
