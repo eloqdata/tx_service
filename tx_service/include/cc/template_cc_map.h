@@ -953,6 +953,26 @@ public:
                     will_insert = true;
                 }
             }
+            else if (table_name_.Type() == TableType::RangePartition)
+            {
+                // A range entry is created only by the split that creates the
+                // range. If this core does not have it yet, that split has not
+                // finished here: fail rather than lock an empty entry. The
+                // split that sent this request rolls back and is retried
+                // later.
+                Iterator it = Find(*target_key);
+                cce_ptr = it->second;
+                if (cce_ptr == nullptr)
+                {
+                    LOG(INFO) << "Rejecting acquire-all of txn " << req.Txn()
+                              << " on table " << table_name_.StringView()
+                              << ": range not installed on core "
+                              << shard_->core_id_ << " of ng#" << cc_ng_id_;
+                    return fail_first_run(CcErrorCode::RANGE_NOT_INSTALLED);
+                }
+                ccp = it.GetPage();
+                req.SetCcePtr(cce_ptr, shard_->core_id_);
+            }
             else
             {
                 Iterator it = FindEmplace(*target_key);
@@ -1177,9 +1197,19 @@ public:
         const KeyT *key_ptr = nullptr;
         CcEntry<KeyT, ValueT, VersionedRecord, RangePartitioned> *cce_ptr =
             nullptr;
+        // Never create a range entry here: a core without it holds no lock
+        // of this split.
+        const bool range_table =
+            table_name_.Type() == TableType::RangePartition;
         if (req.OpType() == OperationType::Insert)
         {
             Iterator it = Floor(*target_key);
+            key_ptr = it->first;
+            cce_ptr = it->second;
+        }
+        else if (range_table)
+        {
+            Iterator it = Find(*target_key);
             key_ptr = it->first;
             cce_ptr = it->second;
         }
@@ -1190,7 +1220,7 @@ public:
             cce_ptr = it->second;
         }
 
-        if (cce_ptr == nullptr)
+        if (cce_ptr == nullptr && !range_table)
         {
             shard_->EnqueueWaitListIfMemoryFull(&req);
             return false;
@@ -1199,7 +1229,12 @@ public:
         TxNumber txn = req.Txn();
         uint64_t commit_ts = req.CommitTs();
 
-        if (req.OpType() == OperationType::Insert && *key_ptr != *target_key)
+        if (cce_ptr == nullptr)
+        {
+            // A range entry this core does not have: nothing to do here.
+        }
+        else if (req.OpType() == OperationType::Insert &&
+                 *key_ptr != *target_key)
         {
             assert("Unsupported insert for phantom reads.");
         }

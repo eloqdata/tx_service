@@ -448,6 +448,22 @@ public:
             // write locks to release. The request's record is the split's
             // own, which must not be installed.
             assert(req.CommitTs() == TransactionOperation::tx_op_failed_ts_);
+            if (shard_->core_id_ == 0 && req.Key() != nullptr)
+            {
+                // Release the store range lock that the acquire-all took. A
+                // split that succeeds releases it in PrepareCommit instead.
+                const KeyT *range_key = static_cast<const KeyT *>(req.Key());
+                TemplateTableRangeEntry<KeyT> *range_entry =
+                    static_cast<TemplateTableRangeEntry<KeyT> *>(
+                        shard_->GetTableRangeEntry(this->table_name_,
+                                                   req.NodeGroupId(),
+                                                   TxKey(range_key)));
+                if (range_entry != nullptr &&
+                    range_entry->TypedStoreRange() != nullptr)
+                {
+                    range_entry->TypedStoreRange()->Unlock();
+                }
+            }
             req.SetDecodedPayload(nullptr);
             return TemplateCcMap<KeyT, RangeRecord, true, false>::Execute(req);
         }
