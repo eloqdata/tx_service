@@ -26,10 +26,12 @@
  *
  * Two entry points configure a standalone log server: launch_sv, from its
  * flags and the file named by --config_path, and LogServiceImpl::AttachLog,
- * from the file the control plane names. Both read the same keys in the same
- * sections through ReadLogServerSettings:
- * - [local]: the node list (conf), node id, start group id, storage paths,
- *   snapshot and checkpoint settings;
+ * from the file the control plane names. Both read the keys
+ * LogServerSettingKeys lists:
+ * - [cluster]: the node list (conf) and the replica count, which [local] also
+ *   accepts, their old place;
+ * - [local]: node id, start group id, storage paths, snapshot and checkpoint
+ *   settings;
  * - [rocksdb]: the log state's RocksDB tuning;
  * - [rocksdb_cloud]: the RocksDB Cloud location (object_path or oss_url,
  *   bucket, region, endpoint), archive, cache and purge settings, and keys.
@@ -40,12 +42,14 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <type_traits>
+#include <unordered_set>
+#include <variant>
 #include <vector>
 
 #include "INIReader.h"
+#include "config_file_flags.h"
 #include "log_util.h"
 #include "log_utils.h"
 
@@ -143,132 +147,217 @@ inline LogServerSettings AttachLogDefaults()
 }
 
 /**
- * @brief Reads the settings a config file gives.
- *
- * Every key the file does not give keeps its value in settings, and so does
- * every key keep() selects (launch_sv keeps the flags set on its command
- * line). Keys are read only in the builds that use them, as launch_sv defines
- * the matching flags only there.
- *
- * @param reader The parsed config file.
- * @param keep Returns true for a key whose current value wins over the file;
- * may be empty.
- * @param[in,out] settings The defaults on entry; the settings on return.
+ * @brief One log server setting: where a config file gives it, and the field
+ * of LogServerSettings it fills.
  */
-inline void ReadLogServerSettings(
-    const INIReader &reader,
-    const std::function<bool(const std::string &key)> &keep,
-    LogServerSettings *settings)
+struct LogServerSettingKey
 {
-    auto read_string =
-        [&](const char *section, const char *key, std::string *value)
-    {
-        if (!keep || !keep(key))
-        {
-            *value = reader.GetString(section, key, *value);
-        }
-    };
-    auto read_bool = [&](const char *section, const char *key, bool *value)
-    {
-        if (!keep || !keep(key))
-        {
-            *value = reader.GetBoolean(section, key, *value);
-        }
-    };
-    // INIReader returns long; every integer setting fits.
-    auto read_int = [&](const char *section, const char *key, auto *value)
-    {
-        if (!keep || !keep(key))
-        {
-            *value = static_cast<std::remove_reference_t<decltype(*value)>>(
-                reader.GetInteger(section, key, static_cast<int64_t>(*value)));
-        }
-    };
+    const char *section;  ///< The section, in lower case.
+    const char *key;      ///< The key; also the name of launch_sv's flag.
+    /** The field the key fills. */
+    std::variant<std::string LogServerSettings::*,
+                 uint32_t LogServerSettings::*,
+                 int32_t LogServerSettings::*,
+                 uint64_t LogServerSettings::*,
+                 bool LogServerSettings::*>
+        field;
+};
 
-    read_int("local", "start_log_group_id", &settings->start_log_group_id);
-    read_string("local", "conf", &settings->conf);
-    read_int("local", "node_id", &settings->node_id);
-    read_int("local", "snapshot_interval", &settings->snapshot_interval);
-    read_string("local", "storage_path", &settings->storage_path);
-    read_string(
-        "local", "rocksdb_storage_path", &settings->rocksdb_storage_path);
-    read_int(
-        "local", "log_group_replica_num", &settings->log_group_replica_num);
-    read_bool("local",
-              "enable_request_checkpoint",
-              &settings->enable_request_checkpoint);
-    read_int("local",
-             "check_replay_log_size_interval_sec",
-             &settings->check_replay_log_size_interval_sec);
-    read_string("local",
-                "notify_checkpointer_threshold_size",
-                &settings->notify_checkpointer_threshold_size);
-    read_int("local",
-             "txlog_cdc_retention_seconds",
-             &settings->txlog_cdc_retention_seconds);
-
-    read_int("rocksdb",
-             "rocksdb_max_write_buffer_number",
-             &settings->rocksdb_max_write_buffer_number);
-    read_int("rocksdb",
-             "rocksdb_max_background_jobs",
-             &settings->rocksdb_max_background_jobs);
-    read_string("rocksdb",
-                "rocksdb_target_file_size_base",
-                &settings->rocksdb_target_file_size_base);
-    read_string("rocksdb",
-                "rocksdb_sst_files_size_limit",
-                &settings->rocksdb_sst_files_size_limit);
-    read_int(
-        "rocksdb", "rocksdb_scan_threads", &settings->rocksdb_scan_threads);
-    read_int("rocksdb",
-             "in_mem_data_log_queue_size_high_watermark",
-             &settings->in_mem_data_log_queue_size_high_watermark);
-
+/**
+ * @brief Where a config file gives each log server setting.
+ *
+ * The node list and the replica count describe the whole log service, so they
+ * belong in [cluster]; they are also accepted in [local], where launch_sv has
+ * always read them, and [cluster] wins when a file gives both. Keys are
+ * listed only in the builds that use them, as launch_sv defines the matching
+ * flags only there.
+ *
+ * @return The keys; a setting with two places lists its preferred one first.
+ */
+inline std::vector<LogServerSettingKey> LogServerSettingKeys()
+{
+    using S = LogServerSettings;
+    std::vector<LogServerSettingKey> keys{
+        {"cluster", "conf", &S::conf},
+        {"local", "conf", &S::conf},
+        {"cluster", "log_group_replica_num", &S::log_group_replica_num},
+        {"local", "log_group_replica_num", &S::log_group_replica_num},
+        {"local", "start_log_group_id", &S::start_log_group_id},
+        {"local", "node_id", &S::node_id},
+        {"local", "snapshot_interval", &S::snapshot_interval},
+        {"local", "storage_path", &S::storage_path},
+        {"local", "rocksdb_storage_path", &S::rocksdb_storage_path},
+        {"local", "enable_request_checkpoint", &S::enable_request_checkpoint},
+        {"local",
+         "check_replay_log_size_interval_sec",
+         &S::check_replay_log_size_interval_sec},
+        {"local",
+         "notify_checkpointer_threshold_size",
+         &S::notify_checkpointer_threshold_size},
+        {"local",
+         "txlog_cdc_retention_seconds",
+         &S::txlog_cdc_retention_seconds},
+        {"rocksdb",
+         "rocksdb_max_write_buffer_number",
+         &S::rocksdb_max_write_buffer_number},
+        {"rocksdb",
+         "rocksdb_max_background_jobs",
+         &S::rocksdb_max_background_jobs},
+        {"rocksdb",
+         "rocksdb_target_file_size_base",
+         &S::rocksdb_target_file_size_base},
+        {"rocksdb",
+         "rocksdb_sst_files_size_limit",
+         &S::rocksdb_sst_files_size_limit},
+        {"rocksdb", "rocksdb_scan_threads", &S::rocksdb_scan_threads},
+        {"rocksdb",
+         "in_mem_data_log_queue_size_high_watermark",
+         &S::in_mem_data_log_queue_size_high_watermark},
+    };
 #if defined(LOG_STATE_TYPE_RKDB_S3)
-    read_string(
-        "rocksdb_cloud", "aws_access_key_id", &settings->aws_access_key_id);
-    read_string("rocksdb_cloud", "aws_secret_key", &settings->aws_secret_key);
+    keys.insert(
+        keys.end(),
+        {
+            {"rocksdb_cloud", "aws_access_key_id", &S::aws_access_key_id},
+            {"rocksdb_cloud", "aws_secret_key", &S::aws_secret_key},
+        });
 #endif
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
-    read_string("rocksdb_cloud", "oss_url", &settings->oss_url);
-    read_string("rocksdb_cloud", "region", &settings->region);
-    read_string("rocksdb_cloud", "bucket_name", &settings->bucket_name);
-    read_string("rocksdb_cloud", "bucket_prefix", &settings->bucket_prefix);
-    read_string("rocksdb_cloud", "object_path", &settings->object_path);
-    read_string("rocksdb_cloud", "endpoint_url", &settings->endpoint_url);
-    read_string(
-        "rocksdb_cloud", "sst_file_cache_size", &settings->sst_file_cache_size);
-    read_int("rocksdb_cloud",
+    keys.insert(
+        keys.end(),
+        {
+            {"rocksdb_cloud", "oss_url", &S::oss_url},
+            {"rocksdb_cloud", "region", &S::region},
+            {"rocksdb_cloud", "bucket_name", &S::bucket_name},
+            {"rocksdb_cloud", "bucket_prefix", &S::bucket_prefix},
+            {"rocksdb_cloud", "object_path", &S::object_path},
+            {"rocksdb_cloud", "endpoint_url", &S::endpoint_url},
+            {"rocksdb_cloud", "sst_file_cache_size", &S::sst_file_cache_size},
+            {"rocksdb_cloud",
              "sst_file_cache_num_shard_bits",
-             &settings->sst_file_cache_num_shard_bits);
-    read_int("rocksdb_cloud",
+             &S::sst_file_cache_num_shard_bits},
+            {"rocksdb_cloud",
              "rocksdb_cloud_ready_timeout",
-             &settings->rocksdb_cloud_ready_timeout);
-    read_int("rocksdb_cloud",
+             &S::rocksdb_cloud_ready_timeout},
+            {"rocksdb_cloud",
              "rocksdb_cloud_file_deletion_delay",
-             &settings->rocksdb_cloud_file_deletion_delay);
-    read_int(
-        "rocksdb_cloud", "log_retention_days", &settings->log_retention_days);
-    read_string(
-        "rocksdb_cloud", "log_purger_schedule", &settings->log_purger_schedule);
-    // An archive path given empty disables archiving, so the key's presence
-    // counts, not only its value: GetString reads an empty value as missing.
-    if ((!keep || !keep("archive_object_path")) &&
-        reader.HasValue("rocksdb_cloud", "archive_object_path"))
-    {
-        settings->archive_object_path =
-            reader.Get("rocksdb_cloud", "archive_object_path", "");
-        settings->archive_object_path_given = true;
-    }
-    read_int("rocksdb_cloud",
+             &S::rocksdb_cloud_file_deletion_delay},
+            {"rocksdb_cloud", "log_retention_days", &S::log_retention_days},
+            {"rocksdb_cloud", "log_purger_schedule", &S::log_purger_schedule},
+            {"rocksdb_cloud", "archive_object_path", &S::archive_object_path},
+            {"rocksdb_cloud",
              "archive_move_interval_seconds",
-             &settings->archive_move_interval_seconds);
+             &S::archive_move_interval_seconds},
+        });
 #endif
 #ifdef WITH_CLOUD_AZ_INFO
-    read_string("rocksdb_cloud", "prefer_zone", &settings->prefer_zone);
-    read_string("rocksdb_cloud", "current_zone", &settings->current_zone);
+    keys.insert(keys.end(),
+                {
+                    {"rocksdb_cloud", "prefer_zone", &S::prefer_zone},
+                    {"rocksdb_cloud", "current_zone", &S::current_zone},
+                });
 #endif
+    return keys;
+}
+
+/**
+ * @brief Reads the settings a config file gives (AttachLog).
+ *
+ * Every setting the file does not give keeps its value in settings. A setting
+ * given in two places takes the value from the first place
+ * LogServerSettingKeys lists that gives it a value. Values are read as
+ * launch_sv reads them (ApplyConfigFileFlags): an empty value leaves the
+ * setting unset, except archive_object_path, where it turns archiving off;
+ * booleans and integers go through ParseConfigBool and ParseConfigInteger.
+ *
+ * @param reader The parsed config file.
+ * @param[in,out] settings The defaults on entry; the settings on return.
+ * @return An error naming the first invalid value; empty on success. The
+ * settings before it have been read then.
+ */
+inline std::string ReadLogServerSettings(const INIReader &reader,
+                                         LogServerSettings *settings)
+{
+    std::unordered_set<std::string> read;
+    for (const LogServerSettingKey &entry : LogServerSettingKeys())
+    {
+        if (read.count(entry.key) > 0 ||
+            !reader.HasValue(entry.section, entry.key))
+        {
+            continue;
+        }
+        const std::string text = reader.Get(entry.section, entry.key, "");
+        const bool archive_path =
+            std::string(entry.key) == "archive_object_path";
+        // Only now is the key read: an empty value in its first place lets
+        // its next place give it, as in launch_sv.
+        if (text.empty() && !archive_path)
+        {
+            continue;
+        }
+        read.insert(entry.key);
+        const bool valid = std::visit(
+            [&](auto member)
+            {
+                using T = std::remove_reference_t<decltype(settings->*member)>;
+                T &value = settings->*member;
+                if constexpr (std::is_same_v<T, std::string>)
+                {
+                    value = text;
+                    if (archive_path)
+                    {
+                        settings->archive_object_path_given = true;
+                    }
+                    return true;
+                }
+                else if constexpr (std::is_same_v<T, bool>)
+                {
+                    return ParseConfigBool(text, &value);
+                }
+                else
+                {
+                    return ParseConfigInteger(text, &value);
+                }
+            },
+            entry.field);
+        if (!valid)
+        {
+            return InvalidConfigValue(
+                "[" + std::string(entry.section) + "] " + entry.key, text);
+        }
+    }
+    return "";
+}
+
+/**
+ * @brief The log server settings as config file keys of launch_sv's flags.
+ *
+ * Each launch_sv flag is named like its key, so launch_sv applies a config
+ * file to its flags with these (txlog::ApplyConfigFileFlags) and then reads
+ * its settings from the flags.
+ *
+ * As ReadLogServerSettings reads them, an empty value leaves a setting at its
+ * default, except archive_object_path, which an empty value sets (archiving
+ * off). The credentials are secrets: they stay out of launch_sv's flags,
+ * which brpc's /flags page shows, and launch_sv reads them with
+ * ConfigFileSecret.
+ *
+ * @return The keys, in LogServerSettingKeys order.
+ */
+inline std::vector<ConfigFileKey> LogServerConfigFileKeys()
+{
+    std::vector<ConfigFileKey> keys;
+    for (const LogServerSettingKey &entry : LogServerSettingKeys())
+    {
+        const std::string key(entry.key);
+        keys.push_back(
+            {entry.section,
+             entry.key,
+             entry.key,
+             /*empty_is_value=*/key == "archive_object_path",
+             /*secret=*/key == "aws_access_key_id" || key == "aws_secret_key"});
+    }
+    return keys;
 }
 
 /**

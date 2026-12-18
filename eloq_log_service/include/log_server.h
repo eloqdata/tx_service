@@ -17,6 +17,41 @@ namespace txlog
 {
 const auto NUM_VCPU = std::thread::hardware_concurrency();
 
+/** @brief A library gflag every log server sets when it starts. */
+struct LogServerForcedFlag
+{
+    const char *name;   ///< The gflag.
+    const char *value;  ///< The value the log server gives it.
+};
+
+/**
+ * @brief The library gflags LogServer::Start() sets, overriding any value,
+ * so that a config file must not give them (ApplyConfigFileFlags refuses
+ * them as managed flags).
+ */
+inline constexpr LogServerForcedFlag kLogServerForcedFlags[] = {
+    // Raft leader lease.
+    {"raft_enable_leader_lease", "true"},
+    // brpc's circuit breaker isolates a node for less than the election
+    // timeout, so that a restarted node joins its raft group before it tries
+    // to start a vote.
+    {"circuit_breaker_max_isolation_duration_ms", "4500"},
+};
+
+/**
+ * @brief The names of kLogServerForcedFlags.
+ * @return The flag names, in table order.
+ */
+inline std::vector<std::string> LogServerForcedFlagNames()
+{
+    std::vector<std::string> names;
+    for (const LogServerForcedFlag &flag : kLogServerForcedFlags)
+    {
+        names.emplace_back(flag.name);
+    }
+    return names;
+}
+
 /*
  * LogServer is the driver of log service. It used to
  * 1. setup route table for braft service.
@@ -125,6 +160,7 @@ private:
      */
     bool group_cloud_paths_valid_{false};
 
+    /** @brief Sets the library gflags of kLogServerForcedFlags. */
     void SetCommandLineOptions();
 };
 }  // namespace txlog

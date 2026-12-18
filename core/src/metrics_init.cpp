@@ -19,62 +19,78 @@
 
 DEFINE_bool(enable_metrics, false, "Enable metrics");
 DEFINE_string(metrics_port, "18081", "Metrics port");
+DEFINE_bool(enable_memory_usage, true, "Collect memory usage metrics");
+DEFINE_uint32(collect_memory_usage_round,
+              10000,
+              "Collect memory usage every this many rounds");
+DEFINE_bool(enable_cache_hit_rate, true, "Collect cache hit rate metrics");
+DEFINE_bool(enable_tx_metrics, true, "Collect transaction metrics");
+DEFINE_uint32(collect_tx_duration_round,
+              100,
+              "Collect transaction duration every this many rounds");
+DEFINE_bool(enable_busy_round_metrics, true, "Collect busy round metrics");
+DEFINE_uint32(busy_round_threshold,
+              10,
+              "Busy round count from which busy round metrics are collected");
+DEFINE_bool(enable_remote_request_metrics,
+            true,
+            "Collect remote request metrics; unset, it follows "
+            "enable_tx_metrics");
+DEFINE_bool(enable_kv_metrics, true, "Collect data store metrics");
+DEFINE_bool(enable_eloqstore_metrics, true, "Collect EloqStore metrics");
+DEFINE_bool(enable_log_service_metrics, true, "Collect log service metrics");
+DEFINE_bool(enable_standby_metrics, true, "Collect standby metrics");
+DEFINE_uint32(collect_standby_metrics_round,
+              10000,
+              "Collect standby metrics every this many rounds");
+DEFINE_bool(enable_mysql_tx_metrics, true, "Collect MySQL transaction metrics");
+DEFINE_bool(enable_mysql_dml_metrics, true, "Collect MySQL DML metrics");
 
-bool DataSubstrate::InitializeMetrics(const INIReader &config_reader)
+bool DataSubstrate::InitializeMetrics()
 {
     /* Parse metrics config */
-    metrics::enable_metrics =
-        FLAGS_enable_metrics ||
-        config_reader.GetBoolean("metrics", "enable_metrics", false);
+    metrics::enable_metrics = FLAGS_enable_metrics;
     DLOG(INFO) << "enable_metrics: "
                << (metrics::enable_metrics ? "ON" : "OFF");
     if (metrics::enable_metrics)
     {
-        FLAGS_metrics_port = std::to_string(config_reader.GetInteger(
-            "metrics", "metrics_port", std::stoi(FLAGS_metrics_port)));
-
         LOG(INFO) << "metrics_port: " << FLAGS_metrics_port;
 
         // global metrics
-        metrics::enable_memory_usage =
-            config_reader.GetBoolean("metrics", "enable_memory_usage", true);
+        metrics::enable_memory_usage = FLAGS_enable_memory_usage;
         LOG(INFO) << "enable_memory_usage: "
                   << (metrics::enable_memory_usage ? "ON" : "OFF");
         if (metrics::enable_memory_usage)
         {
-            metrics::collect_memory_usage_round = config_reader.GetInteger(
-                "metrics", "collect_memory_usage_round", 10000);
+            metrics::collect_memory_usage_round =
+                FLAGS_collect_memory_usage_round;
             LOG(INFO) << "collect memory usage every "
                       << metrics::collect_memory_usage_round << " round(s)";
         }
 
-        metrics::enable_cache_hit_rate =
-            config_reader.GetBoolean("metrics", "enable_cache_hit_rate", true);
+        metrics::enable_cache_hit_rate = FLAGS_enable_cache_hit_rate;
         LOG(INFO) << "enable_cache_hit_rate: "
                   << (metrics::enable_cache_hit_rate ? "ON" : "OFF");
 
         // tx metrics
-        metrics::enable_tx_metrics =
-            config_reader.GetBoolean("metrics", "enable_tx_metrics", true);
+        metrics::enable_tx_metrics = FLAGS_enable_tx_metrics;
         LOG(INFO) << "enable_tx_metrics: "
                   << (metrics::enable_tx_metrics ? "ON" : "OFF");
         if (metrics::enable_tx_metrics)
         {
-            metrics::collect_tx_duration_round = config_reader.GetInteger(
-                "metrics", "collect_tx_duration_round", 100);
+            metrics::collect_tx_duration_round =
+                FLAGS_collect_tx_duration_round;
             LOG(INFO) << "collect tx duration every "
                       << metrics::collect_tx_duration_round << " round(s)";
         }
 
         // busy round metrics
-        metrics::enable_busy_round_metrics = config_reader.GetBoolean(
-            "metrics", "enable_busy_round_metrics", true);
+        metrics::enable_busy_round_metrics = FLAGS_enable_busy_round_metrics;
         LOG(INFO) << "enable_busy_round_metrics: "
                   << (metrics::enable_busy_round_metrics ? "ON" : "OFF");
         if (metrics::enable_busy_round_metrics)
         {
-            metrics::busy_round_threshold =
-                config_reader.GetInteger("metrics", "busy_round_threshold", 10);
+            metrics::busy_round_threshold = FLAGS_busy_round_threshold;
             LOG(INFO) << "collect busy round metrics when reaching the "
                          "busy round "
                          "threshold "
@@ -83,20 +99,18 @@ bool DataSubstrate::InitializeMetrics(const INIReader &config_reader)
 
         // remote request metrics
         metrics::enable_remote_request_metrics =
-            config_reader.GetBoolean("metrics",
-                                     "enable_remote_request_metrics",
-                                     metrics::enable_tx_metrics);
+            CheckCommandLineFlagIsDefault("enable_remote_request_metrics")
+                ? metrics::enable_tx_metrics
+                : FLAGS_enable_remote_request_metrics;
         LOG(INFO) << "enable_remote_request_metrics: "
                   << (metrics::enable_remote_request_metrics ? "ON" : "OFF");
         if (core_config_.enable_data_store)
         {
-            metrics::enable_kv_metrics =
-                config_reader.GetBoolean("metrics", "enable_kv_metrics", true);
+            metrics::enable_kv_metrics = FLAGS_enable_kv_metrics;
             LOG(INFO) << "enable_kv_metrics: "
                       << (metrics::enable_kv_metrics ? "ON" : "OFF");
 
-            metrics::enable_eloqstore_metrics = config_reader.GetBoolean(
-                "metrics", "enable_eloqstore_metrics", true);
+            metrics::enable_eloqstore_metrics = FLAGS_enable_eloqstore_metrics;
             LOG(INFO) << "enable_eloqstore_metrics: "
                       << (metrics::enable_eloqstore_metrics ? "ON" : "OFF");
         }
@@ -105,30 +119,27 @@ bool DataSubstrate::InitializeMetrics(const INIReader &config_reader)
         if (core_config_.enable_wal)
         {
             // log_service metrics
-            metrics::enable_log_service_metrics = config_reader.GetBoolean(
-                "metrics", "enable_log_service_metrics", true);
+            metrics::enable_log_service_metrics =
+                FLAGS_enable_log_service_metrics;
             LOG(INFO) << "enable_log_service_metrics: "
                       << (metrics::enable_log_service_metrics ? "ON" : "OFF");
         }
 #endif
 
         // failed forward msgs metrics
-        metrics::enable_standby_metrics =
-            config_reader.GetBoolean("metrics", "enable_standby_metrics", true);
+        metrics::enable_standby_metrics = FLAGS_enable_standby_metrics;
         LOG(INFO) << "enable standby metrics: "
                   << (metrics::enable_standby_metrics ? "ON" : "OFF");
         if (metrics::enable_standby_metrics)
         {
-            metrics::collect_standby_metrics_round = config_reader.GetInteger(
-                "metrics", "collect_standby_metrics_round", 10000);
+            metrics::collect_standby_metrics_round =
+                FLAGS_collect_standby_metrics_round;
             LOG(INFO) << "collect standby metrics every "
                       << metrics::collect_standby_metrics_round << " round(s)";
         }
 #ifdef ELOQ_MODULE_ELOQSQL
-        metrics::enable_mysql_tx_metrics = config_reader.GetBoolean(
-            "metrics", "enable_mysql_tx_metrics", true);
-        metrics::enable_mysql_dml_metrics = config_reader.GetBoolean(
-            "metrics", "enable_mysql_dml_metrics", true);
+        metrics::enable_mysql_tx_metrics = FLAGS_enable_mysql_tx_metrics;
+        metrics::enable_mysql_dml_metrics = FLAGS_enable_mysql_dml_metrics;
 #endif
         setenv("ELOQ_METRICS_PORT", FLAGS_metrics_port.c_str(), false);
         eloq_metrics_app::MetricsRegistryImpl::MetricsRegistryResult

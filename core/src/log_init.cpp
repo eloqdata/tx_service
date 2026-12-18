@@ -228,24 +228,12 @@ void DataSubstrate::RemoveBootstrapLogData()
 }
 #endif
 
-bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
+bool DataSubstrate::InitializeLogService()
 {
-    std::string txlog_service =
-        !CheckCommandLineFlagIsDefault("txlog_service_list")
-            ? FLAGS_txlog_service_list
-            : config_reader.GetString(
-                  "cluster", "txlog_service_list", FLAGS_txlog_service_list);
-    uint32_t txlog_group_replica_num =
-        !CheckCommandLineFlagIsDefault("txlog_group_replica_num")
-            ? FLAGS_txlog_group_replica_num
-            : config_reader.GetInteger("cluster",
-                                       "txlog_group_replica_num",
-                                       FLAGS_txlog_group_replica_num);
+    std::string txlog_service = FLAGS_txlog_service_list;
+    uint32_t txlog_group_replica_num = FLAGS_txlog_group_replica_num;
 
-    std::string log_service_data_path =
-        !CheckCommandLineFlagIsDefault("log_service_data_path")
-            ? FLAGS_log_service_data_path
-            : config_reader.GetString("local", "log_service_data_path", "");
+    const std::string &log_service_data_path = FLAGS_log_service_data_path;
     const std::string &log_data_root = log_service_data_path.empty()
                                            ? core_config_.data_path
                                            : log_service_data_path;
@@ -344,91 +332,35 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
             }
 
             [[maybe_unused]] size_t txlog_rocksdb_scan_threads =
-                !CheckCommandLineFlagIsDefault("txlog_rocksdb_scan_threads")
-                    ? FLAGS_txlog_rocksdb_scan_threads
-                    : config_reader.GetInteger(
-                          "local",
-                          "txlog_rocksdb_scan_threads",
-                          FLAGS_txlog_rocksdb_scan_threads);
+                FLAGS_txlog_rocksdb_scan_threads;
 
             size_t txlog_rocksdb_max_write_buffer_number =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_max_write_buffer_number")
-                    ? FLAGS_txlog_rocksdb_max_write_buffer_number
-                    : config_reader.GetInteger(
-                          "local",
-                          "txlog_rocksdb_max_write_buffer_number",
-                          FLAGS_txlog_rocksdb_max_write_buffer_number);
+                FLAGS_txlog_rocksdb_max_write_buffer_number;
 
             size_t txlog_rocksdb_max_background_jobs =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_max_background_jobs")
-                    ? FLAGS_txlog_rocksdb_max_background_jobs
-                    : config_reader.GetInteger(
-                          "local",
-                          "txlog_rocksdb_max_background_jobs",
-                          FLAGS_txlog_rocksdb_max_background_jobs);
+                FLAGS_txlog_rocksdb_max_background_jobs;
 
             size_t txlog_rocksdb_target_file_size_base_val =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_target_file_size_base")
-                    ? txlog::parse_size(
-                          FLAGS_txlog_rocksdb_target_file_size_base)
-                    : txlog::parse_size(config_reader.GetString(
-                          "local",
-                          "txlog_rocksdb_target_file_size_base",
-                          FLAGS_txlog_rocksdb_target_file_size_base));
+                txlog::parse_size(FLAGS_txlog_rocksdb_target_file_size_base);
 
             [[maybe_unused]] size_t logserver_snapshot_interval =
-                !CheckCommandLineFlagIsDefault("logserver_snapshot_interval")
-                    ? FLAGS_logserver_snapshot_interval
-                    : config_reader.GetInteger(
-                          "local",
-                          "logserver_snapshot_interval",
-                          FLAGS_logserver_snapshot_interval);
+                FLAGS_logserver_snapshot_interval;
 
             [[maybe_unused]] bool enable_txlog_request_checkpoint =
-                !CheckCommandLineFlagIsDefault(
-                    "enable_txlog_request_checkpoint")
-                    ? FLAGS_enable_txlog_request_checkpoint
-                    : config_reader.GetBoolean(
-                          "local",
-                          "enable_txlog_request_checkpoint",
-                          FLAGS_enable_txlog_request_checkpoint);
+                FLAGS_enable_txlog_request_checkpoint;
 
             [[maybe_unused]] size_t check_replay_log_size_interval_sec =
-                !CheckCommandLineFlagIsDefault(
-                    "check_replay_log_size_interval_sec")
-                    ? FLAGS_check_replay_log_size_interval_sec
-                    : config_reader.GetInteger(
-                          "local",
-                          "check_replay_log_size_interval_sec",
-                          FLAGS_check_replay_log_size_interval_sec);
+                FLAGS_check_replay_log_size_interval_sec;
 
             [[maybe_unused]] size_t notify_checkpointer_threshold_size_val =
-                !CheckCommandLineFlagIsDefault(
-                    "notify_checkpointer_threshold_size")
-                    ? txlog::parse_size(
-                          FLAGS_notify_checkpointer_threshold_size)
-                    : txlog::parse_size(config_reader.GetString(
-                          "local",
-                          "notify_checkpointer_threshold_size",
-                          FLAGS_notify_checkpointer_threshold_size));
+                txlog::parse_size(FLAGS_notify_checkpointer_threshold_size);
 
             [[maybe_unused]] uint64_t txlog_cdc_retention_seconds =
-                !CheckCommandLineFlagIsDefault("txlog_cdc_retention_seconds")
-                    ? FLAGS_txlog_cdc_retention_seconds
-                    : config_reader.GetInteger(
-                          "local",
-                          "txlog_cdc_retention_seconds",
-                          FLAGS_txlog_cdc_retention_seconds);
+                FLAGS_txlog_cdc_retention_seconds;
 
 #if defined(LOG_STATE_TYPE_RKDB_ALL)
             std::string txlog_rocksdb_storage_path =
-                !CheckCommandLineFlagIsDefault("txlog_rocksdb_storage_path")
-                    ? FLAGS_txlog_rocksdb_storage_path
-                    : config_reader.GetString(
-                          "local", "txlog_rocksdb_storage_path", "");
+                FLAGS_txlog_rocksdb_storage_path;
             if (txlog_rocksdb_storage_path.empty())
             {
                 // remove "local://" prefix from log_path
@@ -438,113 +370,43 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
             txlog::RocksDBCloudConfig txlog_rocksdb_cloud_config;
 #if defined(LOG_STATE_TYPE_RKDB_S3)
+            // The credentials are not in their flags (SecretSetting).
+            auto access_key = secret_settings_.find("aws_access_key_id");
+            auto secret_key = secret_settings_.find("aws_secret_key");
             txlog_rocksdb_cloud_config.aws_access_key_id_ =
-                !CheckCommandLineFlagIsDefault("aws_access_key_id")
-                    ? FLAGS_aws_access_key_id
-                    : config_reader.GetString("store", "aws_access_key_id", "");
+                access_key != secret_settings_.end() ? access_key->second
+                                                     : FLAGS_aws_access_key_id;
             txlog_rocksdb_cloud_config.aws_secret_key_ =
-                !CheckCommandLineFlagIsDefault("aws_secret_key")
-                    ? FLAGS_aws_secret_key
-                    : config_reader.GetString("store", "aws_secret_key", "");
+                secret_key != secret_settings_.end() ? secret_key->second
+                                                     : FLAGS_aws_secret_key;
 #endif /* LOG_STATE_TYPE_RKDB_S3 */
             txlog_rocksdb_cloud_config.oss_url_ =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_cloud_object_store_service_url")
-                    ? FLAGS_txlog_rocksdb_cloud_object_store_service_url
-                    : config_reader.GetString(
-                          "local",
-                          "txlog_rocksdb_cloud_object_store_service_url",
-                          FLAGS_txlog_rocksdb_cloud_object_store_service_url);
+                FLAGS_txlog_rocksdb_cloud_object_store_service_url;
             txlog_rocksdb_cloud_config.endpoint_url_ =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_cloud_s3_endpoint_url")
-                    ? FLAGS_txlog_rocksdb_cloud_s3_endpoint_url
-                    : config_reader.GetString(
-                          "local",
-                          "txlog_rocksdb_cloud_s3_endpoint_url",
-                          FLAGS_txlog_rocksdb_cloud_s3_endpoint_url);
+                FLAGS_txlog_rocksdb_cloud_s3_endpoint_url;
             txlog_rocksdb_cloud_config.bucket_name_ =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_cloud_bucket_name")
-                    ? FLAGS_txlog_rocksdb_cloud_bucket_name
-                    : config_reader.GetString(
-                          "local",
-                          "txlog_rocksdb_cloud_bucket_name",
-                          FLAGS_txlog_rocksdb_cloud_bucket_name);
+                FLAGS_txlog_rocksdb_cloud_bucket_name;
             txlog_rocksdb_cloud_config.bucket_prefix_ =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_cloud_bucket_prefix")
-                    ? FLAGS_txlog_rocksdb_cloud_bucket_prefix
-                    : config_reader.GetString(
-                          "local",
-                          "txlog_rocksdb_cloud_bucket_prefix",
-                          FLAGS_txlog_rocksdb_cloud_bucket_prefix);
+                FLAGS_txlog_rocksdb_cloud_bucket_prefix;
             txlog_rocksdb_cloud_config.object_path_ =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_cloud_object_path")
-                    ? FLAGS_txlog_rocksdb_cloud_object_path
-                    : config_reader.GetString(
-                          "local",
-                          "txlog_rocksdb_cloud_object_path",
-                          FLAGS_txlog_rocksdb_cloud_object_path);
+                FLAGS_txlog_rocksdb_cloud_object_path;
             txlog_rocksdb_cloud_config.region_ =
-                !CheckCommandLineFlagIsDefault("txlog_rocksdb_cloud_region")
-                    ? FLAGS_txlog_rocksdb_cloud_region
-                    : config_reader.GetString("local",
-                                              "txlog_rocksdb_cloud_region",
-                                              FLAGS_txlog_rocksdb_cloud_region);
+                FLAGS_txlog_rocksdb_cloud_region;
             uint32_t db_ready_timeout_us =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_cloud_ready_timeout")
-                    ? FLAGS_txlog_rocksdb_cloud_ready_timeout
-                    : config_reader.GetInteger(
-                          "local",
-                          "txlog_rocksdb_cloud_ready_timeout",
-                          FLAGS_txlog_rocksdb_cloud_ready_timeout);
+                FLAGS_txlog_rocksdb_cloud_ready_timeout;
             txlog_rocksdb_cloud_config.db_ready_timeout_us_ =
                 db_ready_timeout_us * 1000 * 1000;
             txlog_rocksdb_cloud_config.db_file_deletion_delay_ =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_cloud_file_deletion_delay")
-                    ? FLAGS_txlog_rocksdb_cloud_file_deletion_delay
-                    : config_reader.GetInteger(
-                          "local",
-                          "txlog_rocksdb_cloud_file_deletion_delay",
-                          FLAGS_txlog_rocksdb_cloud_file_deletion_delay);
+                FLAGS_txlog_rocksdb_cloud_file_deletion_delay;
             txlog_rocksdb_cloud_config.log_retention_days_ =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_cloud_log_retention_days")
-                    ? FLAGS_txlog_rocksdb_cloud_log_retention_days
-                    : config_reader.GetInteger(
-                          "local",
-                          "txlog_rocksdb_cloud_log_retention_days",
-                          FLAGS_txlog_rocksdb_cloud_log_retention_days);
+                FLAGS_txlog_rocksdb_cloud_log_retention_days;
             txlog_rocksdb_cloud_config.sst_file_cache_num_shard_bits_ =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_cloud_sst_file_cache_num_shard_bits")
-                    ? FLAGS_txlog_rocksdb_cloud_sst_file_cache_num_shard_bits
-                    : config_reader.GetInteger(
-                          "local",
-                          "txlog_rocksdb_cloud_sst_file_cache_num_shard_bits",
-                          FLAGS_txlog_rocksdb_cloud_sst_file_cache_num_shard_bits);
-            txlog_rocksdb_cloud_config.sst_file_cache_size_ =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_cloud_sst_file_cache_size")
-                    ? txlog::parse_size(
-                          FLAGS_txlog_rocksdb_cloud_sst_file_cache_size)
-                    : txlog::parse_size(config_reader.GetString(
-                          "local",
-                          "txlog_rocksdb_cloud_sst_file_cache_size",
-                          FLAGS_txlog_rocksdb_cloud_sst_file_cache_size));
+                FLAGS_txlog_rocksdb_cloud_sst_file_cache_num_shard_bits;
+            txlog_rocksdb_cloud_config.sst_file_cache_size_ = txlog::parse_size(
+                FLAGS_txlog_rocksdb_cloud_sst_file_cache_size);
             std::tm log_purger_tm{};
             std::string log_purger_schedule =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_cloud_log_purger_schedule")
-                    ? FLAGS_txlog_rocksdb_cloud_log_purger_schedule
-                    : config_reader.GetString(
-                          "local",
-                          "txlog_rocksdb_cloud_log_purger_schedule",
-                          FLAGS_txlog_rocksdb_cloud_log_purger_schedule);
+                FLAGS_txlog_rocksdb_cloud_log_purger_schedule;
             std::istringstream iss(log_purger_schedule);
             iss >> std::get_time(&log_purger_tm, "%H:%M:%S");
 
@@ -641,24 +503,17 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
             }
 
             // Archive config
+            // Unset on the command line and in the config file: one
+            // <object path>_archives per object path entry.
             txlog_rocksdb_cloud_config.archive_object_path_ =
-                !CheckCommandLineFlagIsDefault(
+                CheckCommandLineFlagIsDefault(
                     "txlog_rocksdb_cloud_archive_object_path")
-                    ? FLAGS_txlog_rocksdb_cloud_archive_object_path
-                    : config_reader.Get(
-                          "local",
-                          "txlog_rocksdb_cloud_archive_object_path",
-                          txlog::DefaultArchivePaths(
-                              txlog_rocksdb_cloud_config.object_path_));
+                    ? txlog::DefaultArchivePaths(
+                          txlog_rocksdb_cloud_config.object_path_)
+                    : FLAGS_txlog_rocksdb_cloud_archive_object_path;
 
             txlog_rocksdb_cloud_config.archive_move_interval_seconds_ =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_cloud_archive_move_interval_seconds")
-                    ? FLAGS_txlog_rocksdb_cloud_archive_move_interval_seconds
-                    : config_reader.GetInteger(
-                          "local",
-                          "txlog_rocksdb_cloud_archive_move_interval_seconds",
-                          FLAGS_txlog_rocksdb_cloud_archive_move_interval_seconds);
+                FLAGS_txlog_rocksdb_cloud_archive_move_interval_seconds;
 
             log_server_ = std::make_unique<::txlog::LogServer>(
                 txlog_node_id,
@@ -686,14 +541,7 @@ bool DataSubstrate::InitializeLogService(const INIReader &config_reader)
                 txlog_cdc_retention_seconds);
 #else
             size_t txlog_rocksdb_sst_files_size_limit_val =
-                !CheckCommandLineFlagIsDefault(
-                    "txlog_rocksdb_sst_files_size_limit")
-                    ? txlog::parse_size(
-                          FLAGS_txlog_rocksdb_sst_files_size_limit)
-                    : txlog::parse_size(config_reader.GetString(
-                          "local",
-                          "txlog_rocksdb_sst_files_size_limit",
-                          FLAGS_txlog_rocksdb_sst_files_size_limit));
+                txlog::parse_size(FLAGS_txlog_rocksdb_sst_files_size_limit);
 
             // Start internal logserver.
             log_server_ = std::make_unique<::txlog::LogServer>(

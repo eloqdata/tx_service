@@ -92,6 +92,8 @@ set(CATCH_MAIN_TESTS
     LogGroupLayout-Test
     LogGroupLayoutConfig-Test
     NodeRole-Test
+    DataSubstrateConfigFile-Test
+    ConfigFileFlags-Test
 )
 
 # Bootstrap's temporary log service is the built-in one.

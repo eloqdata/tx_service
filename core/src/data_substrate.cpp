@@ -24,12 +24,14 @@
 #include <gflags/gflags.h>
 #include <sys/sysinfo.h>
 
+#include <algorithm>
 #include <cassert>
 #include <iostream>
 #include <mutex>
 #include <string>
 
 #include "INIReader.h"
+#include "config_file_flags.h"
 // clang-format off
 #include "tx_service.h"
 // clang-format on
@@ -130,45 +132,261 @@ DataSubstrate &DataSubstrate::Instance()
 namespace
 {
 /**
- * @brief The log group layout settings, read from [cluster] under their gflag
- * names: they decide the log groups, so every node must give the same values.
+ * @brief Where a tx node's config file gives each Data Substrate setting.
+ *
+ * Every setting is the gflag of the same name, under the section that fits
+ * its meaning. A gflag this table does not list (a braft, brpc or glog flag,
+ * or a tx service tuning flag) may sit at the top level of the file under
+ * its name. Keys of flags a build does not define are ignored. An empty value
+ * leaves its setting unset, except for the archive path, where it turns
+ * archiving off; the credentials stay out of their flags (SecretSetting).
+ */
+constexpr txlog::ConfigFileKey kConfigFileKeys[] = {
+    // [cluster]
+    {"cluster", "cluster_config_file", "cluster_config_file"},
+    {"cluster", "node_group_replica_num", "node_group_replica_num"},
+    {"cluster", "txlog_service_list", "txlog_service_list"},
+    {"cluster", "txlog_group_replica_num", "txlog_group_replica_num"},
+    {"cluster", "tx_ip_port_list", "tx_ip_port_list"},
+    {"cluster", "tx_standby_ip_port_list", "tx_standby_ip_port_list"},
+    {"cluster", "tx_voter_ip_port_list", "tx_voter_ip_port_list"},
+    {"cluster", "txlog_group_count", "txlog_group_count"},
+    {"cluster", "txlog_route_by_node_group", "txlog_route_by_node_group"},
+    {"cluster", "txlog_node_zones", "txlog_node_zones"},
+    {"cluster", "txlog_leader_zone", "txlog_leader_zone"},
+    // [local]
+    {"local", "tx_ip", "tx_ip"},
+    {"local", "tx_port", "tx_port"},
+    {"local", "bind_all", "bind_all"},
+    {"local", "eloq_data_path", "eloq_data_path"},
+    {"local", "enable_heap_defragment", "enable_heap_defragment"},
+    {"local", "enable_cache_replacement", "enable_cache_replacement"},
+    {"local", "maxclients", "maxclients"},
+    {"local", "bootstrap", "bootstrap"},
+    {"local", "enable_wal", "enable_wal"},
+    {"local", "enable_data_store", "enable_data_store"},
+    {"local", "enable_mvcc", "enable_mvcc"},
+    {"local", "enable_io_uring", "enable_io_uring"},
+    {"local", "raft_log_async_fsync", "raft_log_async_fsync"},
+    {"local", "txlog_rocksdb_scan_threads", "txlog_rocksdb_scan_threads"},
+    {"local",
+     "txlog_rocksdb_max_write_buffer_number",
+     "txlog_rocksdb_max_write_buffer_number"},
+    {"local",
+     "txlog_rocksdb_max_background_jobs",
+     "txlog_rocksdb_max_background_jobs"},
+    {"local",
+     "txlog_rocksdb_target_file_size_base",
+     "txlog_rocksdb_target_file_size_base"},
+    {"local", "logserver_snapshot_interval", "logserver_snapshot_interval"},
+    {"local",
+     "enable_txlog_request_checkpoint",
+     "enable_txlog_request_checkpoint"},
+    {"local",
+     "check_replay_log_size_interval_sec",
+     "check_replay_log_size_interval_sec"},
+    {"local",
+     "notify_checkpointer_threshold_size",
+     "notify_checkpointer_threshold_size"},
+    {"local", "txlog_cdc_retention_seconds", "txlog_cdc_retention_seconds"},
+    {"local",
+     "txlog_rocksdb_cloud_object_store_service_url",
+     "txlog_rocksdb_cloud_object_store_service_url"},
+    {"local",
+     "txlog_rocksdb_cloud_s3_endpoint_url",
+     "txlog_rocksdb_cloud_s3_endpoint_url"},
+    {"local",
+     "txlog_rocksdb_cloud_bucket_name",
+     "txlog_rocksdb_cloud_bucket_name"},
+    {"local",
+     "txlog_rocksdb_cloud_bucket_prefix",
+     "txlog_rocksdb_cloud_bucket_prefix"},
+    {"local",
+     "txlog_rocksdb_cloud_object_path",
+     "txlog_rocksdb_cloud_object_path"},
+    {"local", "txlog_rocksdb_cloud_region", "txlog_rocksdb_cloud_region"},
+    {"local",
+     "txlog_rocksdb_cloud_ready_timeout",
+     "txlog_rocksdb_cloud_ready_timeout"},
+    {"local",
+     "txlog_rocksdb_cloud_file_deletion_delay",
+     "txlog_rocksdb_cloud_file_deletion_delay"},
+    {"local",
+     "txlog_rocksdb_cloud_log_retention_days",
+     "txlog_rocksdb_cloud_log_retention_days"},
+    {"local",
+     "txlog_rocksdb_cloud_sst_file_cache_num_shard_bits",
+     "txlog_rocksdb_cloud_sst_file_cache_num_shard_bits"},
+    {"local",
+     "txlog_rocksdb_cloud_sst_file_cache_size",
+     "txlog_rocksdb_cloud_sst_file_cache_size"},
+    {"local",
+     "txlog_rocksdb_cloud_log_purger_schedule",
+     "txlog_rocksdb_cloud_log_purger_schedule"},
+    {"local",
+     "txlog_rocksdb_cloud_archive_move_interval_seconds",
+     "txlog_rocksdb_cloud_archive_move_interval_seconds"},
+    {"local",
+     "txlog_rocksdb_sst_files_size_limit",
+     "txlog_rocksdb_sst_files_size_limit"},
+    {"local", "checkpointer_interval", "checkpointer_interval"},
+    {"local", "checkpointer_delay_seconds", "checkpointer_delay_seconds"},
+    {"local",
+     "checkpointer_min_ckpt_request_interval",
+     "checkpointer_min_ckpt_request_interval"},
+    {"local",
+     "collect_active_tx_ts_interval_seconds",
+     "collect_active_tx_ts_interval_seconds"},
+    {"local", "max_standby_lag", "max_standby_lag"},
+    {"local", "kickout_data_for_test", "kickout_data_for_test"},
+    {"local", "enable_key_cache", "enable_key_cache"},
+    {"local", "tx_service_data_path", "tx_service_data_path"},
+    {"local",
+     "range_slice_memory_limit_percent",
+     "range_slice_memory_limit_percent"},
+    {"local",
+     "deadlock_check_interval_seconds",
+     "deadlock_check_interval_seconds"},
+    {"local", "ddl_kv_retry_interval_seconds", "ddl_kv_retry_interval_seconds"},
+    {"local", "realtime_sampling", "realtime_sampling"},
+    {"local", "range_split_worker_num", "range_split_worker_num"},
+    {"local", "auto_redirect", "auto_redirect"},
+    {"local", "dirty_memory_check_interval", "dirty_memory_check_interval"},
+    {"local",
+     "dirty_memory_size_threshold_mb",
+     "dirty_memory_size_threshold_mb"},
+    {"local", "fork_host_manager", "fork_host_manager"},
+    {"local", "hm_ip", "hm_ip"},
+    {"local", "hm_port", "hm_port"},
+    {"local", "hm_bin_path", "hm_bin_path"},
+    {"local", "cache_evict_policy", "cache_evict_policy"},
+    {"local", "lolru_large_obj_threshold_kb", "lolru_large_obj_threshold_kb"},
+    {"local", "core_number", "core_number"},
+    {"local", "node_memory_limit_mb", "node_memory_limit_mb"},
+    {"local", "event_dispatcher_num", "event_dispatcher_num"},
+    {"local", "shard_clean_release_kb", "shard_clean_release_kb"},
+    {"local", "log_service_data_path", "log_service_data_path"},
+    {"local", "txlog_rocksdb_storage_path", "txlog_rocksdb_storage_path"},
+    {"local",
+     "txlog_rocksdb_cloud_archive_object_path",
+     "txlog_rocksdb_cloud_archive_object_path",
+     /*empty_is_value=*/true},
+    // [store]
+    {"store", "eloq_store_cloud_store_path", "eloq_store_cloud_store_path"},
+    {"store", "eloq_dss_peer_node", "eloq_dss_peer_node"},
+    {"store", "eloq_dss_branch_name", "eloq_dss_branch_name"},
+    {"store",
+     "eloq_store_cloud_request_threads",
+     "eloq_store_cloud_request_threads"},
+    {"store",
+     "aws_access_key_id",
+     "aws_access_key_id",
+     /*empty_is_value=*/false,
+     /*secret=*/true},
+    {"store",
+     "aws_secret_key",
+     "aws_secret_key",
+     /*empty_is_value=*/false,
+     /*secret=*/true},
+    {"store", "snapshot_sync_worker_num", "snapshot_sync_worker_num"},
+    // [metrics]
+    {"metrics", "enable_metrics", "enable_metrics"},
+    {"metrics", "metrics_port", "metrics_port"},
+    {"metrics", "enable_memory_usage", "enable_memory_usage"},
+    {"metrics", "collect_memory_usage_round", "collect_memory_usage_round"},
+    {"metrics", "enable_cache_hit_rate", "enable_cache_hit_rate"},
+    {"metrics", "enable_tx_metrics", "enable_tx_metrics"},
+    {"metrics", "collect_tx_duration_round", "collect_tx_duration_round"},
+    {"metrics", "enable_busy_round_metrics", "enable_busy_round_metrics"},
+    {"metrics", "busy_round_threshold", "busy_round_threshold"},
+    {"metrics",
+     "enable_remote_request_metrics",
+     "enable_remote_request_metrics"},
+    {"metrics", "enable_kv_metrics", "enable_kv_metrics"},
+    {"metrics", "enable_eloqstore_metrics", "enable_eloqstore_metrics"},
+    {"metrics", "enable_log_service_metrics", "enable_log_service_metrics"},
+    {"metrics", "enable_standby_metrics", "enable_standby_metrics"},
+    {"metrics",
+     "collect_standby_metrics_round",
+     "collect_standby_metrics_round"},
+    {"metrics", "enable_mysql_tx_metrics", "enable_mysql_tx_metrics"},
+    {"metrics", "enable_mysql_dml_metrics", "enable_mysql_dml_metrics"},
+};
+
+/**
+ * @brief The log group layout settings: they decide the log groups, so every
+ * node must give the same values.
  */
 constexpr const char *kLogGroupLayoutSettings[] = {"txlog_group_count",
                                                    "txlog_route_by_node_group",
                                                    "txlog_node_zones",
                                                    "txlog_leader_zone"};
+
+/**
+ * @brief Library gflags that Data Substrate always sets itself, from its own
+ * settings (core_number, enable_io_uring, raft_log_async_fsync) or because
+ * the engine needs the value, so that a config file cannot set them. A log
+ * server's (kLogServerForcedFlags) join them in builds with the log service.
+ */
+constexpr const char *kManagedFlags[] = {
+    "bthread_concurrency",
+    "use_pthread_event_dispatcher",
+    "use_io_uring",
+    "raft_use_bthread_fsync",
+#ifdef ELOQ_MODULE_ENABLED
+    "worker_polling_time_us",
+    "brpc_worker_as_ext_processor",
+#endif
+#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
+    "eloq_store_worker_num",
+#endif
+};
+
+/**
+ * @brief kConfigFileKeys as the table txlog::ApplyConfigFileFlags takes.
+ * @return The keys, in table order.
+ */
+std::vector<txlog::ConfigFileKey> ConfigFileKeys()
+{
+    return std::vector<txlog::ConfigFileKey>(std::begin(kConfigFileKeys),
+                                             std::end(kConfigFileKeys));
+}
 }  // namespace
 
-bool DataSubstrate::ApplyLogGroupLayoutSettings(const INIReader &config_reader)
+bool DataSubstrate::ApplyConfigFile(const txlog::ConfigFileValues &file)
 {
-    for (const char *name : kLogGroupLayoutSettings)
+    // Data Substrate's own defaults for library flags: as defaults, so that
+    // the config file and the command line can still set them. Increase the
+    // largest allowed RPC message to 512 MB.
+    GFLAGS_NAMESPACE::SetCommandLineOptionWithMode(
+        "max_body_size", "536870912", GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
+    GFLAGS_NAMESPACE::SetCommandLineOptionWithMode(
+        "graceful_quit_on_sigterm",
+        "true",
+        GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
+
+    std::vector<std::string> managed(std::begin(kManagedFlags),
+                                     std::end(kManagedFlags));
+#if (WITH_LOG_SERVICE)
+    for (const std::string &name : txlog::LogServerForcedFlagNames())
     {
-        if (!config_reader.HasValue("cluster", name))
-        {
-            continue;
-        }
-        GFLAGS_NAMESPACE::CommandLineFlagInfo info;
-        const bool defined =
-            GFLAGS_NAMESPACE::GetCommandLineFlagInfo(name, &info);
-        assert(defined);  // log_agent.cpp defines them
-        (void) defined;
-        if (!info.is_default)
-        {
-            LOG(INFO) << "[cluster] " << name
-                      << ": keeping the command-line value "
-                      << info.current_value;
-            continue;
-        }
-        const std::string value = config_reader.GetString("cluster", name, "");
-        if (GFLAGS_NAMESPACE::SetCommandLineOption(name, value.c_str()).empty())
-        {
-            LOG(ERROR) << "[cluster] " << name << ": invalid value \"" << value
-                       << "\"";
-            return false;
-        }
-        LOG(INFO) << "[cluster] " << name << " = " << value;
+        managed.push_back(name);
+    }
+#endif
+    const std::string err =
+        txlog::ApplyConfigFileFlags(file, ConfigFileKeys(), true, managed);
+    if (!err.empty())
+    {
+        LOG(ERROR) << "Config file: " << err;
+        return false;
     }
     return true;
+}
+
+std::string DataSubstrate::SecretSetting(const txlog::ConfigFileValues &file,
+                                         const std::string &flag)
+{
+    return txlog::ConfigFileSecret(file, ConfigFileKeys(), flag);
 }
 
 void DataSubstrate::ResetLogGroupLayoutSettings()
@@ -199,24 +417,35 @@ bool DataSubstrate::Init(const std::string &config_file_path)
     // Save config file path for use in Start()
     instance.config_file_path_ = config_file_path;
 
-    INIReader config_file_reader(config_file_path);
-    if (!config_file_path.empty() && config_file_reader.ParseError() != 0)
+    // Every setting is read from its gflag: apply the config file to the
+    // gflags before anything reads them. The command line keeps winning.
+    txlog::ConfigFileValues config_values;
+    const std::string config_err =
+        txlog::ParseConfigFile(config_file_path, &config_values);
+    if (!config_err.empty())
     {
-        LOG(ERROR) << "Failed to parse config file: " << config_file_path;
+        LOG(ERROR) << config_err;
         instance.init_state_ = InitState::NotInitialized;
         return false;
     }
-
-    // The log group layout settings are read through their gflags (by the
-    // log service and the log agent alike), so apply them first.
-    if (!ApplyLogGroupLayoutSettings(config_file_reader))
+    if (!ApplyConfigFile(config_values))
     {
         instance.init_state_ = InitState::NotInitialized;
         return false;
+    }
+    // The credentials stay out of their flags, which brpc's /flags page
+    // shows; keep the values the readers take.
+    for (const txlog::ConfigFileKey &entry : kConfigFileKeys)
+    {
+        if (entry.secret)
+        {
+            instance.secret_settings_.insert_or_assign(
+                entry.flag, SecretSetting(config_values, entry.flag));
+        }
     }
 
     // Phase 1: Load core and network configuration only
-    if (!instance.LoadCoreAndNetworkConfig(config_file_reader))
+    if (!instance.LoadCoreAndNetworkConfig())
     {
         instance.init_state_ = InitState::NotInitialized;
         return false;
@@ -266,7 +495,7 @@ bool DataSubstrate::Start()
     }
 
     // Phase 1: Initialize log service
-    if (!instance.InitializeLogService(config_file_reader))
+    if (!instance.InitializeLogService())
     {
         LOG(ERROR) << "Failed to initialize log service";
         return false;
@@ -274,7 +503,7 @@ bool DataSubstrate::Start()
 
     // Phase 2: Initialize metrics (basic initialization, before storage
     // handler)
-    if (!instance.InitializeMetrics(config_file_reader))
+    if (!instance.InitializeMetrics())
     {
         LOG(ERROR) << "Failed to initialize metrics";
         return false;
@@ -315,7 +544,7 @@ bool DataSubstrate::Start()
     }
 
     // Phase 5: Initialize TxService
-    if (!instance.InitializeTxService(config_file_reader))
+    if (!instance.InitializeTxService())
     {
         LOG(ERROR) << "Failed to initialize TxService";
         return false;
@@ -604,20 +833,13 @@ bool DataSubstrate::WaitForDataSubstrateStarted(
 }
 
 bool DataSubstrate::LoadNetworkConfig(bool is_bootstrap,
-                                      const INIReader &config_reader,
                                       const std::string &default_data_path,
                                       NetworkConfig &network_config)
 {
     // Load network and cluster configuration with gflags priority
-    network_config.local_ip =
-        !CheckCommandLineFlagIsDefault("tx_ip")
-            ? FLAGS_tx_ip
-            : config_reader.Get("local", "tx_ip", FLAGS_tx_ip);
+    network_config.local_ip = FLAGS_tx_ip;
 
-    network_config.local_port =
-        !CheckCommandLineFlagIsDefault("tx_port")
-            ? FLAGS_tx_port
-            : config_reader.GetInteger("local", "tx_port", FLAGS_tx_port);
+    network_config.local_port = FLAGS_tx_port;
     std::string local_ip_port = network_config.local_ip + ":" +
                                 std::to_string(network_config.local_port);
     DLOG(INFO) << "Local tx service ip port: " << local_ip_port;
@@ -628,39 +850,20 @@ bool DataSubstrate::LoadNetworkConfig(bool is_bootstrap,
     }
     else
     {
+        // Unset on the command line and in the config file: a cluster of
+        // this node alone.
         network_config.ip_list =
-            !CheckCommandLineFlagIsDefault("tx_ip_port_list")
-                ? FLAGS_tx_ip_port_list
-                : config_reader.Get(
-                      "cluster", "tx_ip_port_list", local_ip_port);
-
-        network_config.standby_ip_list =
-            !CheckCommandLineFlagIsDefault("tx_standby_ip_port_list")
-                ? FLAGS_tx_standby_ip_port_list
-                : config_reader.Get("cluster", "tx_standby_ip_port_list", "");
-
-        network_config.voter_ip_list =
-            !CheckCommandLineFlagIsDefault("tx_voter_ip_port_list")
-                ? FLAGS_tx_voter_ip_port_list
-                : config_reader.Get("cluster", "tx_voter_ip_port_list", "");
+            CheckCommandLineFlagIsDefault("tx_ip_port_list")
+                ? local_ip_port
+                : FLAGS_tx_ip_port_list;
+        network_config.standby_ip_list = FLAGS_tx_standby_ip_port_list;
+        network_config.voter_ip_list = FLAGS_tx_voter_ip_port_list;
     }
-    network_config.cluster_config_file_path =
-        !CheckCommandLineFlagIsDefault("cluster_config_file")
-            ? FLAGS_cluster_config_file
-            : config_reader.Get(
-                  "cluster", "cluster_config_file", FLAGS_cluster_config_file);
+    network_config.cluster_config_file_path = FLAGS_cluster_config_file;
 
-    network_config.node_group_replica_num =
-        !CheckCommandLineFlagIsDefault("node_group_replica_num")
-            ? FLAGS_node_group_replica_num
-            : config_reader.GetInteger("cluster",
-                                       "node_group_replica_num",
-                                       FLAGS_node_group_replica_num);
+    network_config.node_group_replica_num = FLAGS_node_group_replica_num;
 
-    network_config.bind_all =
-        !CheckCommandLineFlagIsDefault("bind_all")
-            ? FLAGS_bind_all
-            : config_reader.GetBoolean("local", "bind_all", FLAGS_bind_all);
+    network_config.bind_all = FLAGS_bind_all;
 
     // Try to read cluster config from file. Cluster config file is written by
     // host manager when cluster config updates.
@@ -726,50 +929,21 @@ bool DataSubstrate::LoadNetworkConfig(bool is_bootstrap,
     return true;
 }
 
-bool DataSubstrate::LoadCoreAndNetworkConfig(const INIReader &config_reader)
+bool DataSubstrate::LoadCoreAndNetworkConfig()
 {
     // Load core data substrate configuration with gflags priority
-    core_config_.data_path =
-        !CheckCommandLineFlagIsDefault("eloq_data_path")
-            ? FLAGS_eloq_data_path
-            : config_reader.Get(
-                  "local", "eloq_data_path", FLAGS_eloq_data_path);
+    core_config_.data_path = FLAGS_eloq_data_path;
 
-    core_config_.enable_heap_defragment =
-        !CheckCommandLineFlagIsDefault("enable_heap_defragment")
-            ? FLAGS_enable_heap_defragment
-            : config_reader.GetBoolean("local",
-                                       "enable_heap_defragment",
-                                       FLAGS_enable_heap_defragment);
+    core_config_.enable_heap_defragment = FLAGS_enable_heap_defragment;
 
-    core_config_.enable_cache_replacement =
-        !CheckCommandLineFlagIsDefault("enable_cache_replacement")
-            ? FLAGS_enable_cache_replacement
-            : config_reader.GetBoolean("local",
-                                       "enable_cache_replacement",
-                                       FLAGS_enable_cache_replacement);
+    core_config_.enable_cache_replacement = FLAGS_enable_cache_replacement;
 
-    core_config_.maxclients =
-        !CheckCommandLineFlagIsDefault("maxclients")
-            ? FLAGS_maxclients
-            : config_reader.GetInteger("local", "maxclients", FLAGS_maxclients);
-    core_config_.bootstrap =
-        !CheckCommandLineFlagIsDefault("bootstrap")
-            ? FLAGS_bootstrap
-            : config_reader.GetBoolean("local", "bootstrap", FLAGS_bootstrap);
+    core_config_.maxclients = FLAGS_maxclients;
+    core_config_.bootstrap = FLAGS_bootstrap;
 
-    core_config_.enable_wal =
-        !core_config_.bootstrap &&
-        (!CheckCommandLineFlagIsDefault("enable_wal")
-             ? FLAGS_enable_wal
-             : config_reader.GetBoolean(
-                   "local", "enable_wal", FLAGS_enable_wal));
+    core_config_.enable_wal = !core_config_.bootstrap && (FLAGS_enable_wal);
 
-    core_config_.enable_data_store =
-        !CheckCommandLineFlagIsDefault("enable_data_store")
-            ? FLAGS_enable_data_store
-            : config_reader.GetBoolean(
-                  "local", "enable_data_store", FLAGS_enable_data_store);
+    core_config_.enable_data_store = FLAGS_enable_data_store;
     if (core_config_.enable_wal && !core_config_.enable_data_store)
     {
         LOG(ERROR) << "When set enable_wal, should also set enable_data_store";
@@ -786,141 +960,92 @@ bool DataSubstrate::LoadCoreAndNetworkConfig(const INIReader &config_reader)
 
     const char *field_core = "core_number";
     core_config_.core_num = FLAGS_core_number;
+    // Unset on the command line and in the config file: sized from the vCPUs.
     if (CheckCommandLineFlagIsDefault(field_core))
     {
-        if (config_reader.HasValue("local", field_core))
+        if (!NUM_VCPU)
         {
-            core_config_.core_num =
-                config_reader.GetInteger("local", field_core, 0);
-            assert(core_config_.core_num);
+            LOG(ERROR) << "config is missing: " << field_core;
+            return false;
         }
-        else
-        {
-            if (!NUM_VCPU)
-            {
-                LOG(ERROR) << "config is missing: " << field_core;
-                return false;
-            }
-            core_config_.core_num = std::max(1u, (NUM_VCPU * 9) / 10);
-            core_config_.core_num_auto_config_ = true;
-            LOG(INFO) << "config is automatically set: " << field_core << "="
-                      << core_config_.core_num << ", vcpu=" << NUM_VCPU;
+        core_config_.core_num = std::max(1u, (NUM_VCPU * 9) / 10);
+        core_config_.core_num_auto_config_ = true;
+        LOG(INFO) << "config is automatically set: " << field_core << "="
+                  << core_config_.core_num << ", vcpu=" << NUM_VCPU;
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-            if (core_config_.enable_data_store)
+        if (core_config_.enable_data_store)
+        {
+            std::string cloud_store_path = FLAGS_eloq_store_cloud_store_path;
+            if (!cloud_store_path.empty())
             {
-                std::string cloud_store_path =
-                    !CheckCommandLineFlagIsDefault(
-                        "eloq_store_cloud_store_path")
-                        ? FLAGS_eloq_store_cloud_store_path
-                        : config_reader.GetString(
-                              "store",
-                              "eloq_store_cloud_store_path",
-                              FLAGS_eloq_store_cloud_store_path);
-                if (!cloud_store_path.empty())
+                size_t cloud_request_threads = 0;
+                if (!CheckCommandLineFlagIsDefault(
+                        "eloq_store_cloud_request_threads"))
                 {
-                    size_t cloud_request_threads = 0;
-                    if (!CheckCommandLineFlagIsDefault(
-                            "eloq_store_cloud_request_threads"))
-                    {
-                        cloud_request_threads =
-                            FLAGS_eloq_store_cloud_request_threads;
-                    }
-                    else if (config_reader.HasValue(
-                                 "store", "eloq_store_cloud_request_threads"))
-                    {
-                        cloud_request_threads = config_reader.GetInteger(
-                            "store", "eloq_store_cloud_request_threads", 0);
-                    }
-                    else
-                    {
-                        cloud_request_threads =
-                            std::max<size_t>(1, core_config_.core_num / 4);
-                    }
+                    cloud_request_threads =
+                        FLAGS_eloq_store_cloud_request_threads;
+                }
+                else
+                {
+                    cloud_request_threads =
+                        std::max<size_t>(1, core_config_.core_num / 4);
+                }
 
-                    if (cloud_request_threads > 0 && core_config_.core_num > 1)
+                if (cloud_request_threads > 0 && core_config_.core_num > 1)
+                {
+                    auto reserved_cpu =
+                        std::max<size_t>(1, cloud_request_threads);
+                    auto decrease = std::min<size_t>(reserved_cpu,
+                                                     core_config_.core_num - 1);
+                    if (decrease > 0)
                     {
-                        auto reserved_cpu =
-                            std::max<size_t>(1, cloud_request_threads);
-                        auto decrease = std::min<size_t>(
-                            reserved_cpu, core_config_.core_num - 1);
-                        if (decrease > 0)
-                        {
-                            core_config_.core_num -= decrease;
-                            LOG(INFO) << "decrease core_number to "
-                                      << core_config_.core_num
-                                      << " to reserve cpu for eloqstore "
-                                         "threads.";
-                            auto adjusted_core_num =
-                                std::to_string(core_config_.core_num);
-                            GFLAGS_NAMESPACE::SetCommandLineOption(
-                                "bthread_concurrency",
-                                adjusted_core_num.c_str());
-                            GFLAGS_NAMESPACE::SetCommandLineOption(
-                                "eloq_store_worker_num",
-                                adjusted_core_num.c_str());
-                        }
+                        core_config_.core_num -= decrease;
+                        LOG(INFO) << "decrease core_number to "
+                                  << core_config_.core_num
+                                  << " to reserve cpu for eloqstore "
+                                     "threads.";
+                        auto adjusted_core_num =
+                            std::to_string(core_config_.core_num);
+                        GFLAGS_NAMESPACE::SetCommandLineOption(
+                            "bthread_concurrency", adjusted_core_num.c_str());
+                        GFLAGS_NAMESPACE::SetCommandLineOption(
+                            "eloq_store_worker_num", adjusted_core_num.c_str());
                     }
                 }
             }
-#endif
         }
+#endif
     }
     const char *field_mem = "node_memory_limit_mb";
+    // Unset on the command line and in the config file: from system memory.
     if (CheckCommandLineFlagIsDefault(field_mem))
     {
-        if (config_reader.HasValue("local", field_mem))
+        struct sysinfo meminfo;
+        if (sysinfo(&meminfo))
         {
-            core_config_.node_memory_limit_mb =
-                config_reader.GetInteger("local", field_mem, 0);
-            assert(core_config_.node_memory_limit_mb);
+            LOG(ERROR) << "Failed to get system memory info: "
+                       << strerror(errno)
+                       << " when node_memory_limit_mb is not set";
+            return false;
         }
-        else
-        {
-            struct sysinfo meminfo;
-            if (sysinfo(&meminfo))
-            {
-                LOG(ERROR) << "Failed to get system memory info: "
-                           << strerror(errno)
-                           << " when node_memory_limit_mb is not set";
-                return false;
-            }
-            uint32_t mem_limit_mib =
-                meminfo.totalram * meminfo.mem_unit / (1024 * 1024) * 4 / 5;
-            core_config_.node_memory_limit_mb = std::max(2048u, mem_limit_mib);
-            LOG(INFO) << "config is automatically set: " << field_mem << "="
-                      << core_config_.node_memory_limit_mb
-                      << "(MiB), available memory="
-                      << meminfo.totalram * meminfo.mem_unit / (1024 * 1024);
-        }
+        uint32_t mem_limit_mib =
+            meminfo.totalram * meminfo.mem_unit / (1024 * 1024) * 4 / 5;
+        core_config_.node_memory_limit_mb = std::max(2048u, mem_limit_mib);
+        LOG(INFO) << "config is automatically set: " << field_mem << "="
+                  << core_config_.node_memory_limit_mb
+                  << "(MiB), available memory="
+                  << meminfo.totalram * meminfo.mem_unit / (1024 * 1024);
     }
     else
     {
         core_config_.node_memory_limit_mb = FLAGS_node_memory_limit_mb;
     }
 
-    core_config_.enable_mvcc =
-        !CheckCommandLineFlagIsDefault("enable_mvcc")
-            ? FLAGS_enable_mvcc
-            : config_reader.GetBoolean(
-                  "local", "enable_mvcc", FLAGS_enable_mvcc);
-
-    // The shard cleaner's release threshold is a tx service gflag that the
-    // cleaner reads directly; the config file sets it unless the command line
-    // already did.
-    const char *field_release = "shard_clean_release_kb";
-    if (CheckCommandLineFlagIsDefault(field_release) &&
-        config_reader.HasValue("local", field_release))
-    {
-        GFLAGS_NAMESPACE::SetCommandLineOption(
-            field_release,
-            config_reader.Get("local", field_release, "").c_str());
-    }
+    core_config_.enable_mvcc = FLAGS_enable_mvcc;
 
     // Load network configuration
-    if (!LoadNetworkConfig(core_config_.bootstrap,
-                           config_reader,
-                           core_config_.data_path,
-                           network_config_))
+    if (!LoadNetworkConfig(
+            core_config_.bootstrap, core_config_.data_path, network_config_))
     {
         LOG(ERROR) << "Failed to load network configuration.";
         return false;
@@ -941,24 +1066,17 @@ bool DataSubstrate::LoadCoreAndNetworkConfig(const INIReader &config_reader)
 
     const char *field_ed = "event_dispatcher_num";
     uint num_iothreads = brpc::FLAGS_event_dispatcher_num;
+    // Unset on the command line and in the config file: from the core count.
     if (CheckCommandLineFlagIsDefault(field_ed))
     {
-        if (config_reader.HasValue("local", field_ed))
+        if (!NUM_VCPU)
         {
-            num_iothreads = config_reader.GetInteger("local", field_ed, 0);
-            assert(num_iothreads);
+            LOG(ERROR) << "config is missing: " << field_ed;
+            return false;
         }
-        else
-        {
-            if (!NUM_VCPU)
-            {
-                LOG(ERROR) << "config is missing: " << field_ed;
-                return false;
-            }
-            num_iothreads = std::max(uint(1), (core_config_.core_num + 5) / 6);
-            LOG(INFO) << "config is automatically set: " << field_ed << "="
-                      << num_iothreads << ", vcpu=" << NUM_VCPU;
-        }
+        num_iothreads = std::max(uint(1), (core_config_.core_num + 5) / 6);
+        LOG(INFO) << "config is automatically set: " << field_ed << "="
+                  << num_iothreads << ", vcpu=" << NUM_VCPU;
     }
     GFLAGS_NAMESPACE::SetCommandLineOption(
         field_ed, std::to_string(num_iothreads).c_str());
@@ -973,24 +1091,14 @@ bool DataSubstrate::LoadCoreAndNetworkConfig(const INIReader &config_reader)
 #endif
     GFLAGS_NAMESPACE::SetCommandLineOption("use_pthread_event_dispatcher",
                                            "true");
-    GFLAGS_NAMESPACE::SetCommandLineOption("max_body_size", "536870912");
-    GFLAGS_NAMESPACE::SetCommandLineOption("graceful_quit_on_sigterm", "true");
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
     GFLAGS_NAMESPACE::SetCommandLineOption(
         "eloq_store_worker_num", std::to_string(core_config_.core_num).c_str());
 #endif
 
-    bool enable_io_uring =
-        !CheckCommandLineFlagIsDefault("enable_io_uring")
-            ? FLAGS_enable_io_uring
-            : config_reader.GetBoolean(
-                  "local", "enable_io_uring", FLAGS_enable_io_uring);
+    bool enable_io_uring = FLAGS_enable_io_uring;
 
-    bool raft_log_async_fsync =
-        !CheckCommandLineFlagIsDefault("raft_log_async_fsync")
-            ? FLAGS_raft_log_async_fsync
-            : config_reader.GetBoolean(
-                  "local", "raft_log_async_fsync", FLAGS_raft_log_async_fsync);
+    bool raft_log_async_fsync = FLAGS_raft_log_async_fsync;
     if (raft_log_async_fsync && !enable_io_uring)
     {
         LOG(ERROR) << "Invalid config: when set `enable_io_uring`, "
