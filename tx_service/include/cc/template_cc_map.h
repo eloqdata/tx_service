@@ -6476,6 +6476,12 @@ public:
             return true;
         }
 
+        // The request visits req.FirstCore() first, then the other cores
+        // this record needs in ascending order.
+        const auto visit_rank = [first = req.FirstCore()](uint16_t core)
+        { return core == first ? -1 : static_cast<int32_t>(core); };
+        const int32_t this_rank = visit_rank(shard_->core_id_);
+
         while (offset < log_blob.size())
         {
             key.Deserialize(log_blob.data(), offset, KeySchema());
@@ -6488,10 +6494,23 @@ public:
 
             offset += sizeof(uint8_t);
 
-            uint16_t core_id = 0;
+            // The key's core: that of its range, or of its hash for a
+            // hash-partitioned table. While the range splits, it is the old
+            // range's core, or the new range's if only that one is in this
+            // node group.
+            uint16_t key_core_id = 0;
             bool is_dirty = false;
             bool need_update_size = true;
             int32_t partition_id = -1;
+            // Range whose size the replay on key_core_id updates; -1 for none.
+            int32_t size_partition_id = -1;
+            // The new range's core, if the key is in a splitting range's new
+            // range that is in this node group. That core replays the key as
+            // well; it may be key_core_id. UINT16_MAX if none.
+            uint16_t new_core_id = UINT16_MAX;
+            // Range whose size the replay on new_core_id updates, even if that
+            // core is also key_core_id.
+            int32_t new_partition_id = -1;
 
             if constexpr (RangePartitioned)
             {
@@ -6543,8 +6562,8 @@ public:
 
                         // new range belongs to this ng: determine core based on
                         // new_range_id and mark dirty.
-                        core_id = static_cast<uint16_t>((new_range_id & 0x3FF) %
-                                                        shard_->core_cnt_);
+                        key_core_id = static_cast<uint16_t>(
+                            (new_range_id & 0x3FF) % shard_->core_cnt_);
                         is_dirty = true;
 
                         uint64_t range_split_commit_ts =
@@ -6554,6 +6573,7 @@ public:
                         need_update_size =
                             (range_split_commit_ts == 0) ||
                             (req.CommitTs() > range_split_commit_ts);
+                        size_partition_id = partition_id;
                     }
                     else
                     {
@@ -6572,14 +6592,49 @@ public:
                 {
                     // Old range bucket belongs to this ng or is migrating to
                     // this ng.
-                    core_id = static_cast<uint16_t>((partition_id & 0x3FF) %
-                                                    shard_->core_cnt_);
-                    is_dirty = range_entry->GetRangeInfo()->IsDirty();
+                    key_core_id = static_cast<uint16_t>((partition_id & 0x3FF) %
+                                                        shard_->core_cnt_);
+                    const RangeInfo *range_info = range_entry->GetRangeInfo();
+                    // The range was splitting for this write only if the
+                    // write committed after the range became dirty.
+                    is_dirty = range_info->IsDirty() &&
+                               req.CommitTs() > range_info->DirtyTs();
 
                     uint64_t range_split_commit_ts =
                         req.RangeSplitCommitTs(partition_id);
                     need_update_size = (range_split_commit_ts == 0) ||
                                        (req.CommitTs() > range_split_commit_ts);
+                    size_partition_id = partition_id;
+
+                    const int32_t new_range_id =
+                        is_dirty ? range_info->GetKeyNewRangeId(TxKey(&key))
+                                 : -1;
+                    if (new_range_id >= 0)
+                    {
+                        // The key is in one of the split's new ranges. A
+                        // transaction writes such a key to both the old range
+                        // and the new range. The log organizes writes by node
+                        // group, so when both ranges are in this node group,
+                        // the key appears in the log only once. Replay writes
+                        // it to both ranges' cores, which is one write when
+                        // they share a core. Only the new range's copy counts
+                        // toward a range size.
+                        const BucketInfo *new_bucket_info =
+                            shard_->GetBucketInfo(
+                                Sharder::MapRangeIdToBucketId(new_range_id),
+                                cc_ng_id_);
+                        // The old range's copy counts toward no range size.
+                        size_partition_id = -1;
+                        // If the new range is in another node group, that
+                        // node group replays the key itself.
+                        if (new_bucket_info->BucketOwner() == cc_ng_id_ ||
+                            new_bucket_info->DirtyBucketOwner() == cc_ng_id_)
+                        {
+                            new_core_id = static_cast<uint16_t>(
+                                (new_range_id & 0x3FF) % shard_->core_cnt_);
+                            new_partition_id = new_range_id;
+                        }
+                    }
                 }
             }
             else
@@ -6592,11 +6647,23 @@ public:
                 {
                     continue;
                 }
-                core_id = static_cast<uint16_t>((key.Hash() & 0x3FF) %
-                                                shard_->core_cnt_);
+                key_core_id = static_cast<uint16_t>((key.Hash() & 0x3FF) %
+                                                    shard_->core_cnt_);
             }
 
-            if (core_id != shard_->core_id_)
+            for (const uint16_t target_core : {key_core_id, new_core_id})
+            {
+                // A core ranked above this one is still unvisited. The next
+                // core is the smallest of them.
+                if (target_core != UINT16_MAX &&
+                    visit_rank(target_core) > this_rank)
+                {
+                    next_core = std::min(target_core, next_core);
+                }
+            }
+
+            const bool on_new_core = new_core_id == shard_->core_id_;
+            if (key_core_id != shard_->core_id_ && !on_new_core)
             {
                 // Skips the key in the log record that is not sharded
                 // to this core.
@@ -6604,12 +6671,6 @@ public:
                     op_type == OperationType::Update)
                 {
                     rec.Deserialize(log_blob.data(), offset);
-                }
-                if (shard_->core_id_ == req.FirstCore() ||
-                    (core_id != req.FirstCore() && core_id > shard_->core_id_))
-                {
-                    // Move to the smallest unvisited core id
-                    next_core = std::min(core_id, next_core);
                 }
                 continue;
             }
@@ -6726,7 +6787,9 @@ public:
 
                 if constexpr (RangePartitioned)
                 {
-                    if (need_update_size)
+                    const int32_t size_pid =
+                        on_new_core ? new_partition_id : size_partition_id;
+                    if (need_update_size && size_pid >= 0)
                     {
                         int32_t delta_size =
                             (rec_status == RecordStatus::Deleted)
@@ -6738,7 +6801,7 @@ public:
                                           : (cce->PayloadSize() -
                                              old_payload_size));
 
-                        UpdateRangeSize(static_cast<uint32_t>(partition_id),
+                        UpdateRangeSize(static_cast<uint32_t>(size_pid),
                                         delta_size,
                                         is_dirty);
                     }

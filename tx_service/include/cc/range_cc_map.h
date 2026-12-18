@@ -1001,8 +1001,9 @@ public:
                 }
                 else
                 {
-                    // For coordinator, the replay tx will install the dirty
-                    // range for us.
+                    // The split's recovery tx, which the last core starts
+                    // below, resumes the split after its prepare log; its
+                    // PrepareCommit unlocks the store range locked here.
                     old_table_range_entry =
                         static_cast<TemplateTableRangeEntry<KeyT> *>(
                             shard_->local_shards_.GetTableRangeEntry(
@@ -1020,6 +1021,22 @@ public:
                             this->shard_);
                         return false;
                     }
+                    // Install the dirty range now: split ops are replayed
+                    // before the data log, and data log replay needs it to
+                    // write a new range's keys on both the old and the new
+                    // range's cores (TemplateCcMap::Execute(ReplayLogCc&)).
+                    // The recovery tx's PrepareCommit installs it again on
+                    // core 0, with the same new keys, range ids and commit ts,
+                    // all taken from this log record, so that second install
+                    // changes nothing.
+                    old_table_range_entry =
+                        shard_->local_shards_.UploadNewRangeInfo(
+                            this->table_name_,
+                            this->cc_ng_id_,
+                            *old_range_key_ptr,
+                            new_range_keys,
+                            new_range_ids,
+                            req.CommitTs());
                     old_table_range_entry->TypedStoreRange()->Lock();
                 }
             }
