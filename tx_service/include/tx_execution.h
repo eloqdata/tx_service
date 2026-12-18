@@ -272,18 +272,26 @@ public:
     /**
      * @brief Check if current node is still leader of the transaction owner
      * node group.
+     *
+     * Either the leader term matches the transaction's term, or the
+     * transaction is recovering and the candidate leader term matches it. The
+     * candidate leader term must match too: if this node loses the group and
+     * is elected again before a recovered transaction finishes, the replay in
+     * the new term recovers the transaction again, and the one from the old
+     * term must stop.
+     *
+     * @return true if the transaction may go on running on this node.
      */
     bool CheckLeaderTerm() const
     {
-        NodeGroupId ng_id = TxCcNodeId();
-        if (Sharder::Instance().CheckLeaderTerm(ng_id, TxTerm()) ||
-            (TxStatus() == TxnStatus::Recovering &&
-             Sharder::Instance().CandidateLeaderTerm(ng_id) >= 0))
-        {
-            return true;
-        }
-
-        return false;
+        // Both terms come from one LeaderTerms() read. Read one after the
+        // other, a recovered transaction checked at the moment replay
+        // finishes could see neither term.
+        const NodeGroupTerms terms =
+            Sharder::Instance().LeaderTerms(TxCcNodeId());
+        return (terms.leader_ >= 0 && terms.leader_ == TxTerm()) ||
+               (TxStatus() == TxnStatus::Recovering && terms.candidate_ >= 0 &&
+                terms.candidate_ == TxTerm());
     }
 
     bool CheckStandbyTerm() const

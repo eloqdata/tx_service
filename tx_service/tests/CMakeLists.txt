@@ -120,6 +120,7 @@ set(OWN_MAIN_TESTS
     TestNodeSmoke-Test
     PayloadReservation-Test
     CkptCycle-Test
+    LeaderTerms-Test
 )
 
 # How Catch2 reports a test case that skipped: "test cases: 1 | 1 skipped". Not
