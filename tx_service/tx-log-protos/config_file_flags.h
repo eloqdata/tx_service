@@ -208,6 +208,24 @@ inline std::string ParseConfigFile(const std::string &path,
 }
 
 /**
+ * @brief The name a gflag is defined under.
+ *
+ * gflags also finds a flag by a name spelled with '-' for '_' (core-number
+ * for core_number), so a config key must be compared by the flag it names,
+ * not by its spelling.
+ *
+ * @param name A flag name as written.
+ * @return The flag's own name; empty if no gflag has that name.
+ */
+inline std::string FlagName(const std::string &name)
+{
+    GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+    return GFLAGS_NAMESPACE::GetCommandLineFlagInfo(name.c_str(), &info)
+               ? info.name
+               : std::string();
+}
+
+/**
  * @brief Sets gflags from a parsed config file.
  *
  * Every key the file gives sets its flag, unless the flag was already set
@@ -220,7 +238,8 @@ inline std::string ParseConfigFile(const std::string &path,
  * and off, as config files have always written them. With
  * top_level_flags, every top-level key then names a gflag and sets it the
  * same way; a top-level key for a flag that keys gives a section is refused,
- * so each setting has one place.
+ * so each setting has one place. A top-level key is checked as the flag it
+ * names (FlagName), whichever spelling gflags accepted.
  *
  * @param file The parsed file.
  * @param keys Where the file may give each sectioned setting.
@@ -301,12 +320,14 @@ inline std::string ApplyConfigFileFlags(const ConfigFileValues &file,
     }
     for (const std::string &name : file.top_level_keys)
     {
-        GFLAGS_NAMESPACE::CommandLineFlagInfo info;
-        if (!GFLAGS_NAMESPACE::GetCommandLineFlagInfo(name.c_str(), &info))
+        // Check and set the flag by its own name: gflags also takes a name
+        // spelled with '-' for '_', which must not get past these checks.
+        const std::string flag = FlagName(name);
+        if (flag.empty())
         {
             return "top-level key " + name + " names no gflag";
         }
-        if (sectioned_flags.count(name) > 0)
+        if (sectioned_flags.count(flag) > 0)
         {
             return "top-level key " + name +
                    " belongs in its section; give it there";
@@ -316,7 +337,7 @@ inline std::string ApplyConfigFileFlags(const ConfigFileValues &file,
         {
             continue;
         }
-        const std::string err = apply(name, "top-level key " + name, value);
+        const std::string err = apply(flag, "top-level key " + name, value);
         if (!err.empty())
         {
             return err;
@@ -351,7 +372,7 @@ inline std::string ConfigFileSecret(const ConfigFileValues &file,
     }
     for (const ConfigFileKey &entry : keys)
     {
-        if (!entry.secret || flag != entry.flag)
+        if (!entry.secret || info.name != entry.flag)
         {
             continue;
         }

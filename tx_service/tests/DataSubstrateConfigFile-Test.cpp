@@ -177,6 +177,8 @@ TEST_CASE("Credentials stay out of their flags", "[DataSubstrateConfigFile]")
     CHECK(DataSubstrate::SecretSetting(file, "aws_secret_key") == "secret");
     CHECK_FALSE(
         DataSubstrate::ApplyConfigFile(Parse("aws_secret_key = secret\n")));
+    CHECK_FALSE(
+        DataSubstrate::ApplyConfigFile(Parse("aws-secret-key = secret\n")));
     std::string value;
     REQUIRE(GFLAGS_NAMESPACE::GetCommandLineOption("aws_secret_key", &value));
     CHECK(value.empty());
@@ -193,9 +195,14 @@ TEST_CASE("Data Substrate's library defaults can be changed",
     CHECK(DataSubstrate::ApplyConfigFile(Parse("max_body_size = 1048576\n")));
     REQUIRE(GFLAGS_NAMESPACE::GetCommandLineOption("max_body_size", &value));
     CHECK(value == "1048576");
-    // A flag Data Substrate always sets itself is refused.
+    // A flag Data Substrate always sets itself is refused, in either
+    // spelling gflags accepts.
     CHECK_FALSE(
         DataSubstrate::ApplyConfigFile(Parse("bthread_concurrency = 4\n")));
+    CHECK_FALSE(
+        DataSubstrate::ApplyConfigFile(Parse("bthread-concurrency = 4\n")));
+    // So is a sectioned setting at the top level.
+    CHECK_FALSE(DataSubstrate::ApplyConfigFile(Parse("core-number = 4\n")));
 }
 
 TEST_CASE("Bad settings fail initialization", "[DataSubstrateConfigFile]")

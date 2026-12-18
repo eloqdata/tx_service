@@ -354,9 +354,11 @@ bool DataSubstrate::ApplyConfigFile(const txlog::ConfigFileValues &file)
 {
     for (const std::string &name : file.top_level_keys)
     {
+        // By the flag's own name: gflags also takes bthread-concurrency.
+        const std::string flag = txlog::FlagName(name);
         if (std::find(std::begin(kManagedFlags),
                       std::end(kManagedFlags),
-                      name) != std::end(kManagedFlags))
+                      flag) != std::end(kManagedFlags))
         {
             LOG(ERROR) << "Config file: top-level key " << name
                        << " is set by Data Substrate; leave it out";

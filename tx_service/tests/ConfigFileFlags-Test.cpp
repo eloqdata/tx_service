@@ -265,6 +265,32 @@ TEST_CASE("Top-level keys set gflags by name", "[ConfigFileFlags]")
     }
 }
 
+TEST_CASE("A top-level key spelled with hyphens is checked as its flag",
+          "[ConfigFileFlags]")
+{
+    // gflags finds cff-test-count as cff_test_count, so every check must
+    // use the flag's own name, not the key as written.
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    CHECK_FALSE(txlog::ApplyConfigFileFlags(
+                    Parse("cff-test-secret = hunter2\n"), kKeys, true)
+                    .empty());
+    CHECK(FLAGS_cff_test_secret.empty());
+    CHECK_FALSE(
+        txlog::ApplyConfigFileFlags(Parse("cff-test-count = 1\n"), kKeys, true)
+            .empty());
+    CHECK(FLAGS_cff_test_count == 3);
+    // A flag without a section takes either spelling, and the first one
+    // the file gives wins, as for any key given twice.
+    CHECK(txlog::ApplyConfigFileFlags(Parse("cff-test-free = first\n"
+                                            "cff_test_free = second\n"),
+                                      kKeys,
+                                      true)
+              .empty());
+    CHECK(FLAGS_cff_test_free == "first");
+    CHECK(txlog::FlagName("cff-test-free") == "cff_test_free");
+    CHECK(txlog::FlagName("no-such-gflag-anywhere").empty());
+}
+
 TEST_CASE("Unknown, misplaced and invalid settings are refused",
           "[ConfigFileFlags]")
 {
