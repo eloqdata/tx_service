@@ -145,8 +145,10 @@ authorizes normal traffic.
 ## Orphaned transaction locks
 
 Locks can remain on participant NGs after the coordinator fails. Recovery first
-checks whether the coordinator can still establish the transaction's state. If
-that is inconclusive, `RecoveryService` asks the log service whether the
+checks whether the coordinator can still establish the transaction's state,
+which takes a coordinator that still leads its NG in the term the lock records:
+cores look transactions up by number, and keep those of earlier terms. If that
+is inconclusive, `RecoveryService` asks the log service whether the
 transaction is committed under the recorded coordinator and participant terms.
 
 An uncommitted transaction can be cleared. A committed transaction is replayed
