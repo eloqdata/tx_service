@@ -69,6 +69,7 @@ struct RangeSliceId;
 struct InitRangeEntry;
 struct TableRangeEntry;
 struct SliceChangeInfo;
+struct FetchTableRangeSizeCc;
 namespace store
 {
 class DataStoreHandler;
@@ -227,6 +228,13 @@ public:
                            std::vector<InitRangeEntry> &&ranges);
     void AppendTableRange(int32_t kv_part_id, InitRangeEntry &&range);
 
+    /**
+     * @brief Adds a range size request that waits on this load. When the load
+     * succeeds, the request takes its range's size from the loaded ranges.
+     * @param requester The size request.
+     */
+    void AddSizeRequester(FetchTableRangeSizeCc *requester);
+
     bool EmptyRanges() const;
     void SetFinish(int err);
     void Merge();
@@ -251,6 +259,13 @@ public:
     // Protects error_code_ and remaining_partitions_ when completing from
     // callbacks
     mutable bthread::Mutex finish_mux_;
+
+private:
+    /**
+     * The waiting range size requests, linked through their own list links
+     * and not in requesters_.
+     */
+    CcRequestList size_requesters_;
 };
 
 struct FetchRangeSlicesReq
@@ -1674,22 +1689,68 @@ private:
     int64_t reclaimed_since_release_{0};
 };
 
+/**
+ * @brief Loads a range's size from the data store into the data table's cc
+ * map on this shard.
+ *
+ * The data store keys the size by the range's start key, which the request
+ * takes from the node's range map. If the node does not have the range yet,
+ * for example a new range from a split that this node has not installed, the
+ * request loads the table's ranges instead, which carry each range's size.
+ */
 struct FetchTableRangeSizeCc : public CcRequestBase
 {
 public:
+    /** How far the request has got in loading the range's size. */
+    enum class Stage : uint8_t
+    {
+        /** The next run looks up the range. */
+        FindRange,
+        /** Waiting for the table's range load, which hands over the size. */
+        LoadRanges,
+        /** Waiting for the data store's answer to the size read. */
+        ReadSize,
+        /** store_range_size_ holds the size; the next run applies it. */
+        ApplySize,
+    };
+
     FetchTableRangeSizeCc() = default;
     ~FetchTableRangeSizeCc() = default;
 
+    /**
+     * @brief Initializes the request.
+     * @param table_name The data table (owned by its cc map).
+     * @param partition_id The range id.
+     * @param ccs The shard whose cc map counts the range's size.
+     * @param ng_id The node group that owns the range.
+     * @param ng_term The node group's leader term.
+     */
     void Reset(const TableName &table_name,
                int32_t partition_id,
-               const TxKey &start_key,
                CcShard *ccs,
                NodeGroupId ng_id,
                int64_t ng_term);
 
     bool ValidTermCheck();
     bool Execute(CcShard &ccs) override;
+    /**
+     * @brief Finishes the request when loading the table's ranges failed.
+     * The range size stays unset, so a later write loads it again.
+     * @param err_code The load's error.
+     */
+    void AbortCcRequest(CcErrorCode err_code) override;
+    /**
+     * @brief Finishes the size read: the data store has set store_range_size_
+     * or failed.
+     * @param error The read's error, 0 on success.
+     */
     void SetFinish(uint32_t error);
+    /**
+     * @brief Takes the range's size from the table's range load that this
+     * request waits on.
+     * @param range_size The size stored with the range.
+     */
+    void SetSizeFromRanges(int32_t range_size);
 
     const TableName *table_name_;
     int32_t partition_id_{0};
@@ -1700,6 +1761,7 @@ public:
 
     uint32_t error_code_{0};
     int32_t store_range_size_{0};
+    Stage stage_{Stage::FindRange};  ///< The step the next run takes.
 
     // Only used in DataStoreHandler
     std::string kv_start_key_;

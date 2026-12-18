@@ -283,6 +283,14 @@ public:
 
     void ResetRangeStatus(uint32_t partition_id);
 
+    /**
+     * @brief Whether the range's size is being loaded or is already known on
+     * this shard.
+     * @param partition_id The range id.
+     * @return True if the size is loading or loaded.
+     */
+    bool RangeSizeLoadStarted(uint32_t partition_id) const;
+
     uint64_t SchemaTs() const
     {
         return schema_ts_;

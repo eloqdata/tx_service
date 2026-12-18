@@ -793,10 +793,21 @@ public:
                         continue;
                     }
                     size_t range_size = typed_store_range->PostCkptSize();
-                    ccm->InitRangeSize(static_cast<uint32_t>(new_range_id),
-                                       static_cast<int32_t>(range_size),
-                                       true,
-                                       true);
+                    // The split commits node by node, so a node that has
+                    // already committed it may have sent this core writes in
+                    // the new range. The first such write started loading the
+                    // range's size from the data store, which holds the same
+                    // size as PostCkptSize(), and the counter adds the writes'
+                    // changes to it. Setting the size here would lose those
+                    // changes, now or when the load finishes.
+                    if (!ccm->RangeSizeLoadStarted(
+                            static_cast<uint32_t>(new_range_id)))
+                    {
+                        ccm->InitRangeSize(static_cast<uint32_t>(new_range_id),
+                                           static_cast<int32_t>(range_size),
+                                           true,
+                                           true);
+                    }
                 }
             }
             // Reset old range size on the data table ccmap (no emplace).

@@ -479,6 +479,15 @@ public:
      */
     CcMap *GetCcm(const TableName &table_name, uint32_t node_group);
 
+    /**
+     * @brief Starts loading a range's size from the data store
+     * (FetchTableRangeSizeCc). If this node does not have the range, loads
+     * the table's ranges, which carry its size.
+     * @param table_name The data table (owned by its cc map).
+     * @param partition_id The range id.
+     * @param cc_ng_id The cc node group that owns the range.
+     * @param cc_ng_term The node group's leader term.
+     */
     void FetchTableRangeSize(const TableName &table_name,
                              int32_t partition_id,
                              NodeGroupId cc_ng_id,
@@ -1277,6 +1286,19 @@ public:
                           NodeGroupId cc_ng_id,
                           int64_t cc_ng_term);
 
+    /**
+     * @brief Loads a table's ranges for a range size request, which takes its
+     * range's size from the loaded ranges instead of reading it.
+     * @param range_table_name The range table.
+     * @param requester The size request, re-enqueued when the load finishes.
+     * @param cc_ng_id The cc node group whose ranges to load.
+     * @param cc_ng_term The node group's leader term.
+     */
+    void FetchTableRangesForSize(const TableName &range_table_name,
+                                 FetchTableRangeSizeCc *requester,
+                                 NodeGroupId cc_ng_id,
+                                 int64_t cc_ng_term);
+
     store::DataStoreHandler::DataStoreOpStatus FetchRecord(
         const TableName &table_name,
         const TableSchema *tbl_schema,
@@ -1660,6 +1682,19 @@ private:
 
     TxLockInfo::uptr GetTxLockInfo(int64_t tx_term);
     void RecycleTxLockInfo(TxLockInfo::uptr lock_info);
+
+    /**
+     * @brief The shard's load of a table's ranges, created if none is running.
+     * The caller adds its requester, then starts the load if it is new.
+     * @param range_table_name The range table.
+     * @param cc_ng_id The cc node group whose ranges to load.
+     * @param cc_ng_term The node group's leader term.
+     * @return The load, and whether it was just created.
+     */
+    std::pair<FetchTableRangesCc *, bool> TableRangesFetch(
+        const TableName &range_table_name,
+        NodeGroupId cc_ng_id,
+        int64_t cc_ng_term);
 
     size_t memory_usage_round_ = 1;
 
