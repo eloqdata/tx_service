@@ -406,7 +406,14 @@ public:
         // The keys launch_sv reads (log_server_settings.h), with the defaults
         // attached servers have always had.
         LogServerSettings settings = AttachLogDefaults();
-        ReadLogServerSettings(config_reader, &settings);
+        const std::string settings_err =
+            ReadLogServerSettings(config_reader, &settings);
+        if (!settings_err.empty())
+        {
+            refuse(::txlog::AttachLogErrorCode::CONFIG_PARSE_ERROR,
+                   "Invalid config file setting: " + settings_err);
+            return;
+        }
 
         LOG(INFO)
             << "Attach log service, new configuration: "

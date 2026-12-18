@@ -203,6 +203,24 @@ TEST_CASE("Data Substrate's library defaults can be changed",
         DataSubstrate::ApplyConfigFile(Parse("bthread-concurrency = 4\n")));
     // So is a sectioned setting at the top level.
     CHECK_FALSE(DataSubstrate::ApplyConfigFile(Parse("core-number = 4\n")));
+    // Library flags Data Substrate sets from its own settings, and those a
+    // log server sets when it starts.
+    for (const char *text : {"use_io_uring = true\n",
+                             "raft_use_bthread_fsync = true\n",
+#if (WITH_LOG_SERVICE)
+                             "raft_enable_leader_lease = false\n",
+                             "circuit_breaker_max_isolation_duration_ms = 1\n",
+#endif
+                             "flagfile = /tmp/extra.flags\n"})
+    {
+        INFO(text);
+        GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+        const std::string name(text, std::string(text).find(' '));
+        if (GFLAGS_NAMESPACE::GetCommandLineFlagInfo(name.c_str(), &info))
+        {
+            CHECK_FALSE(DataSubstrate::ApplyConfigFile(Parse(text)));
+        }
+    }
 }
 
 TEST_CASE("Bad settings fail initialization", "[DataSubstrateConfigFile]")

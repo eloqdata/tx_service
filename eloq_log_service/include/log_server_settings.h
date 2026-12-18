@@ -265,13 +265,18 @@ inline std::vector<LogServerSettingKey> LogServerSettingKeys()
  *
  * Every setting the file does not give keeps its value in settings. A setting
  * given in two places takes the value from the first place
- * LogServerSettingKeys lists.
+ * LogServerSettingKeys lists that gives it a value. Values are read as
+ * launch_sv reads them (ApplyConfigFileFlags): an empty value leaves the
+ * setting unset, except archive_object_path, where it turns archiving off;
+ * booleans and integers go through ParseConfigBool and ParseConfigInteger.
  *
  * @param reader The parsed config file.
  * @param[in,out] settings The defaults on entry; the settings on return.
+ * @return An error naming the first invalid value; empty on success. The
+ * settings before it have been read then.
  */
-inline void ReadLogServerSettings(const INIReader &reader,
-                                  LogServerSettings *settings)
+inline std::string ReadLogServerSettings(const INIReader &reader,
+                                         LogServerSettings *settings)
 {
     std::unordered_set<std::string> read;
     for (const LogServerSettingKey &entry : LogServerSettingKeys())
@@ -281,41 +286,47 @@ inline void ReadLogServerSettings(const INIReader &reader,
         {
             continue;
         }
+        const std::string text = reader.Get(entry.section, entry.key, "");
+        const bool archive_path =
+            std::string(entry.key) == "archive_object_path";
+        // Only now is the key read: an empty value in its first place lets
+        // its next place give it, as in launch_sv.
+        if (text.empty() && !archive_path)
+        {
+            continue;
+        }
         read.insert(entry.key);
-        std::visit(
+        const bool valid = std::visit(
             [&](auto member)
             {
                 using T = std::remove_reference_t<decltype(settings->*member)>;
                 T &value = settings->*member;
                 if constexpr (std::is_same_v<T, std::string>)
                 {
-                    if (member == &LogServerSettings::archive_object_path)
+                    value = text;
+                    if (archive_path)
                     {
-                        // An archive path given empty disables archiving, so
-                        // the key's presence counts, not only its value:
-                        // GetString reads an empty value as missing.
-                        value = reader.Get(entry.section, entry.key, "");
                         settings->archive_object_path_given = true;
                     }
-                    else
-                    {
-                        value =
-                            reader.GetString(entry.section, entry.key, value);
-                    }
+                    return true;
                 }
                 else if constexpr (std::is_same_v<T, bool>)
                 {
-                    value = reader.GetBoolean(entry.section, entry.key, value);
+                    return ParseConfigBool(text, &value);
                 }
                 else
                 {
-                    // INIReader returns long; every integer setting fits.
-                    value = static_cast<T>(reader.GetInteger(
-                        entry.section, entry.key, static_cast<int64_t>(value)));
+                    return ParseConfigInteger(text, &value);
                 }
             },
             entry.field);
+        if (!valid)
+        {
+            return InvalidConfigValue(
+                "[" + std::string(entry.section) + "] " + entry.key, text);
+        }
     }
+    return "";
 }
 
 /**

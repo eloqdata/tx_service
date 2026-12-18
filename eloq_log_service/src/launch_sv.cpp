@@ -379,7 +379,8 @@ int main(int argc, char *argv[])
         txlog::ParseConfigFile(FLAGS_config_path, &config_values);
     if (config_err.empty())
     {
-        config_err = txlog::ApplyConfigFileFlags(config_values, keys, true);
+        config_err = txlog::ApplyConfigFileFlags(
+            config_values, keys, true, txlog::LogServerForcedFlagNames());
     }
     if (!config_err.empty())
     {

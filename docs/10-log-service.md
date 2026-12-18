@@ -243,9 +243,14 @@ when the control plane re-attaches it, from the config file named in the
 `log_group_replica_num`, also accepted in `[local]`, where `[cluster]` wins),
 `[local]`, `[rocksdb]` and `[rocksdb_cloud]`. launch_sv applies them, like any
 other gflag at the top level of its file, to its flags before logging starts and
-lets the command line win; `AttachLog` reads only the sections. Both read an
-empty value as the default, except `archive_object_path`, where it turns
-archiving off. The AWS credentials never go into launch_sv's flags, which
+lets the command line win; `AttachLog` reads only the sections. Both read a
+value the same way: an empty value as the default, except
+`archive_object_path`, where it turns archiving off, and booleans and integers
+with `ParseConfigBool` and `ParseConfigInteger` (as gflags reads them; a
+leading zero such as `010`, which used to read as octal 8, is refused).
+`AttachLog` refuses an invalid value with `CONFIG_PARSE_ERROR`; launch_sv does
+not start. launch_sv also refuses, at the top level, the flags every log server
+sets itself (`kLogServerForcedFlags`). The AWS credentials never go into launch_sv's flags, which
 brpc's `/flags` page shows (`txlog::ConfigFileSecret`). An attached server keeps its
 historical defaults, among them a bucket per start group id
 (`<bucket_prefix><start group id>-<bucket_name>`).

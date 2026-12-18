@@ -31,13 +31,18 @@
  */
 
 #include <gflags/gflags.h>
+#include <unistd.h>
 
 #include <catch2/catch_all.hpp>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "INIReader.h"
 #include "config_file_flags.h"
 
 DEFINE_int32(cff_test_count, 3, "Set only by this test.");
@@ -289,6 +294,119 @@ TEST_CASE("A top-level key spelled with hyphens is checked as its flag",
     CHECK(FLAGS_cff_test_free == "first");
     CHECK(txlog::FlagName("cff-test-free") == "cff_test_free");
     CHECK(txlog::FlagName("no-such-gflag-anywhere").empty());
+}
+
+TEST_CASE("Integers are read as gflags reads them, without a leading zero",
+          "[ConfigFileFlags]")
+{
+    // Decimal or 0x hex, as on the command line. A leading zero is refused:
+    // config files used to read 010 as octal 8, gflags reads 10.
+    for (const auto &[text, expected] :
+         std::vector<std::pair<std::string, int32_t>>{
+             {"10", 10}, {"0x10", 16}, {"0", 0}, {"-7", -7}, {"+7", 7}})
+    {
+        INFO("value " << text);
+        GFLAGS_NAMESPACE::FlagSaver saver;
+        CHECK(
+            txlog::ApplyConfigFileFlags(
+                Parse("[local]\ncff_test_count = " + text + "\n"), kKeys, true)
+                .empty());
+        CHECK(FLAGS_cff_test_count == expected);
+    }
+    {
+        GFLAGS_NAMESPACE::FlagSaver saver;
+        const std::string err = txlog::ApplyConfigFileFlags(
+            Parse("[local]\ncff_test_count = 010\n"), kKeys, true);
+        CHECK(err.find("leading 0") != std::string::npos);
+        CHECK(FLAGS_cff_test_count == 3);
+    }
+    for (const char *bad : {"010",
+                            "08",
+                            "-010",
+                            "+010",
+                            "10s",
+                            "4294967296",
+                            "",
+                            " 1",
+                            "0x",
+                            "-0x10"})
+    {
+        INFO("value \"" << bad << "\"");
+        int32_t number = 0;
+        CHECK_FALSE(txlog::ParseConfigInteger(std::string(bad), &number));
+    }
+    uint32_t count = 0;
+    CHECK_FALSE(txlog::ParseConfigInteger(std::string("-1"), &count));
+    CHECK(txlog::ParseConfigInteger(std::string("4294967295"), &count));
+    CHECK(count == 4294967295u);
+    CHECK(txlog::ParseConfigInteger(std::string("0XfF"), &count));
+    CHECK(count == 255u);
+}
+
+TEST_CASE("Flags that read further flags are refused at the top level",
+          "[ConfigFileFlags]")
+{
+    // gflags would set the flags they name itself, past the check that keeps
+    // the command line winning. A real flag file and environment variable
+    // make each of them work if it is not refused.
+    const std::string flagfile =
+        "/tmp/ConfigFileFlags-Test-" + std::to_string(::getpid()) + ".flags";
+    {
+        std::ofstream out(flagfile);
+        out << "--cff_test_count=9\n";
+    }
+    ::setenv("FLAGS_cff_test_count", "9", 1);
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    GFLAGS_NAMESPACE::SetCommandLineOption("cff_test_count", "5");
+    for (const std::string &text :
+         {"flagfile = " + flagfile + "\n",
+          std::string("fromenv = cff_test_count\n"),
+          std::string("tryfromenv = cff_test_count\n")})
+    {
+        INFO(text);
+        CHECK_FALSE(
+            txlog::ApplyConfigFileFlags(Parse(text), kKeys, true).empty());
+        CHECK(FLAGS_cff_test_count == 5);
+    }
+    ::unsetenv("FLAGS_cff_test_count");
+    std::remove(flagfile.c_str());
+}
+
+TEST_CASE("Managed flags are refused at the top level", "[ConfigFileFlags]")
+{
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    const std::vector<std::string> managed{"cff_test_free"};
+    CHECK_FALSE(txlog::ApplyConfigFileFlags(
+                    Parse("cff_test_free = x\n"), kKeys, true, managed)
+                    .empty());
+    CHECK_FALSE(txlog::ApplyConfigFileFlags(
+                    Parse("cff-test-free = x\n"), kKeys, true, managed)
+                    .empty());
+    CHECK(FLAGS_cff_test_free == "unset");
+}
+
+TEST_CASE("Values are collected as INIReader collects them",
+          "[ConfigFileFlags]")
+{
+    // A value continued on an indented line after an empty first line must
+    // not start with a newline: "\n/data/log_service" is a relative path.
+    const std::string text =
+        "[local]\n"
+        "storage_path =\n"
+        "    /data/log_service\n"
+        "conf = a\n"
+        "    b\n";
+    txlog::ConfigFileValues file = Parse(text);
+    INIReader reader(text.data(), text.size());
+    REQUIRE(reader.ParseError() == 0);
+    for (const char *key : {"storage_path", "conf"})
+    {
+        INFO(key);
+        CHECK(file.values.at(std::string("local=") + key) ==
+              reader.Get("local", key, "missing"));
+    }
+    CHECK(file.values.at("local=storage_path") == "/data/log_service");
+    CHECK(file.values.at("local=conf") == "a\nb");
 }
 
 TEST_CASE("Unknown, misplaced and invalid settings are refused",

@@ -323,13 +323,16 @@ constexpr const char *kLogGroupLayoutSettings[] = {"txlog_group_count",
                                                    "txlog_leader_zone"};
 
 /**
- * @brief Library gflags that Data Substrate always sets itself, from
- * core_number or because the engine needs the value, so that a config file
- * cannot set them.
+ * @brief Library gflags that Data Substrate always sets itself, from its own
+ * settings (core_number, enable_io_uring, raft_log_async_fsync) or because
+ * the engine needs the value, so that a config file cannot set them. A log
+ * server's (kLogServerForcedFlags) join them in builds with the log service.
  */
 constexpr const char *kManagedFlags[] = {
     "bthread_concurrency",
     "use_pthread_event_dispatcher",
+    "use_io_uring",
+    "raft_use_bthread_fsync",
 #ifdef ELOQ_MODULE_ENABLED
     "worker_polling_time_us",
     "brpc_worker_as_ext_processor",
@@ -352,19 +355,6 @@ std::vector<txlog::ConfigFileKey> ConfigFileKeys()
 
 bool DataSubstrate::ApplyConfigFile(const txlog::ConfigFileValues &file)
 {
-    for (const std::string &name : file.top_level_keys)
-    {
-        // By the flag's own name: gflags also takes bthread-concurrency.
-        const std::string flag = txlog::FlagName(name);
-        if (std::find(std::begin(kManagedFlags),
-                      std::end(kManagedFlags),
-                      flag) != std::end(kManagedFlags))
-        {
-            LOG(ERROR) << "Config file: top-level key " << name
-                       << " is set by Data Substrate; leave it out";
-            return false;
-        }
-    }
     // Data Substrate's own defaults for library flags: as defaults, so that
     // the config file and the command line can still set them. Increase the
     // largest allowed RPC message to 512 MB.
@@ -375,8 +365,16 @@ bool DataSubstrate::ApplyConfigFile(const txlog::ConfigFileValues &file)
         "true",
         GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
 
+    std::vector<std::string> managed(std::begin(kManagedFlags),
+                                     std::end(kManagedFlags));
+#if (WITH_LOG_SERVICE)
+    for (const std::string &name : txlog::LogServerForcedFlagNames())
+    {
+        managed.push_back(name);
+    }
+#endif
     const std::string err =
-        txlog::ApplyConfigFileFlags(file, ConfigFileKeys(), true);
+        txlog::ApplyConfigFileFlags(file, ConfigFileKeys(), true, managed);
     if (!err.empty())
     {
         LOG(ERROR) << "Config file: " << err;

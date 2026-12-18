@@ -71,7 +71,7 @@ TEST_CASE("Keys are read from their sections, others keep their defaults",
     REQUIRE(reader.ParseError() == 0);
 
     txlog::LogServerSettings settings;
-    txlog::ReadLogServerSettings(reader, &settings);
+    CHECK(txlog::ReadLogServerSettings(reader, &settings).empty());
     CHECK(settings.conf == "127.0.0.1:9000,127.0.0.1:9001");
     CHECK(settings.node_id == 1);
     CHECK(settings.start_log_group_id == 4);
@@ -99,7 +99,7 @@ TEST_CASE("[cluster] wins over [local] for the cluster-wide settings",
             "conf = 10.0.0.2:9000,10.0.0.3:9000\n"
             "log_group_replica_num = 2\n");
         txlog::LogServerSettings settings;
-        txlog::ReadLogServerSettings(reader, &settings);
+        CHECK(txlog::ReadLogServerSettings(reader, &settings).empty());
         CHECK(settings.conf == "10.0.0.2:9000,10.0.0.3:9000");
         CHECK(settings.log_group_replica_num == 2);
     }
@@ -107,9 +107,72 @@ TEST_CASE("[cluster] wins over [local] for the cluster-wide settings",
     {
         INIReader reader = Parse("[local]\nconf = 10.0.0.1:9000\n");
         txlog::LogServerSettings settings;
-        txlog::ReadLogServerSettings(reader, &settings);
+        CHECK(txlog::ReadLogServerSettings(reader, &settings).empty());
         CHECK(settings.conf == "10.0.0.1:9000");
         CHECK(settings.log_group_replica_num == 3);
+    }
+    SECTION("The new place given empty")
+    {
+        // A template's empty [cluster] keys must not hide [local]: launch_sv
+        // reads an empty value as unset, and AttachLog must agree.
+        INIReader reader = Parse(
+            "[cluster]\n"
+            "conf =\n"
+            "log_group_replica_num =\n"
+            "[local]\n"
+            "conf = 127.0.0.1:9100\n"
+            "log_group_replica_num = 1\n");
+        txlog::LogServerSettings settings;
+        CHECK(txlog::ReadLogServerSettings(reader, &settings).empty());
+        CHECK(settings.conf == "127.0.0.1:9100");
+        CHECK(settings.log_group_replica_num == 1);
+    }
+}
+
+TEST_CASE("Values are read as launch_sv reads them", "[log-server-settings]")
+{
+    SECTION("Integers as gflags reads them, in full")
+    {
+        INIReader reader = Parse(
+            "[local]\n"
+            "start_log_group_id = 12\n"
+            "node_id = 0x2\n");
+        txlog::LogServerSettings settings;
+        CHECK(txlog::ReadLogServerSettings(reader, &settings).empty());
+        CHECK(settings.start_log_group_id == 12);
+        CHECK(settings.node_id == 2);
+    }
+    SECTION("A leading zero is refused")
+    {
+        // AttachLog used to read 010 as 8, gflags reads 10: refusing it
+        // keeps an upgrade from opening another log group.
+        INIReader reader = Parse("[local]\nstart_log_group_id = 010\n");
+        txlog::LogServerSettings settings;
+        const std::string err = txlog::ReadLogServerSettings(reader, &settings);
+        CHECK(err.find("start_log_group_id") != std::string::npos);
+        CHECK(err.find("leading 0") != std::string::npos);
+    }
+    SECTION("An invalid value is refused")
+    {
+        for (const char *text :
+             {"[local]\nstart_log_group_id = 10s\n",
+              "[local]\nlog_group_replica_num = -1\n",
+              "[local]\nlog_group_replica_num = 4294967296\n",
+              "[local]\nenable_request_checkpoint = maybe\n"})
+        {
+            INFO(text);
+            txlog::LogServerSettings settings;
+            CHECK_FALSE(
+                txlog::ReadLogServerSettings(Parse(text), &settings).empty());
+        }
+    }
+    SECTION("Booleans in every spelling config files use")
+    {
+        INIReader reader = Parse("[local]\nenable_request_checkpoint = Off\n");
+        txlog::LogServerSettings settings;
+        settings.enable_request_checkpoint = true;
+        CHECK(txlog::ReadLogServerSettings(reader, &settings).empty());
+        CHECK_FALSE(settings.enable_request_checkpoint);
     }
 }
 
@@ -178,7 +241,7 @@ TEST_CASE("The cloud config follows the settings", "[log-server-settings]")
             "object_path = txlog_g0,txlog_g1\n"
             "bucket_name = logs\n");
         txlog::LogServerSettings settings;
-        txlog::ReadLogServerSettings(reader, &settings);
+        CHECK(txlog::ReadLogServerSettings(reader, &settings).empty());
         txlog::RocksDBCloudConfig config;
         REQUIRE(txlog::BuildRocksDBCloudConfig(settings, &config).empty());
         CHECK(config.object_path_ == "txlog_g0,txlog_g1");
@@ -213,7 +276,7 @@ TEST_CASE("The cloud config follows the settings", "[log-server-settings]")
             "object_path = p\n"
             "archive_object_path =\n");
         txlog::LogServerSettings settings;
-        txlog::ReadLogServerSettings(empty, &settings);
+        CHECK(txlog::ReadLogServerSettings(empty, &settings).empty());
         CHECK(settings.archive_object_path_given);
         txlog::RocksDBCloudConfig config;
         REQUIRE(txlog::BuildRocksDBCloudConfig(settings, &config).empty());
@@ -222,7 +285,7 @@ TEST_CASE("The cloud config follows the settings", "[log-server-settings]")
         // Not given at all: the default.
         INIReader absent = Parse("[rocksdb_cloud]\nobject_path = p\n");
         txlog::LogServerSettings defaults;
-        txlog::ReadLogServerSettings(absent, &defaults);
+        CHECK(txlog::ReadLogServerSettings(absent, &defaults).empty());
         CHECK_FALSE(defaults.archive_object_path_given);
         REQUIRE(txlog::BuildRocksDBCloudConfig(defaults, &config).empty());
         CHECK(config.archive_object_path_ == "p_archives");
@@ -230,7 +293,7 @@ TEST_CASE("The cloud config follows the settings", "[log-server-settings]")
         // An attached server keeps the empty value too.
         INIReader attach = Parse("[rocksdb_cloud]\narchive_object_path =\n");
         txlog::LogServerSettings attached = txlog::AttachLogDefaults();
-        txlog::ReadLogServerSettings(attach, &attached);
+        CHECK(txlog::ReadLogServerSettings(attach, &attached).empty());
         REQUIRE(txlog::BuildRocksDBCloudConfig(attached, &config).empty());
         txlog::AttachedBucketLayout(attached, &config);
         CHECK(config.archive_object_path_.empty());
@@ -253,7 +316,7 @@ TEST_CASE("The cloud config follows the settings", "[log-server-settings]")
             "bucket_prefix = pre-\n"
             "bucket_name = logs\n");
         txlog::LogServerSettings settings = txlog::AttachLogDefaults();
-        txlog::ReadLogServerSettings(reader, &settings);
+        CHECK(txlog::ReadLogServerSettings(reader, &settings).empty());
         txlog::RocksDBCloudConfig config;
         REQUIRE(txlog::BuildRocksDBCloudConfig(settings, &config).empty());
         txlog::AttachedBucketLayout(settings, &config);

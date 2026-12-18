@@ -217,13 +217,9 @@ int LogServer::Start(bool enable_brpc_builtin_services)
 
 void LogServer::SetCommandLineOptions()
 {
-    // enable raft leader lease
-    GFLAGS_NAMESPACE::SetCommandLineOption("raft_enable_leader_lease", "true");
-
-    // set brpc circuit_breaker max isolation duration smaller than election
-    // timeout so that restarted node will join raft group before trying to
-    // start a new vote
-    GFLAGS_NAMESPACE::SetCommandLineOption(
-        "circuit_breaker_max_isolation_duration_ms", "4500");
+    for (const LogServerForcedFlag &flag : kLogServerForcedFlags)
+    {
+        GFLAGS_NAMESPACE::SetCommandLineOption(flag.name, flag.value);
+    }
 }
 }  // namespace txlog
