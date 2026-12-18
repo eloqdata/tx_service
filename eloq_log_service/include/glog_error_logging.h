@@ -64,8 +64,8 @@ inline void SetGoogleLoggingDefaults()
  * otherwise to files under log_dir (by default <binary dir>/../logs).
  *
  * The glog flags the command line or config file set stay as set, except
- * logtostderr, which file logging turns off. SetGoogleLoggingDefaults()
- * gives launch_sv's defaults.
+ * logtostderr and logtostdout, which file logging turns off.
+ * SetGoogleLoggingDefaults() gives launch_sv's defaults.
  *
  * @param argv The program's arguments; argv[0] names the logs.
  */
@@ -120,10 +120,12 @@ inline void InitGoogleLogging(char **argv)
             }
         }
 
-        // A log_dir means log files, even with logtostderr. The other glog
-        // flags (minloglevel, stderrthreshold, logbuflevel, logtostdout,
-        // log_file_header) keep what the command line or the config file
-        // set; SetGoogleLoggingDefaults() gave launch_sv's defaults.
+        // A log_dir means log files, even with logtostderr or logtostdout:
+        // launch_sv names the directory as where its logs are. The other glog
+        // flags (minloglevel, stderrthreshold, logbuflevel, log_file_header)
+        // keep what the command line or the config file set;
+        // SetGoogleLoggingDefaults() gave launch_sv's defaults.
+        FLAGS_logtostdout = false;
         FLAGS_logtostderr = false;
 
         auto log_file_name_prefix = std::getenv("GLOG_log_file_name_prefix");
