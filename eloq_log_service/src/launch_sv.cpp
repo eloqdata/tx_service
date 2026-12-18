@@ -356,6 +356,9 @@ int main(int argc, char *argv[])
         "graceful_quit_on_sigterm",
         "true",
         GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
+#if BRPC_WITH_GLOG
+    SetGoogleLoggingDefaults();
+#endif
     GFLAGS_NAMESPACE::ParseCommandLineFlags(&argc, &argv, true);
 
     // Every setting is a flag: apply the config file to the flags (a flag set
