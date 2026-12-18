@@ -118,6 +118,35 @@ inline int CollectConfigFileValue(void *user,
     }
     return 1;
 }
+
+/**
+ * @brief Gives a config file value the spelling its gflag parses.
+ *
+ * Config files have always written a boolean as true/false, yes/no, on/off
+ * or 1/0 (INIReader::GetBoolean). gflags parses all of these except on and
+ * off, which become true and false here.
+ *
+ * @param flag The gflag the value is for.
+ * @param value The value as the file gives it.
+ * @return "true" or "false" for on or off, in any case, given to a bool
+ * flag; otherwise the value unchanged.
+ */
+inline std::string FlagValueSpelling(const std::string &flag,
+                                     const std::string &value)
+{
+    GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+    if (!GFLAGS_NAMESPACE::GetCommandLineFlagInfo(flag.c_str(), &info) ||
+        info.type != "bool")
+    {
+        return value;
+    }
+    const std::string lower = LowerName(value.c_str());
+    if (lower == "on")
+    {
+        return "true";
+    }
+    return lower == "off" ? "false" : value;
+}
 }  // namespace detail
 
 /**
@@ -169,7 +198,8 @@ inline std::string ParseConfigFile(const std::string &path,
  * when the call began. When several keys set one flag (a setting's old and
  * new place), the earliest of them in keys that the file gives wins. A key
  * whose flag this binary does not define (a feature it is built without) is
- * ignored, as such a build has always ignored it. With
+ * ignored, as such a build has always ignored it. A bool flag also takes on
+ * and off, as config files have always written them. With
  * top_level_flags, every top-level key then names a gflag and sets it the
  * same way; a top-level key for a flag that keys gives a section is refused,
  * so each setting has one place.
@@ -216,7 +246,9 @@ inline std::string ApplyConfigFileFlags(const ConfigFileValues &file,
         {
             return "";
         }
-        if (GFLAGS_NAMESPACE::SetCommandLineOption(flag.c_str(), value.c_str())
+        if (GFLAGS_NAMESPACE::SetCommandLineOption(
+                    flag.c_str(),
+                    detail::FlagValueSpelling(flag, value).c_str())
                 .empty())
         {
             return where + ": invalid value \"" + value + "\" for --" + flag;

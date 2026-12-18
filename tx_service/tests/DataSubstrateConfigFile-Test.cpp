@@ -47,6 +47,9 @@ DECLARE_string(txlog_node_zones);
 DECLARE_string(txlog_leader_zone);
 DECLARE_bool(enable_tx_metrics);
 DECLARE_uint32(collect_tx_duration_round);
+DECLARE_bool(enable_wal);
+DECLARE_bool(enable_io_uring);
+DECLARE_uint32(maxclients);
 DEFINE_int32(ds_config_test_free, 7, "Set only by this test.");
 
 namespace
@@ -86,6 +89,25 @@ TEST_CASE("Settings come from their sections", "[DataSubstrateConfigFile]")
     CHECK(FLAGS_txlog_leader_zone == "a");
     CHECK_FALSE(FLAGS_enable_tx_metrics);
     CHECK(FLAGS_collect_tx_duration_round == 50);
+}
+
+TEST_CASE("A host engine's config file applies", "[DataSubstrateConfigFile]")
+{
+    // The [local] section as EloqKV ships it: booleans written on and off,
+    // next to keys that belong to the engine (ip, port) and are not checked.
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    CHECK(DataSubstrate::ApplyConfigFile(Parse("[local]\n"
+                                               "bind_all=true\n"
+                                               "ip = 127.0.0.1\n"
+                                               "port = 6379\n"
+                                               "maxclients = 1000\n"
+                                               "enable_io_uring=on\n"
+                                               "enable_wal = off\n"
+                                               "[cluster]\n"
+                                               "[store]\n")));
+    CHECK(FLAGS_enable_io_uring);
+    CHECK_FALSE(FLAGS_enable_wal);
+    CHECK(FLAGS_maxclients == 1000);
 }
 
 TEST_CASE("A gflag without a section sits at the top level",
