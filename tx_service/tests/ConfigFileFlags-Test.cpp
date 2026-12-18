@@ -23,10 +23,11 @@
 /**
  * @file
  * @brief Setting gflags from a config file (config_file_flags.h): sectioned
- * keys and top-level flag names set their gflags, even to an empty value, the
- * command line wins, a setting's new place wins over its old one, a bool
- * takes on and off, and unknown or misplaced top-level keys and invalid
- * values are refused.
+ * keys and top-level flag names set their gflags, the command line wins, a
+ * setting's new place wins over its old one, a bool takes on and off, an empty
+ * value leaves its setting unset unless its key says otherwise, a secret stays
+ * out of its flag, and unknown or misplaced top-level keys and invalid values
+ * are refused.
  */
 
 #include <gflags/gflags.h>
@@ -44,6 +45,8 @@ DEFINE_string(cff_test_list, "", "Set only by this test.");
 DEFINE_bool(cff_test_switch, false, "Set only by this test.");
 DEFINE_bool(cff_test_switch_on, true, "Set only by this test.");
 DEFINE_string(cff_test_free, "unset", "Set only by this test.");
+DEFINE_string(cff_test_secret, "", "Set only by this test.");
+DEFINE_string(cff_test_archive, "unset", "Set only by this test.");
 
 namespace
 {
@@ -69,6 +72,12 @@ const std::vector<txlog::ConfigFileKey> kKeys{
     {"local", "switch_alias", "cff_test_switch"},
     // A flag this binary does not define: its key is ignored.
     {"local", "cff_test_absent", "cff_test_absent_flag"},
+    {"local", "archive", "cff_test_archive", /*empty_is_value=*/true},
+    {"store",
+     "password",
+     "cff_test_secret",
+     /*empty_is_value=*/false,
+     /*secret=*/true},
 };
 }  // namespace
 
@@ -147,21 +156,76 @@ TEST_CASE("The command line wins over the file", "[ConfigFileFlags]")
     CHECK(FLAGS_cff_test_free == "top");
 }
 
-TEST_CASE("A key given empty sets its flag empty", "[ConfigFileFlags]")
+TEST_CASE("An empty value leaves its setting unset", "[ConfigFileFlags]")
+{
+    // As INIReader::GetString, GetInteger and GetBoolean always read it: an
+    // empty value is the default, not an empty string, and not an error.
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    CHECK(txlog::ApplyConfigFileFlags(Parse("cff_test_free =\n"
+                                            "[local]\n"
+                                            "cff_test_count =\n"
+                                            "switch_alias =\n"),
+                                      kKeys,
+                                      true)
+              .empty());
+    CHECK(FLAGS_cff_test_free == "unset");
+    CHECK(FLAGS_cff_test_count == 3);
+    CHECK_FALSE(FLAGS_cff_test_switch);
+    for (const char *flag :
+         {"cff_test_free", "cff_test_count", "cff_test_switch"})
+    {
+        INFO(flag);
+        CHECK(GFLAGS_NAMESPACE::GetCommandLineFlagInfoOrDie(flag).is_default);
+    }
+    // A setting's other place applies when the first one is given empty.
+    CHECK(txlog::ApplyConfigFileFlags(Parse("[cluster]\n"
+                                            "cff_test_list =\n"
+                                            "[local]\n"
+                                            "cff_test_list = old\n"),
+                                      kKeys,
+                                      true)
+              .empty());
+    CHECK(FLAGS_cff_test_list == "old");
+}
+
+TEST_CASE("An empty_is_value key given empty sets its flag empty",
+          "[ConfigFileFlags]")
 {
     // launch_sv reads an archive path given empty as "archiving off" through
     // the flag no longer being default, so an empty value must set the flag.
     GFLAGS_NAMESPACE::FlagSaver saver;
-    txlog::ConfigFileValues file = Parse(
-        "cff_test_free =\n"
-        "[local]\n"
-        "cff_test_list =\n");
+    CHECK(
+        txlog::ApplyConfigFileFlags(Parse("[local]\narchive =\n"), kKeys, true)
+            .empty());
+    CHECK(FLAGS_cff_test_archive.empty());
+    CHECK_FALSE(
+        GFLAGS_NAMESPACE::GetCommandLineFlagInfoOrDie("cff_test_archive")
+            .is_default);
+}
+
+TEST_CASE("A secret never becomes its flag's value", "[ConfigFileFlags]")
+{
+    // brpc's /flags page shows every flag's value.
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    txlog::ConfigFileValues file = Parse("[store]\npassword = hunter2\n");
     CHECK(txlog::ApplyConfigFileFlags(file, kKeys, true).empty());
-    CHECK(FLAGS_cff_test_free.empty());
-    CHECK_FALSE(GFLAGS_NAMESPACE::GetCommandLineFlagInfoOrDie("cff_test_free")
-                    .is_default);
-    CHECK_FALSE(GFLAGS_NAMESPACE::GetCommandLineFlagInfoOrDie("cff_test_list")
-                    .is_default);
+    CHECK(FLAGS_cff_test_secret.empty());
+    CHECK(GFLAGS_NAMESPACE::GetCommandLineFlagInfoOrDie("cff_test_secret")
+              .is_default);
+    CHECK(txlog::ConfigFileSecret(file, kKeys, "cff_test_secret") == "hunter2");
+    // Nor at the top level, where it would land in the flag.
+    CHECK_FALSE(txlog::ApplyConfigFileFlags(
+                    Parse("cff_test_secret = hunter2\n"), kKeys, true)
+                    .empty());
+    CHECK(FLAGS_cff_test_secret.empty());
+    // Given empty, it is not given.
+    CHECK(txlog::ConfigFileSecret(
+              Parse("[store]\npassword =\n"), kKeys, "cff_test_secret")
+              .empty());
+    // The command line wins.
+    GFLAGS_NAMESPACE::SetCommandLineOption("cff_test_secret", "from-cli");
+    CHECK(txlog::ConfigFileSecret(file, kKeys, "cff_test_secret") ==
+          "from-cli");
 }
 
 TEST_CASE("A setting's new place wins over its old one", "[ConfigFileFlags]")

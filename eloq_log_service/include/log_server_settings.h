@@ -325,6 +325,12 @@ inline void ReadLogServerSettings(const INIReader &reader,
  * file to its flags with these (txlog::ApplyConfigFileFlags) and then reads
  * its settings from the flags.
  *
+ * As ReadLogServerSettings reads them, an empty value leaves a setting at its
+ * default, except archive_object_path, which an empty value sets (archiving
+ * off). The credentials are secrets: they stay out of launch_sv's flags,
+ * which brpc's /flags page shows, and launch_sv reads them with
+ * ConfigFileSecret.
+ *
  * @return The keys, in LogServerSettingKeys order.
  */
 inline std::vector<ConfigFileKey> LogServerConfigFileKeys()
@@ -332,7 +338,13 @@ inline std::vector<ConfigFileKey> LogServerConfigFileKeys()
     std::vector<ConfigFileKey> keys;
     for (const LogServerSettingKey &entry : LogServerSettingKeys())
     {
-        keys.push_back({entry.section, entry.key, entry.key});
+        const std::string key(entry.key);
+        keys.push_back(
+            {entry.section,
+             entry.key,
+             entry.key,
+             /*empty_is_value=*/key == "archive_object_path",
+             /*secret=*/key == "aws_access_key_id" || key == "aws_secret_key"});
     }
     return keys;
 }

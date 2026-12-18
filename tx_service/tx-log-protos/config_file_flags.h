@@ -31,6 +31,12 @@
  * wins over the flag's default. The program then reads every setting from
  * its flag.
  *
+ * An empty value leaves its setting as if the file did not give it, as config
+ * files have always been read; a key whose table entry says so (an archive
+ * path, where empty turns archiving off) takes the empty value. A secret, such
+ * as a cloud credential, never becomes a flag's value: brpc's /flags page
+ * shows every flag's value. The program reads it with ConfigFileSecret.
+ *
  * Kept to gflags and inih so that both Data Substrate and the standalone log
  * server (launch_sv) can use it.
  */
@@ -56,6 +62,16 @@ struct ConfigFileKey
     const char *section;  ///< The section, in lower case.
     const char *key;      ///< The key in the section, in lower case.
     const char *flag;     ///< The gflag the key sets.
+    /**
+     * Whether an empty value sets the flag empty. Otherwise an empty value
+     * leaves the flag as if the key were not given.
+     */
+    bool empty_is_value{false};
+    /**
+     * Whether the value is a secret: it never becomes the flag's value, which
+     * brpc's /flags page would show; ConfigFileSecret reads it.
+     */
+    bool secret{false};
 };
 
 /**
@@ -196,7 +212,9 @@ inline std::string ParseConfigFile(const std::string &path,
  *
  * Every key the file gives sets its flag, unless the flag was already set
  * when the call began. When several keys set one flag (a setting's old and
- * new place), the earliest of them in keys that the file gives wins. A key
+ * new place), the earliest of them in keys that the file gives wins. An empty
+ * value counts as not given, unless its entry is empty_is_value; a secret
+ * entry sets no flag (ConfigFileSecret reads it). A key
  * whose flag this binary does not define (a feature it is built without) is
  * ignored, as such a build has always ignored it. A bool flag also takes on
  * and off, as config files have always written them. With
@@ -262,7 +280,8 @@ inline std::string ApplyConfigFileFlags(const ConfigFileValues &file,
         auto it =
             file.values.find(std::string(entry.section) + "=" + entry.key);
         GFLAGS_NAMESPACE::CommandLineFlagInfo info;
-        if (it == file.values.end() ||
+        if (entry.secret || it == file.values.end() ||
+            (it->second.empty() && !entry.empty_is_value) ||
             !GFLAGS_NAMESPACE::GetCommandLineFlagInfo(entry.flag, &info))
         {
             continue;
@@ -292,13 +311,57 @@ inline std::string ApplyConfigFileFlags(const ConfigFileValues &file,
             return "top-level key " + name +
                    " belongs in its section; give it there";
         }
-        const std::string err =
-            apply(name, "top-level key " + name, file.values.at("=" + name));
+        const std::string &value = file.values.at("=" + name);
+        if (value.empty())
+        {
+            continue;
+        }
+        const std::string err = apply(name, "top-level key " + name, value);
         if (!err.empty())
         {
             return err;
         }
     }
     return "";
+}
+
+/**
+ * @brief Reads a secret setting, which ApplyConfigFileFlags leaves out of
+ * its flag.
+ *
+ * @param file The parsed file.
+ * @param keys The table given to ApplyConfigFileFlags.
+ * @param flag The secret's gflag.
+ * @return The flag's value if it is not at its default (set on the command
+ * line), else the value of the earliest of the flag's secret keys that the
+ * file gives non-empty, else the flag's default.
+ */
+inline std::string ConfigFileSecret(const ConfigFileValues &file,
+                                    const std::vector<ConfigFileKey> &keys,
+                                    const std::string &flag)
+{
+    GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+    if (!GFLAGS_NAMESPACE::GetCommandLineFlagInfo(flag.c_str(), &info))
+    {
+        return "";
+    }
+    if (!info.is_default)
+    {
+        return info.current_value;
+    }
+    for (const ConfigFileKey &entry : keys)
+    {
+        if (!entry.secret || flag != entry.flag)
+        {
+            continue;
+        }
+        auto it =
+            file.values.find(std::string(entry.section) + "=" + entry.key);
+        if (it != file.values.end() && !it->second.empty())
+        {
+            return it->second;
+        }
+    }
+    return info.current_value;
 }
 }  // namespace txlog

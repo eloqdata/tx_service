@@ -24,6 +24,7 @@
 #include <gflags/gflags.h>
 #include <sys/sysinfo.h>
 
+#include <algorithm>
 #include <cassert>
 #include <iostream>
 #include <mutex>
@@ -136,7 +137,9 @@ namespace
  * Every setting is the gflag of the same name, under the section that fits
  * its meaning. A gflag this table does not list (a braft, brpc or glog flag,
  * or a tx service tuning flag) may sit at the top level of the file under
- * its name. Keys of flags a build does not define are ignored.
+ * its name. Keys of flags a build does not define are ignored. An empty value
+ * leaves its setting unset, except for the archive path, where it turns
+ * archiving off; the credentials stay out of their flags (SecretSetting).
  */
 constexpr txlog::ConfigFileKey kConfigFileKeys[] = {
     // [cluster]
@@ -266,7 +269,8 @@ constexpr txlog::ConfigFileKey kConfigFileKeys[] = {
     {"local", "txlog_rocksdb_storage_path", "txlog_rocksdb_storage_path"},
     {"local",
      "txlog_rocksdb_cloud_archive_object_path",
-     "txlog_rocksdb_cloud_archive_object_path"},
+     "txlog_rocksdb_cloud_archive_object_path",
+     /*empty_is_value=*/true},
     // [store]
     {"store", "eloq_store_cloud_store_path", "eloq_store_cloud_store_path"},
     {"store", "eloq_dss_peer_node", "eloq_dss_peer_node"},
@@ -274,8 +278,16 @@ constexpr txlog::ConfigFileKey kConfigFileKeys[] = {
     {"store",
      "eloq_store_cloud_request_threads",
      "eloq_store_cloud_request_threads"},
-    {"store", "aws_access_key_id", "aws_access_key_id"},
-    {"store", "aws_secret_key", "aws_secret_key"},
+    {"store",
+     "aws_access_key_id",
+     "aws_access_key_id",
+     /*empty_is_value=*/false,
+     /*secret=*/true},
+    {"store",
+     "aws_secret_key",
+     "aws_secret_key",
+     /*empty_is_value=*/false,
+     /*secret=*/true},
     {"store", "snapshot_sync_worker_num", "snapshot_sync_worker_num"},
     // [metrics]
     {"metrics", "enable_metrics", "enable_metrics"},
@@ -309,21 +321,72 @@ constexpr const char *kLogGroupLayoutSettings[] = {"txlog_group_count",
                                                    "txlog_route_by_node_group",
                                                    "txlog_node_zones",
                                                    "txlog_leader_zone"};
+
+/**
+ * @brief Library gflags that Data Substrate always sets itself, from
+ * core_number or because the engine needs the value, so that a config file
+ * cannot set them.
+ */
+constexpr const char *kManagedFlags[] = {
+    "bthread_concurrency",
+    "use_pthread_event_dispatcher",
+#ifdef ELOQ_MODULE_ENABLED
+    "worker_polling_time_us",
+    "brpc_worker_as_ext_processor",
+#endif
+#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
+    "eloq_store_worker_num",
+#endif
+};
+
+/**
+ * @brief kConfigFileKeys as the table txlog::ApplyConfigFileFlags takes.
+ * @return The keys, in table order.
+ */
+std::vector<txlog::ConfigFileKey> ConfigFileKeys()
+{
+    return std::vector<txlog::ConfigFileKey>(std::begin(kConfigFileKeys),
+                                             std::end(kConfigFileKeys));
+}
 }  // namespace
 
 bool DataSubstrate::ApplyConfigFile(const txlog::ConfigFileValues &file)
 {
-    const std::string err = txlog::ApplyConfigFileFlags(
-        file,
-        std::vector<txlog::ConfigFileKey>(std::begin(kConfigFileKeys),
-                                          std::end(kConfigFileKeys)),
-        true);
+    for (const std::string &name : file.top_level_keys)
+    {
+        if (std::find(std::begin(kManagedFlags),
+                      std::end(kManagedFlags),
+                      name) != std::end(kManagedFlags))
+        {
+            LOG(ERROR) << "Config file: top-level key " << name
+                       << " is set by Data Substrate; leave it out";
+            return false;
+        }
+    }
+    // Data Substrate's own defaults for library flags: as defaults, so that
+    // the config file and the command line can still set them. Increase the
+    // largest allowed RPC message to 512 MB.
+    GFLAGS_NAMESPACE::SetCommandLineOptionWithMode(
+        "max_body_size", "536870912", GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
+    GFLAGS_NAMESPACE::SetCommandLineOptionWithMode(
+        "graceful_quit_on_sigterm",
+        "true",
+        GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
+
+    const std::string err =
+        txlog::ApplyConfigFileFlags(file, ConfigFileKeys(), true);
     if (!err.empty())
     {
         LOG(ERROR) << "Config file: " << err;
         return false;
     }
     return true;
+}
+
+std::string DataSubstrate::SecretSetting(const txlog::ConfigFileValues &file,
+                                         const std::string &flag)
+{
+    return txlog::ConfigFileSecret(file, ConfigFileKeys(), flag);
 }
 
 void DataSubstrate::ResetLogGroupLayoutSettings()
@@ -369,6 +432,16 @@ bool DataSubstrate::Init(const std::string &config_file_path)
     {
         instance.init_state_ = InitState::NotInitialized;
         return false;
+    }
+    // The credentials stay out of their flags, which brpc's /flags page
+    // shows; keep the values the readers take.
+    for (const txlog::ConfigFileKey &entry : kConfigFileKeys)
+    {
+        if (entry.secret)
+        {
+            instance.secret_settings_.insert_or_assign(
+                entry.flag, SecretSetting(config_values, entry.flag));
+        }
     }
 
     // Phase 1: Load core and network configuration only
@@ -1018,8 +1091,6 @@ bool DataSubstrate::LoadCoreAndNetworkConfig()
 #endif
     GFLAGS_NAMESPACE::SetCommandLineOption("use_pthread_event_dispatcher",
                                            "true");
-    GFLAGS_NAMESPACE::SetCommandLineOption("max_body_size", "536870912");
-    GFLAGS_NAMESPACE::SetCommandLineOption("graceful_quit_on_sigterm", "true");
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
     GFLAGS_NAMESPACE::SetCommandLineOption(
         "eloq_store_worker_num", std::to_string(core_config_.core_num).c_str());

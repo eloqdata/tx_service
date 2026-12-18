@@ -370,9 +370,15 @@ bool DataSubstrate::InitializeLogService()
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
             txlog::RocksDBCloudConfig txlog_rocksdb_cloud_config;
 #if defined(LOG_STATE_TYPE_RKDB_S3)
+            // The credentials are not in their flags (SecretSetting).
+            auto access_key = secret_settings_.find("aws_access_key_id");
+            auto secret_key = secret_settings_.find("aws_secret_key");
             txlog_rocksdb_cloud_config.aws_access_key_id_ =
-                FLAGS_aws_access_key_id;
-            txlog_rocksdb_cloud_config.aws_secret_key_ = FLAGS_aws_secret_key;
+                access_key != secret_settings_.end() ? access_key->second
+                                                     : FLAGS_aws_access_key_id;
+            txlog_rocksdb_cloud_config.aws_secret_key_ =
+                secret_key != secret_settings_.end() ? secret_key->second
+                                                     : FLAGS_aws_secret_key;
 #endif /* LOG_STATE_TYPE_RKDB_S3 */
             txlog_rocksdb_cloud_config.oss_url_ =
                 FLAGS_txlog_rocksdb_cloud_object_store_service_url;

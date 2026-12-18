@@ -179,6 +179,15 @@ public:
 
     // New singleton access methods
     static DataSubstrate &Instance();
+    /**
+     * @brief Loads the config file and the core and network configuration.
+     *
+     * @param config_file_path The config file; empty for none.
+     * @return false if the file or a setting is invalid.
+     * @note The config file's settings go into process-wide gflags. A failed
+     * Init leaves them set, so a process should exit rather than call Init
+     * again with a corrected file.
+     */
     static bool Init(const std::string &config_file_path);
 
     /**
@@ -190,11 +199,31 @@ public:
      * the command line keeps winning (txlog::ApplyConfigFileFlags). Init()
      * calls it before it reads any setting, so every reader takes the flag.
      *
+     * An empty value leaves its setting unset, except for the archive path,
+     * where it turns archiving off. The credentials (aws_access_key_id,
+     * aws_secret_key) never go into their flags, which brpc's /flags page
+     * shows; SecretSetting() reads them. Data Substrate's defaults for
+     * max_body_size and graceful_quit_on_sigterm apply as flag defaults first,
+     * so the file and the command line can change them.
+     *
      * @param file The parsed config file.
-     * @return false if a top-level key names no gflag or belongs in a
-     * section, or a value is invalid for its flag.
+     * @return false if a top-level key names no gflag, belongs in a section
+     * or names a library flag Data Substrate always sets itself
+     * (bthread_concurrency and the like), or a value is invalid for its flag.
      */
     static bool ApplyConfigFile(const txlog::ConfigFileValues &file);
+
+    /**
+     * @brief Reads a credential setting, which ApplyConfigFile() leaves out
+     * of its flag.
+     *
+     * @param file The parsed config file.
+     * @param flag The setting's gflag: aws_access_key_id or aws_secret_key.
+     * @return The command-line value if the flag was set, else the config
+     * file's non-empty value, else the flag's default.
+     */
+    static std::string SecretSetting(const txlog::ConfigFileValues &file,
+                                     const std::string &flag);
 
     /**
      * @brief Sets the log group layout gflags (txlog_group_count,
@@ -292,6 +321,11 @@ private:
 
     // Config file path saved during Init() for use in Start()
     std::string config_file_path_;
+    /**
+     * The credential settings by gflag name (SecretSetting()), kept from
+     * Init() for the readers in Start().
+     */
+    std::unordered_map<std::string, std::string> secret_settings_;
 
     // Private methods that call component initialization files
     bool LoadNetworkConfig(bool is_bootstrap,

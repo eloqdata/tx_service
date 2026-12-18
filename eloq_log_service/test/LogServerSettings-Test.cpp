@@ -127,6 +127,12 @@ TEST_CASE("launch_sv's flag keys follow the settings table",
         CHECK(std::string(flags[i].key) == settings[i].key);
         // Each launch_sv flag is named like its key.
         CHECK(std::string(flags[i].flag) == settings[i].key);
+        // As ReadLogServerSettings reads them: only the archive path takes an
+        // empty value, and the credentials never go into launch_sv's flags.
+        const std::string key(settings[i].key);
+        CHECK(flags[i].empty_is_value == (key == "archive_object_path"));
+        CHECK(flags[i].secret ==
+              (key == "aws_access_key_id" || key == "aws_secret_key"));
     }
 }
 

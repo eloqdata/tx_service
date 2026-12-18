@@ -25,7 +25,10 @@
  * @brief A tx node's config file (DataSubstrate::ApplyConfigFile): every
  * setting is a gflag, given under its section or, without one, at the top
  * level under its name; the command line wins; unknown or misplaced
- * top-level keys and invalid values fail initialization.
+ * top-level keys and invalid values fail initialization; an empty value
+ * leaves a setting at its default; credentials stay out of their flags;
+ * Data Substrate's library defaults can be changed, and the library flags it
+ * always sets cannot.
  */
 
 // clang-format off
@@ -50,6 +53,7 @@ DECLARE_uint32(collect_tx_duration_round);
 DECLARE_bool(enable_wal);
 DECLARE_bool(enable_io_uring);
 DECLARE_uint32(maxclients);
+DECLARE_int32(checkpointer_interval);
 DEFINE_int32(ds_config_test_free, 7, "Set only by this test.");
 
 namespace
@@ -134,6 +138,64 @@ TEST_CASE("The command line wins over the config file",
     CHECK(FLAGS_txlog_group_count == 3);
     CHECK(FLAGS_ds_config_test_free == 1);
     CHECK(FLAGS_txlog_leader_zone == "b");
+}
+
+TEST_CASE("An empty value leaves its setting at the default",
+          "[DataSubstrateConfigFile]")
+{
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    CHECK(
+        DataSubstrate::ApplyConfigFile(Parse("[local]\n"
+                                             "checkpointer_interval =\n"
+                                             "enable_wal =\n")));
+    CHECK(FLAGS_checkpointer_interval == 10);
+    CHECK(FLAGS_enable_wal);
+}
+
+TEST_CASE("Credentials stay out of their flags", "[DataSubstrateConfigFile]")
+{
+    // brpc's /flags page, served on the cc node port, shows every flag.
+    GFLAGS_NAMESPACE::CommandLineFlagInfo info;
+    if (!GFLAGS_NAMESPACE::GetCommandLineFlagInfo("aws_secret_key", &info))
+    {
+        SKIP("This build has no AWS credential flags.");
+    }
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    txlog::ConfigFileValues file = Parse(
+        "[store]\n"
+        "aws_access_key_id = id\n"
+        "aws_secret_key = secret\n");
+    CHECK(DataSubstrate::ApplyConfigFile(file));
+    for (const char *flag : {"aws_access_key_id", "aws_secret_key"})
+    {
+        INFO(flag);
+        std::string value;
+        REQUIRE(GFLAGS_NAMESPACE::GetCommandLineOption(flag, &value));
+        CHECK(value.empty());
+    }
+    CHECK(DataSubstrate::SecretSetting(file, "aws_access_key_id") == "id");
+    CHECK(DataSubstrate::SecretSetting(file, "aws_secret_key") == "secret");
+    CHECK_FALSE(
+        DataSubstrate::ApplyConfigFile(Parse("aws_secret_key = secret\n")));
+    std::string value;
+    REQUIRE(GFLAGS_NAMESPACE::GetCommandLineOption("aws_secret_key", &value));
+    CHECK(value.empty());
+}
+
+TEST_CASE("Data Substrate's library defaults can be changed",
+          "[DataSubstrateConfigFile]")
+{
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    std::string value;
+    CHECK(DataSubstrate::ApplyConfigFile(Parse("")));
+    REQUIRE(GFLAGS_NAMESPACE::GetCommandLineOption("max_body_size", &value));
+    CHECK(value == "536870912");
+    CHECK(DataSubstrate::ApplyConfigFile(Parse("max_body_size = 1048576\n")));
+    REQUIRE(GFLAGS_NAMESPACE::GetCommandLineOption("max_body_size", &value));
+    CHECK(value == "1048576");
+    // A flag Data Substrate always sets itself is refused.
+    CHECK_FALSE(
+        DataSubstrate::ApplyConfigFile(Parse("bthread_concurrency = 4\n")));
 }
 
 TEST_CASE("Bad settings fail initialization", "[DataSubstrateConfigFile]")

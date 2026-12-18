@@ -4,6 +4,7 @@
 
 #include <cassert>
 #include <cstdint>
+#include <iostream>
 #include <string>
 #include <vector>
 
@@ -356,45 +357,47 @@ int main(int argc, char *argv[])
         "true",
         GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
     GFLAGS_NAMESPACE::ParseCommandLineFlags(&argc, &argv, true);
-#if BRPC_WITH_GLOG
-    InitGoogleLogging(argv);
-#endif
 
     // Every setting is a flag: apply the config file to the flags (a flag set
     // on the command line wins; any gflag may sit at the top level under its
     // name), then read the settings from the flags. AttachLog reads the same
-    // log server keys (LogServerSettingKeys).
+    // log server keys (LogServerSettingKeys). The file goes first, so that
+    // its glog flags (log_dir, logtostderr) apply when logging starts.
+    std::vector<txlog::ConfigFileKey> keys = txlog::LogServerConfigFileKeys();
+    keys.insert(keys.end(),
+                {
+                    {"local", "log_file_name_prefix", "log_file_name_prefix"},
+                    {"local",
+                     "enable_brpc_builtin_services",
+                     "enable_brpc_builtin_services"},
+                    {"cluster", "txlog_group_count", "txlog_group_count"},
+                    {"cluster", "txlog_node_zones", "txlog_node_zones"},
+                    {"cluster", "txlog_leader_zone", "txlog_leader_zone"},
+                });
     txlog::ConfigFileValues config_values;
     std::string config_err =
         txlog::ParseConfigFile(FLAGS_config_path, &config_values);
     if (config_err.empty())
     {
-        std::vector<txlog::ConfigFileKey> keys =
-            txlog::LogServerConfigFileKeys();
-        keys.insert(
-            keys.end(),
-            {
-                {"local", "log_file_name_prefix", "log_file_name_prefix"},
-                {"local",
-                 "enable_brpc_builtin_services",
-                 "enable_brpc_builtin_services"},
-                {"cluster", "txlog_group_count", "txlog_group_count"},
-                {"cluster", "txlog_node_zones", "txlog_node_zones"},
-                {"cluster", "txlog_leader_zone", "txlog_leader_zone"},
-            });
         config_err = txlog::ApplyConfigFileFlags(config_values, keys, true);
     }
     if (!config_err.empty())
     {
-        LOG(ERROR) << config_err;
-        if (!FLAGS_alsologtostderr)
-        {
-            std::cout << "Failed to start LogServer: " << config_err
-                      << std::endl;
-        }
+        // Logging has not started: report on the console.
+        std::cerr << "Failed to start LogServer: " << config_err << std::endl;
         return -1;
     }
+#if BRPC_WITH_GLOG
+    InitGoogleLogging(argv);
+#endif
     txlog::LogServerSettings settings = SettingsFromFlags();
+#if defined(LOG_STATE_TYPE_RKDB_S3)
+    // The credentials are not in their flags (LogServerConfigFileKeys).
+    settings.aws_access_key_id =
+        txlog::ConfigFileSecret(config_values, keys, "aws_access_key_id");
+    settings.aws_secret_key =
+        txlog::ConfigFileSecret(config_values, keys, "aws_secret_key");
+#endif
 
     if (!FLAGS_alsologtostderr)
     {
