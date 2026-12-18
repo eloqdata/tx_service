@@ -94,10 +94,16 @@ TEST_CASE("A bool flag takes every spelling config files use",
 {
     // The spellings INIReader::GetBoolean has always read; gflags itself
     // refuses on and off.
-    const std::vector<std::pair<std::string, bool>> spellings{
-        {"on", true},   {"ON", true},     {"off", false}, {"Off", false},
-        {"true", true}, {"false", false}, {"yes", true},  {"no", false},
-        {"1", true},    {"0", false}};
+    const std::vector<std::pair<std::string, bool>> spellings{{"on", true},
+                                                              {"ON", true},
+                                                              {"off", false},
+                                                              {"Off", false},
+                                                              {"true", true},
+                                                              {"false", false},
+                                                              {"yes", true},
+                                                              {"no", false},
+                                                              {"1", true},
+                                                              {"0", false}};
     for (const auto &[spelling, expected] : spellings)
     {
         // Set the flag whose default is the opposite value, so that each
@@ -122,9 +128,9 @@ TEST_CASE("A bool flag takes every spelling config files use",
     CHECK_FALSE(txlog::ApplyConfigFileFlags(
                     Parse("[local]\ncff_test_count = on\n"), kKeys, true)
                     .empty());
-    CHECK(txlog::ApplyConfigFileFlags(
-              Parse("cff_test_free = on\n"), kKeys, true)
-              .empty());
+    CHECK(
+        txlog::ApplyConfigFileFlags(Parse("cff_test_free = on\n"), kKeys, true)
+            .empty());
     CHECK(FLAGS_cff_test_free == "on");
 }
 

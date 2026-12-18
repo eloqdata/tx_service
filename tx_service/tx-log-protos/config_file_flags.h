@@ -247,8 +247,7 @@ inline std::string ApplyConfigFileFlags(const ConfigFileValues &file,
             return "";
         }
         if (GFLAGS_NAMESPACE::SetCommandLineOption(
-                    flag.c_str(),
-                    detail::FlagValueSpelling(flag, value).c_str())
+                flag.c_str(), detail::FlagValueSpelling(flag, value).c_str())
                 .empty())
         {
             return where + ": invalid value \"" + value + "\" for --" + flag;

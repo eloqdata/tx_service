@@ -96,15 +96,16 @@ TEST_CASE("A host engine's config file applies", "[DataSubstrateConfigFile]")
     // The [local] section as EloqKV ships it: booleans written on and off,
     // next to keys that belong to the engine (ip, port) and are not checked.
     GFLAGS_NAMESPACE::FlagSaver saver;
-    CHECK(DataSubstrate::ApplyConfigFile(Parse("[local]\n"
-                                               "bind_all=true\n"
-                                               "ip = 127.0.0.1\n"
-                                               "port = 6379\n"
-                                               "maxclients = 1000\n"
-                                               "enable_io_uring=on\n"
-                                               "enable_wal = off\n"
-                                               "[cluster]\n"
-                                               "[store]\n")));
+    CHECK(
+        DataSubstrate::ApplyConfigFile(Parse("[local]\n"
+                                             "bind_all=true\n"
+                                             "ip = 127.0.0.1\n"
+                                             "port = 6379\n"
+                                             "maxclients = 1000\n"
+                                             "enable_io_uring=on\n"
+                                             "enable_wal = off\n"
+                                             "[cluster]\n"
+                                             "[store]\n")));
     CHECK(FLAGS_enable_io_uring);
     CHECK_FALSE(FLAGS_enable_wal);
     CHECK(FLAGS_maxclients == 1000);
