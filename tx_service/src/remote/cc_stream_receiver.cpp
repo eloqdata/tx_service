@@ -113,7 +113,9 @@ thread_local CcRequestPool<ParseCcMsgCc> parse_standby_forward_pool_;
 
 void ApplyAcquireBlockCheckStatus(AcquireKeyResult &slot,
                                   CcHandlerResultBase &hd_res,
-                                  AckStatus status)
+                                  AckStatus status,
+                                  uint64_t vali_ts,
+                                  uint64_t commit_ts)
 {
     // A probe targets only a request sent to another node (the probe sender
     // messages the node holding the request only when it is remote), and a
@@ -128,13 +130,25 @@ void ApplyAcquireBlockCheckStatus(AcquireKeyResult &slot,
         slot.SetRemoteHdResult(true, std::memory_order_release);
         hd_res.SetRemoteError(CcErrorCode::NG_TERM_CHANGED);
         break;
-    case AckStatus::Finished:
     case AckStatus::Granted:
+        // The transaction holds the lock, so the request was granted after it
+        // waited and its response has not arrived. Finish the slot as the
+        // response does.
+        slot.last_vali_ts_ = vali_ts;
+        // A granted slot never has commit ts 0, which reads as a failed
+        // acquire (AcquireWriteOperation::AggregateAcquiredKeys). For a key
+        // with no committed version, the grant reports the shard's time
+        // instead, which keeps the transaction's commit ts above a version
+        // the data store may hold. The validation ts is not below the shard's
+        // time, so it serves the same purpose.
+        slot.commit_ts_ = commit_ts > 0 ? commit_ts : vali_ts;
+        slot.SetRemoteHdResult(true, std::memory_order_release);
+        hd_res.SetRemoteFinished();
+        break;
+    case AckStatus::Finished:
         // The cc request has been executed or aborted on the remote node,
         // the result is unknown. Treat it as the response is lost otherwise
-        // txm might block forever if the response is really lost. Granted
-        // cannot finish the request: the probe reply lacks the key's commit
-        // ts, which the response carries.
+        // txm might block forever if the response is really lost.
         slot.SetRemoteHdResult(true, std::memory_order_release);
         hd_res.SetRemoteError(CcErrorCode::REQUEST_LOST);
         break;
@@ -1779,14 +1793,17 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
             }
 
             // The remote node answered the probe about a request it has not
-            // replied to. Only an answer that the request is gone (its node
-            // group's term changed, or it already finished) closes the slot
-            // with an error; a request still blocked in a lock queue leaves
-            // the slot open for the real reply and a later probe.
+            // replied to. An answer that the lock is held finishes the slot;
+            // one that the request is gone (its node group's term changed, or
+            // it finished without the lock) closes it with an error; a request
+            // still blocked in a lock queue leaves the slot open for the real
+            // reply and a later probe.
             ApplyAcquireBlockCheckStatus(
                 acq_key_result_vec.at(resp.acq_key_result_vec_idx()),
                 *hd_res,
-                (AckStatus) resp.req_status());
+                (AckStatus) resp.req_status(),
+                resp.vali_ts(),
+                resp.commit_ts());
             hd_res->UnsetBlockReqCheckTs();
 
             txm->ReleaseSharedForwardLatch();

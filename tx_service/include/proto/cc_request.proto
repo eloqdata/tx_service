@@ -1296,9 +1296,12 @@ message BlockedCcReqCheckResponse {
     // CcHandlerResult template type
     uint32 result_temp_type = 2;
     uint32 acq_key_result_vec_idx = 3;
-    // With req_status Granted: the largest last validation ts of the probed
-    // locks.
+    // With req_status Granted: the largest validation ts of the probed locks,
+    // the sentinel the transaction must commit after.
     uint64 vali_ts = 4;
+    // With req_status Granted: the largest commit ts of the probed keys, 0 if
+    // none has a committed version.
+    uint64 commit_ts = 5;
 }
 
 message FlushDataAllRequest {

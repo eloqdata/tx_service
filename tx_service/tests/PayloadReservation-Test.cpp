@@ -1289,13 +1289,14 @@ TEST_CASE("payload reservation before write-lock acquisition",
         result.IncreaseRemoteRef();
 
         remote::ApplyAcquireBlockCheckStatus(
-            slot, result, AckStatus::BlockQueue);
+            slot, result, AckStatus::BlockQueue, 0, 0);
         REQUIRE_FALSE(slot.IsRemoteHdResultSet(std::memory_order_acquire));
         REQUIRE_FALSE(result.IsFinished());
         REQUIRE_FALSE(result.IsError());
         REQUIRE(result.RemoteRefCnt() == 1);
 
-        remote::ApplyAcquireBlockCheckStatus(slot, result, AckStatus::Finished);
+        remote::ApplyAcquireBlockCheckStatus(
+            slot, result, AckStatus::Finished, 0, 0);
         REQUIRE(slot.IsRemoteHdResultSet(std::memory_order_acquire));
         REQUIRE(result.IsError());
         REQUIRE(result.ErrorCode() == CcErrorCode::REQUEST_LOST);
@@ -1307,7 +1308,7 @@ TEST_CASE("payload reservation before write-lock acquisition",
         term_slot.Reset();
         term_result.IncreaseRemoteRef();
         remote::ApplyAcquireBlockCheckStatus(
-            term_slot, term_result, AckStatus::ErrorTerm);
+            term_slot, term_result, AckStatus::ErrorTerm, 0, 0);
         REQUIRE(term_slot.IsRemoteHdResultSet(std::memory_order_acquire));
         REQUIRE(term_result.ErrorCode() == CcErrorCode::NG_TERM_CHANGED);
         REQUIRE(term_result.RemoteRefCnt() == 0);
@@ -1330,7 +1331,7 @@ TEST_CASE("payload reservation before write-lock acquisition",
         REQUIRE(result.LocalRefCnt() == 0);
 
         remote::ApplyAcquireBlockCheckStatus(
-            result.Value()[0], result, AckStatus::Finished);
+            result.Value()[0], result, AckStatus::Finished, 0, 0);
         REQUIRE(
             result.Value()[0].IsRemoteHdResultSet(std::memory_order_acquire));
         REQUIRE_FALSE(result.IsFinished());
@@ -1340,7 +1341,7 @@ TEST_CASE("payload reservation before write-lock acquisition",
 
         // B is still queued on its remote node: nothing changes.
         remote::ApplyAcquireBlockCheckStatus(
-            result.Value()[1], result, AckStatus::BlockQueue);
+            result.Value()[1], result, AckStatus::BlockQueue, 0, 0);
         REQUIRE(result.RefCnt() == 1);
         REQUIRE(result.RemoteRefCnt() == 1);
 

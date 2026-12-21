@@ -21,10 +21,12 @@
  */
 #include "remote/remote_cc_request.h"
 
+#include <algorithm>
 #include <atomic>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 #include "cc/cc_handler_result.h"
@@ -1950,6 +1952,7 @@ void txservice::remote::RemoteBlockReqCheckCc::Reset(
     all_finished_ = true;
     all_granted_ = true;
     vali_ts_ = 0;
+    commit_ts_ = 0;
 
     if (hd_ == nullptr)
     {
@@ -1972,6 +1975,28 @@ txservice::AckStatus txservice::remote::RemoteBlockReqCheckCc::ProbeLock(
         return AckStatus::Granted;
     }
     return AckStatus::Finished;
+}
+
+std::pair<uint64_t, uint64_t>
+txservice::remote::RemoteBlockReqCheckCc::GrantedTs(
+    CcShard &ccs, KeyGapLockAndExtraData &lock_data)
+{
+    // The validation ts is the sentinel the transaction must commit after.
+    // - Any write lock: after every read this shard has served (the shard's
+    //   last read ts) and after the shard's clock.
+    // - A write lock taken by a single-key acquire: also after the ts stored
+    //   on the lock when it was granted (WLockTs()), because snapshot reads
+    //   at or below that ts read past the lock. A write lock taken by an
+    //   acquire-all stores none.
+    // - A read lock: no sentinel; a Granted answer for a read is not used.
+    // This combines the cases: it is the latest of the three.
+    const uint64_t vali_ts =
+        std::max({ccs.LastReadTs(), ccs.Now(), lock_data.KeyLock()->WLockTs()});
+    // The transaction holds the lock, so no other transaction has committed
+    // the key since the lock was granted.
+    const uint64_t commit_ts =
+        lock_data.GetCcMap()->CommitTsOfEntry(lock_data.GetCcEntry());
+    return {vali_ts, commit_ts};
 }
 
 txservice::AckStatus txservice::remote::RemoteBlockReqCheckCc::ProbeAnswer(
@@ -2001,6 +2026,7 @@ bool txservice::remote::RemoteBlockReqCheckCc::Execute(CcShard &ccs)
             : LockType::WriteLock;
     AckStatus status = AckStatus::Finished;
     uint64_t vali_ts = 0;
+    uint64_t commit_ts = 0;
     for (const auto &caddr : req.cce_addr())
     {
         if (caddr.core_id() == ccs.core_id_)
@@ -2012,21 +2038,18 @@ bool txservice::remote::RemoteBlockReqCheckCc::Execute(CcShard &ccs)
             }
             else
             {
-                NonBlockingLock *lock =
+                KeyGapLockAndExtraData *lock_data =
                     reinterpret_cast<KeyGapLockAndExtraData *>(
-                        caddr.cce_lock_ptr())
-                        ->KeyLock();
+                        caddr.cce_lock_ptr());
+                NonBlockingLock *lock = lock_data->KeyLock();
                 if (lock != nullptr)
                 {
                     status =
                         ProbeLock(*lock, input_msg_->tx_number(), requested);
                     if (status == AckStatus::Granted)
                     {
-                        // With the acknowledgement's ts, which covers the
-                        // cores granted on their first run, the sender uses
-                        // this ts in place of the response's. It is read
-                        // after this core's grant, so it is not lower.
-                        vali_ts = std::max(ccs.LastReadTs(), ccs.Now());
+                        std::tie(vali_ts, commit_ts) =
+                            GrantedTs(ccs, *lock_data);
                     }
                 }
             }
@@ -2055,6 +2078,7 @@ bool txservice::remote::RemoteBlockReqCheckCc::Execute(CcShard &ccs)
     if (status == AckStatus::Granted)
     {
         vali_ts_ = std::max(vali_ts_, vali_ts);
+        commit_ts_ = std::max(commit_ts_, commit_ts);
     }
     else
     {
@@ -2083,6 +2107,7 @@ bool txservice::remote::RemoteBlockReqCheckCc::Execute(CcShard &ccs)
         if (req_status == AckStatus::Granted)
         {
             resp->set_vali_ts(vali_ts_);
+            resp->set_commit_ts(commit_ts_);
         }
         resp->set_result_temp_type(
             input_msg_->blocked_check_req().result_temp_type());

@@ -812,6 +812,58 @@ TEST_CASE(
           AckStatus::Finished);
 }
 
+TEST_CASE(
+    "a Granted probe reports the lock's validation ts and the key's "
+    "commit ts",
+    "[RangeSplitWrite]")
+{
+    using remote::RemoteBlockReqCheckCc;
+    const TableName table = Table("rsw_probe_ts", TableType::RangePartition);
+    Map *map = F().InstallMap(0, table);
+    CcShard &ccs = *F().shards.GetCcShard(0);
+    bool emplaced = false;
+
+    // Tx 4006 holds the write lock on a key committed at ts 500. The grant
+    // took a ts ahead of the shard's clock.
+    auto it = map->FindEmplace(Key(310), &emplaced, false, false);
+    REQUIRE(emplaced);
+    it->second->SetCommitTsPayloadStatus(500, RecordStatus::Normal);
+    NonBlockingLock &lock =
+        it->second->GetOrCreateKeyLock(&ccs, map, it.GetPage());
+    static StubCcRequest holder(4006);
+    REQUIRE(lock.AcquireLock(&holder,
+                             CcProtocol::Locking,
+                             LockType::WriteLock) == LockOpStatus::Successful);
+    const uint64_t lock_ts = ccs.Now() + 1000000;
+    lock.SetWLockTs(lock_ts);
+    {
+        const auto [vali_ts, commit_ts] = RemoteBlockReqCheckCc::GrantedTs(
+            ccs, *it->second->GetKeyGapLockAndExtraData());
+        CHECK(vali_ts >= lock_ts);
+        CHECK(vali_ts >= ccs.LastReadTs());
+        CHECK(commit_ts == 500);
+    }
+
+    // Tx 4007 holds the write lock on a key with no committed version, and
+    // no grant ts is set on its lock.
+    auto new_it = map->FindEmplace(Key(311), &emplaced, false, false);
+    REQUIRE(emplaced);
+    NonBlockingLock &new_lock =
+        new_it->second->GetOrCreateKeyLock(&ccs, map, new_it.GetPage());
+    static StubCcRequest inserter(4007);
+    REQUIRE(new_lock.AcquireLock(
+                &inserter, CcProtocol::Locking, LockType::WriteLock) ==
+            LockOpStatus::Successful);
+    const uint64_t before = ccs.Now();
+    {
+        const auto [vali_ts, commit_ts] = RemoteBlockReqCheckCc::GrantedTs(
+            ccs, *new_it->second->GetKeyGapLockAndExtraData());
+        CHECK(vali_ts >= before);
+        CHECK(vali_ts >= ccs.LastReadTs());
+        CHECK(commit_ts == 0);
+    }
+}
+
 /**
  * @brief An acquire-all's result as AcquireAllOp sets it up for a request sent
  * to another node: not yet acknowledged, and, like the op's post lambda,
@@ -1011,38 +1063,70 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "a Granted probe answer for a write lock or a read finishes it as lost",
+    "a Granted probe answer finishes a write lock with the probe's "
+    "timestamps",
     "[RangeSplitWrite]")
 {
-    // Granted is not sent for these requests. If it were, it must not keep
-    // the transaction waiting.
-    SECTION("A write lock")
-    {
-        // Counted as remote, as LocalCcHandler::AcquireWrite does when it
-        // sends an acquisition to another node.
-        CcHandlerResult<std::vector<AcquireKeyResult>> result(nullptr);
-        result.Value().resize(1);
-        AcquireKeyResult &slot = result.Value().at(0);
-        slot.Reset();
-        result.IncreaseRemoteRef();
+    // Two acquisitions sent to other nodes, A and B, counted as remote as
+    // LocalCcHandler::AcquireWrite counts them.
+    CcHandlerResult<std::vector<AcquireKeyResult>> result(nullptr);
+    result.Value().resize(2);
+    result.Value().at(0).Reset();
+    result.Value().at(1).Reset();
+    result.SetRefCnt(2);
+    result.IncreaseRemoteRef();
+    result.IncreaseRemoteRef();
 
-        remote::ApplyAcquireBlockCheckStatus(slot, result, AckStatus::Granted);
-        CHECK(slot.IsRemoteHdResultSet(std::memory_order_acquire));
-        REQUIRE(result.IsFinished());
-        CHECK(result.ErrorCode() == CcErrorCode::REQUEST_LOST);
-        CHECK(result.RemoteRefCnt() == 0);
-    }
-    SECTION("A read")
-    {
-        CcHandlerResult<ReadKeyResult> result(nullptr);
+    // A was granted after it waited and its response has not arrived.
+    AcquireKeyResult &a = result.Value().at(0);
+    remote::ApplyAcquireBlockCheckStatus(a, result, AckStatus::Granted, 55, 44);
+    CHECK(a.IsRemoteHdResultSet(std::memory_order_acquire));
+    CHECK(a.last_vali_ts_ == 55);
+    CHECK(a.commit_ts_ == 44);
+    CHECK_FALSE(result.IsFinished());
+    CHECK(result.RemoteRefCnt() == 1);
 
-        remote::ApplyReadBlockCheckStatus(result, AckStatus::BlockQueue);
-        CHECK_FALSE(result.IsFinished());
+    // B's response finishes the result, without an error.
+    result.Value().at(1).SetRemoteHdResult(true, std::memory_order_release);
+    result.SetRemoteFinished();
+    REQUIRE(result.IsFinished());
+    CHECK_FALSE(result.IsError());
+    CHECK(result.RemoteRefCnt() == 0);
+}
 
-        remote::ApplyReadBlockCheckStatus(result, AckStatus::Granted);
-        REQUIRE(result.IsFinished());
-        CHECK(result.ErrorCode() == CcErrorCode::REQUEST_LOST);
-    }
+TEST_CASE(
+    "a Granted probe answer for a key with no committed version reports its "
+    "validation ts as the commit ts",
+    "[RangeSplitWrite]")
+{
+    CcHandlerResult<std::vector<AcquireKeyResult>> result(nullptr);
+    result.Value().resize(1);
+    AcquireKeyResult &slot = result.Value().at(0);
+    slot.Reset();
+    result.IncreaseRemoteRef();
+
+    remote::ApplyAcquireBlockCheckStatus(
+        slot, result, AckStatus::Granted, 66, 0);
+    REQUIRE(result.IsFinished());
+    CHECK_FALSE(result.IsError());
+    CHECK(slot.last_vali_ts_ == 66);
+    // A commit ts of 0 would read as a failed acquire.
+    CHECK(slot.commit_ts_ == 66);
+}
+
+TEST_CASE("a Granted probe answer for a read finishes it as lost",
+          "[RangeSplitWrite]")
+{
+    // A probe reply cannot stand in for a read's response, which carries the
+    // record.
+    CcHandlerResult<ReadKeyResult> result(nullptr);
+
+    remote::ApplyReadBlockCheckStatus(result, AckStatus::BlockQueue);
+    CHECK_FALSE(result.IsFinished());
+
+    remote::ApplyReadBlockCheckStatus(result, AckStatus::Granted);
+    REQUIRE(result.IsFinished());
+    CHECK(result.ErrorCode() == CcErrorCode::REQUEST_LOST);
 }
 }  // namespace
 }  // namespace txservice

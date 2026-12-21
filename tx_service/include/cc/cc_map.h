@@ -270,6 +270,13 @@ public:
     virtual TxKey KeyOfEntry(LruEntry *entry) const = 0;
 
     /**
+     * @brief The commit ts of an entry of this map.
+     * @param entry The entry, which must belong to this map.
+     * @return The entry's commit ts, 0 if the key has no committed version.
+     */
+    virtual uint64_t CommitTsOfEntry(const LruEntry *entry) const = 0;
+
+    /**
      * Called by FetchTableRangeSizeCc::Execute when async load completes.
      * Merges loaded size with accumulated delta (second), or resets to
      * kNotInitialized on failure.

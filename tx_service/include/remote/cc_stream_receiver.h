@@ -51,13 +51,20 @@ namespace remote
  * @brief Applies the reply to a blocked-request probe to one slot of an
  * acquire result. Only CcStreamReceiver calls it; it is declared here so that
  * PayloadReservation-Test can call it without a remote node.
- * @param slot The slot the probe asked about.
+ * @param[in,out] slot The slot the probe asked about. A Granted answer fills
+ * it as the response would.
  * @param hd_res The acquire result the slot belongs to.
  * @param status The remote node's answer.
+ * @param vali_ts With Granted: the lock's validation ts, the sentinel the
+ * transaction must commit after.
+ * @param commit_ts With Granted: the key's commit ts, 0 if the key has no
+ * committed version.
  */
 void ApplyAcquireBlockCheckStatus(AcquireKeyResult &slot,
                                   CcHandlerResultBase &hd_res,
-                                  AckStatus status);
+                                  AckStatus status,
+                                  uint64_t vali_ts,
+                                  uint64_t commit_ts);
 
 /**
  * @brief Applies a remote node's acknowledgement of, or response to, an
