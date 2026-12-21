@@ -8898,6 +8898,15 @@ public:
         return TxKey(ccp->KeyOfEntry(cce));
     }
 
+    uint64_t CommitTsOfEntry(const LruEntry *entry) const override
+    {
+        return static_cast<const CcEntry<KeyT,
+                                         ValueT,
+                                         VersionedRecord,
+                                         RangePartitioned> *>(entry)
+            ->CommitTs();
+    }
+
     const txservice::KeySchema *KeySchema() const override
     {
         if (table_schema_ != nullptr)

@@ -91,9 +91,10 @@ coordinator finds this and sends the request again:
    (`TransactionExecution::IsTimeOut`, 10 s), `AcquireAllOp::Forward` sends
    `BlockAcquireAllCcReqCheck` to the node group. The new leader compares the request's term with
    its own and answers `ErrorTerm`, which fails the request with `NG_TERM_CHANGED`. A request no
-   longer queued is answered `REQUEST_LOST`; a check unanswered for 10 s, or a request never
-   acknowledged, fails the same way. A request still waiting legitimately is answered `BlockQueue`
-   and keeps waiting.
+   longer queued is answered `Granted` if the tx holds the lock, which finishes the request, and
+   otherwise `Finished`, which fails it with `REQUEST_LOST`; a check unanswered for 10 s, or a
+   request never acknowledged, fails the same way. A request still waiting legitimately is answered
+   `BlockQueue` and keeps waiting.
 2. The failed step is retried while the coordinator leads: `UpsertTableOp::AcquireWriteLocks`, and
    the index op's commit-stage `acquire_all_lock_op_`, both because a schema op past its prepare
    log can only roll forward.

@@ -26,6 +26,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>  // unique_ptr
+#include <utility>
 
 #include "absl/container/flat_hash_map.h"
 #include "cc/cc_request.h"
@@ -1013,6 +1014,19 @@ public:
                                LockType requested);
 
     /**
+     * @brief What a Granted answer reports for one key lock that the probed
+     * request's transaction holds.
+     * @param ccs The lock's shard.
+     * @param lock_data The lock and its entry.
+     * @return The lock's validation ts, the sentinel the transaction must
+     * commit after: the latest of the shard's last read ts, its clock and the
+     * ts stored on the lock when a single-key write lock was granted. And the
+     * key's commit ts, 0 if the key has no committed version.
+     */
+    static std::pair<uint64_t, uint64_t> GrantedTs(
+        CcShard &ccs, KeyGapLockAndExtraData &lock_data);
+
+    /**
      * @brief Combines the cores' findings into the probe's answer.
      * @param term_changed Whether a core found the node group's term changed.
      * @param all_finished Whether no core found the request still waiting.
@@ -1036,8 +1050,13 @@ private:
     bool all_finished_{true};
     /// Whether every core found the transaction holding the lock.
     bool all_granted_{true};
-    /// Largest last validation ts of the held locks.
+    /**
+     * The held locks' validation ts: the sentinel the transaction must commit
+     * after, the largest over the probed locks.
+     */
     uint64_t vali_ts_{0};
+    /// The probed keys' largest commit ts, 0 if none has a committed version.
+    uint64_t commit_ts_{0};
     CcStreamSender *hd_{nullptr};
 };
 
