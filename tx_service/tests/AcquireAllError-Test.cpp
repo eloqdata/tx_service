@@ -165,3 +165,32 @@ TEST_CASE("IsConflictError classifies the retryable group", "[AcquireAllOp]")
     REQUIRE_FALSE(IsConflictError(CcErrorCode::DATA_STORE_ERR));
     REQUIRE_FALSE(IsConflictError(CcErrorCode::READ_CATALOG_FAIL));
 }
+
+TEST_CASE("an upload timeout forces only unacknowledged remote requests",
+          "[AcquireAllOp]")
+{
+    // An AcquireAllOp whose upload phase timed out: one unacknowledged remote
+    // request, one acknowledged remote request and one waiting local request.
+    TestOp t{3};
+    AcquireAllOp &op = t.op;
+    txservice::AcquireAllResult &unacked_remote = op.hd_results_[0].Value();
+    unacked_remote.node_term_ = -1;
+    unacked_remote.remote_ack_cnt_ = &op.remote_ack_cnt_;
+    txservice::AcquireAllResult &acked_remote = op.hd_results_[1].Value();
+    acked_remote.node_term_ = 5;
+    acked_remote.remote_ack_cnt_ = &op.remote_ack_cnt_;
+    txservice::AcquireAllResult &waiting_local = op.hd_results_[2].Value();
+    waiting_local.node_term_ = -1;
+    waiting_local.remote_ack_cnt_ = nullptr;
+    op.remote_ack_cnt_.store(1, std::memory_order_relaxed);
+
+    op.ForceUnacknowledgedRemote();
+
+    CHECK(op.hd_results_[0].IsFinished());
+    CHECK(op.hd_results_[0].ErrorCode() == CcErrorCode::FORCE_FAIL);
+    CHECK(op.remote_ack_cnt_.load(std::memory_order_relaxed) == 0);
+    // The op keeps waiting for the other two.
+    CHECK_FALSE(op.hd_results_[1].IsFinished());
+    CHECK_FALSE(op.hd_results_[2].IsFinished());
+    CHECK(op.finish_cnt_.load(std::memory_order_relaxed) == 1);
+}

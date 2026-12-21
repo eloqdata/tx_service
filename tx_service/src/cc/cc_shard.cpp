@@ -447,18 +447,8 @@ void CcShard::FetchTableRangeSize(const TableName &table_name,
                                   int64_t cc_ng_term)
 {
     FetchTableRangeSizeCc *fetch_cc = fetch_range_size_cc_pool_.NextRequest();
-
-    const TableName range_table_name(table_name.StringView(),
-                                     TableType::RangePartition,
-                                     table_name.Engine());
-    const TableRangeEntry *range_entry =
-        GetTableRangeEntry(range_table_name, cc_ng_id, partition_id);
-    assert(range_entry != nullptr);
-    TxKey start_key = range_entry->GetRangeInfo()->StartTxKey();
-
-    fetch_cc->Reset(
-        table_name, partition_id, start_key, this, cc_ng_id, cc_ng_term);
-    local_shards_.store_hd_->FetchTableRangeSize(fetch_cc);
+    fetch_cc->Reset(table_name, partition_id, this, cc_ng_id, cc_ng_term);
+    Enqueue(core_id_, fetch_cc);
 }
 
 void CcShard::AdjustDataKeyStats(const TableName &table_name,
@@ -2105,29 +2095,46 @@ void CcShard::FetchTableRanges(const TableName &table_name,
                                NodeGroupId cc_ng_id,
                                int64_t cc_ng_term)
 {
-    FetchTableRangesCc *fetch_req = nullptr;
-    auto table_it = fetch_reqs_.find(table_name);
-    if (table_it != fetch_reqs_.end())
-    {
-        fetch_req = static_cast<FetchTableRangesCc *>(table_it->second.get());
-    }
-    else
-    {
-        auto insert_it = fetch_reqs_.try_emplace(table_name, nullptr);
-
-        std::unique_ptr<FetchTableRangesCc> fetch_range_cc =
-            std::make_unique<FetchTableRangesCc>(
-                insert_it.first->first, *this, cc_ng_id, cc_ng_term);
-        fetch_req = fetch_range_cc.get();
-
-        insert_it.first->second = std::move(fetch_range_cc);
-    }
-
+    auto [fetch_req, is_new] =
+        TableRangesFetch(table_name, cc_ng_id, cc_ng_term);
     fetch_req->AddRequester(requester);
-    if (fetch_req->RequesterCount() == 1)
+    if (is_new)
     {
         local_shards_.store_hd_->FetchTableRanges(fetch_req);
     }
+}
+
+void CcShard::FetchTableRangesForSize(const TableName &table_name,
+                                      FetchTableRangeSizeCc *requester,
+                                      NodeGroupId cc_ng_id,
+                                      int64_t cc_ng_term)
+{
+    auto [fetch_req, is_new] =
+        TableRangesFetch(table_name, cc_ng_id, cc_ng_term);
+    fetch_req->AddSizeRequester(requester);
+    if (is_new)
+    {
+        local_shards_.store_hd_->FetchTableRanges(fetch_req);
+    }
+}
+
+std::pair<FetchTableRangesCc *, bool> CcShard::TableRangesFetch(
+    const TableName &table_name, NodeGroupId cc_ng_id, int64_t cc_ng_term)
+{
+    auto table_it = fetch_reqs_.find(table_name);
+    if (table_it != fetch_reqs_.end())
+    {
+        return {static_cast<FetchTableRangesCc *>(table_it->second.get()),
+                false};
+    }
+
+    auto insert_it = fetch_reqs_.try_emplace(table_name, nullptr);
+    std::unique_ptr<FetchTableRangesCc> fetch_range_cc =
+        std::make_unique<FetchTableRangesCc>(
+            insert_it.first->first, *this, cc_ng_id, cc_ng_term);
+    FetchTableRangesCc *fetch_req = fetch_range_cc.get();
+    insert_it.first->second = std::move(fetch_range_cc);
+    return {fetch_req, true};
 }
 
 void CcShard::CleanTableRange(const TableName &table_name,

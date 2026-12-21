@@ -208,6 +208,7 @@ void txservice::remote::RemoteAcquireAll::Reset(
     cc_res_.Reset();
     cc_res_.Value().Reset();
     cce_addrs_.clear();
+    ack_err_ = CcErrorCode::NO_ERROR;
 
     output_msg_.clear_tx_number();
     output_msg_.clear_handler_addr();
@@ -269,8 +270,12 @@ void txservice::remote::RemoteAcquireAll::Acknowledge()
     AcquireAllResponse *acquire_all_resp =
         output_msg_.mutable_acquire_all_resp();
     acquire_all_resp->set_is_ack(true);
+    // The first error a core reported, if any.
     acquire_all_resp->set_error_code(
-        ToRemoteType::ConvertCcErrorCode(CcErrorCode::NO_ERROR));
+        ToRemoteType::ConvertCcErrorCode(ack_err_));
+    // The validation ts of the cores granted on their first run. A probe that
+    // later finds the waiting cores granted reports only theirs.
+    acquire_all_resp->set_vali_ts(cc_res_.Value().last_vali_ts_);
     acquire_all_resp->set_node_term(cce_addrs_.at(0).Term());
 
     acquire_all_resp->clear_ack_cce_addr();
@@ -1943,6 +1948,8 @@ void txservice::remote::RemoteBlockReqCheckCc::Reset(
     unfinish_core_cnt_ = unfinish_core_cnt;
     term_changed_ = false;
     all_finished_ = true;
+    all_granted_ = true;
+    vali_ts_ = 0;
 
     if (hd_ == nullptr)
     {
@@ -1950,10 +1957,50 @@ void txservice::remote::RemoteBlockReqCheckCc::Reset(
     }
 }
 
+txservice::AckStatus txservice::remote::RemoteBlockReqCheckCc::ProbeLock(
+    NonBlockingLock &lock, TxNumber txn, LockType requested)
+{
+    if (lock.FindQueueRequest(txn))
+    {
+        return AckStatus::BlockQueue;
+    }
+    const LockType held = lock.SearchLock(txn);
+    // Lock types are ordered from weakest to strongest, and a held lock covers
+    // every weaker one.
+    if (requested <= held)
+    {
+        return AckStatus::Granted;
+    }
+    return AckStatus::Finished;
+}
+
+txservice::AckStatus txservice::remote::RemoteBlockReqCheckCc::ProbeAnswer(
+    bool term_changed, bool all_finished, bool all_granted)
+{
+    if (term_changed)
+    {
+        return AckStatus::ErrorTerm;
+    }
+    if (!all_finished)
+    {
+        return AckStatus::BlockQueue;
+    }
+    // The probe checks only the locks the request was waiting for. Granted
+    // means that the transaction holds all of them.
+    return all_granted ? AckStatus::Granted : AckStatus::Finished;
+}
+
 bool txservice::remote::RemoteBlockReqCheckCc::Execute(CcShard &ccs)
 {
     const BlockedCcReqCheckRequest &req = input_msg_->blocked_check_req();
+    // The lock the probed request asked for.
+    const LockType requested =
+        static_cast<ResultTemplateType>(req.result_temp_type()) ==
+                ResultTemplateType::ReadKeyResult
+            ? LockType::ReadLock
+            : LockType::WriteLock;
     AckStatus status = AckStatus::Finished;
+    uint64_t vali_ts = 0;
     for (const auto &caddr : req.cce_addr())
     {
         if (caddr.core_id() == ccs.core_id_)
@@ -1971,8 +2018,16 @@ bool txservice::remote::RemoteBlockReqCheckCc::Execute(CcShard &ccs)
                         ->KeyLock();
                 if (lock != nullptr)
                 {
-                    bool b = lock->FindQueueRequest(input_msg_->tx_number());
-                    status = (b ? AckStatus::BlockQueue : AckStatus::Finished);
+                    status =
+                        ProbeLock(*lock, input_msg_->tx_number(), requested);
+                    if (status == AckStatus::Granted)
+                    {
+                        // With the acknowledgement's ts, which covers the
+                        // cores granted on their first run, the sender uses
+                        // this ts in place of the response's. It is read
+                        // after this core's grant, so it is not lower.
+                        vali_ts = std::max(ccs.LastReadTs(), ccs.Now());
+                    }
                 }
             }
         }
@@ -1996,6 +2051,15 @@ bool txservice::remote::RemoteBlockReqCheckCc::Execute(CcShard &ccs)
     {
         all_finished_ = false;
     }
+    // A core whose lock is gone, or whose term changed, is not granted.
+    if (status == AckStatus::Granted)
+    {
+        vali_ts_ = std::max(vali_ts_, vali_ts);
+    }
+    else
+    {
+        all_granted_ = false;
+    }
 
     // last core finished
     if (unfinish_core_cnt_ == 0)
@@ -2010,19 +2074,16 @@ bool txservice::remote::RemoteBlockReqCheckCc::Execute(CcShard &ccs)
         output_msg_.set_tx_term(input_msg_->tx_term());
         output_msg_.set_command_id(input_msg_->command_id());
 
-        AckStatus req_status = AckStatus::BlockQueue;
-        if (term_changed_)
-        {
-            req_status = AckStatus::ErrorTerm;
-        }
-        else if (all_finished_)
-        {
-            req_status = AckStatus::Finished;
-        }
+        const AckStatus req_status =
+            ProbeAnswer(term_changed_, all_finished_, all_granted_);
 
         BlockedCcReqCheckResponse *resp =
             output_msg_.mutable_blocked_check_resp();
         resp->set_req_status((int32_t) req_status);
+        if (req_status == AckStatus::Granted)
+        {
+            resp->set_vali_ts(vali_ts_);
+        }
         resp->set_result_temp_type(
             input_msg_->blocked_check_req().result_temp_type());
         ResultTemplateType type =

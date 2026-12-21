@@ -502,6 +502,14 @@ bool CcMap::InitRangeSize(uint32_t partition_id,
     return false;
 }
 
+bool CcMap::RangeSizeLoadStarted(uint32_t partition_id) const
+{
+    auto it = range_sizes_.find(partition_id);
+    return it != range_sizes_.end() &&
+           std::get<0>(it->second) !=
+               static_cast<int32_t>(RangeSizeStatus::kNotInitialized);
+}
+
 void CcMap::ResetRangeStatus(uint32_t partition_id)
 {
     auto it = range_sizes_.find(partition_id);

@@ -1296,6 +1296,9 @@ message BlockedCcReqCheckResponse {
     // CcHandlerResult template type
     uint32 result_temp_type = 2;
     uint32 acq_key_result_vec_idx = 3;
+    // With req_status Granted: the largest last validation ts of the probed
+    // locks.
+    uint64 vali_ts = 4;
 }
 
 message FlushDataAllRequest {

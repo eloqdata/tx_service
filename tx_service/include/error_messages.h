@@ -359,6 +359,10 @@ enum struct CcErrorCode : uint8_t
     // Cannot connect to leader node.
     LEADER_NODE_UNREACHABLE,
 
+    // A range split's lock request reached a core that does not have the
+    // range yet.
+    RANGE_NOT_INSTALLED,
+
     // NOTICE: please keep this variable at tail.
     LAST_ERROR_CODE,
 
@@ -440,6 +444,7 @@ static const std::unordered_map<CcErrorCode, std::string> cc_error_messages{
     {CcErrorCode::RPC_CALL_ERR, "RPC_CALL_ERR"},
     {CcErrorCode::UPDATE_SEQUENCE_TABLE_FAIL, "UPDATE_SEQUENCE_TABLE_FAIL"},
     {CcErrorCode::LEADER_NODE_UNREACHABLE, "LEADER_NODE_UNREACHABLE"},
+    {CcErrorCode::RANGE_NOT_INSTALLED, "RANGE_NOT_INSTALLED"},
 
     // NOTICE: please keep this variable at tail.
     {CcErrorCode::LAST_ERROR_CODE, "LAST_ERROR_CODE"},

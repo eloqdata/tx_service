@@ -448,6 +448,22 @@ public:
             // write locks to release. The request's record is the split's
             // own, which must not be installed.
             assert(req.CommitTs() == TransactionOperation::tx_op_failed_ts_);
+            if (shard_->core_id_ == 0 && req.Key() != nullptr)
+            {
+                // Release the store range lock that the acquire-all took. A
+                // split that succeeds releases it in PrepareCommit instead.
+                const KeyT *range_key = static_cast<const KeyT *>(req.Key());
+                TemplateTableRangeEntry<KeyT> *range_entry =
+                    static_cast<TemplateTableRangeEntry<KeyT> *>(
+                        shard_->GetTableRangeEntry(this->table_name_,
+                                                   req.NodeGroupId(),
+                                                   TxKey(range_key)));
+                if (range_entry != nullptr &&
+                    range_entry->TypedStoreRange() != nullptr)
+                {
+                    range_entry->TypedStoreRange()->Unlock();
+                }
+            }
             req.SetDecodedPayload(nullptr);
             return TemplateCcMap<KeyT, RangeRecord, true, false>::Execute(req);
         }
@@ -777,10 +793,21 @@ public:
                         continue;
                     }
                     size_t range_size = typed_store_range->PostCkptSize();
-                    ccm->InitRangeSize(static_cast<uint32_t>(new_range_id),
-                                       static_cast<int32_t>(range_size),
-                                       true,
-                                       true);
+                    // The split commits node by node, so a node that has
+                    // already committed it may have sent this core writes in
+                    // the new range. The first such write started loading the
+                    // range's size from the data store, which holds the same
+                    // size as PostCkptSize(), and the counter adds the writes'
+                    // changes to it. Setting the size here would lose those
+                    // changes, now or when the load finishes.
+                    if (!ccm->RangeSizeLoadStarted(
+                            static_cast<uint32_t>(new_range_id)))
+                    {
+                        ccm->InitRangeSize(static_cast<uint32_t>(new_range_id),
+                                           static_cast<int32_t>(range_size),
+                                           true,
+                                           true);
+                    }
                 }
             }
             // Reset old range size on the data table ccmap (no emplace).
@@ -974,8 +1001,9 @@ public:
                 }
                 else
                 {
-                    // For coordinator, the replay tx will install the dirty
-                    // range for us.
+                    // The split's recovery tx, which the last core starts
+                    // below, resumes the split after its prepare log; its
+                    // PrepareCommit unlocks the store range locked here.
                     old_table_range_entry =
                         static_cast<TemplateTableRangeEntry<KeyT> *>(
                             shard_->local_shards_.GetTableRangeEntry(
@@ -993,6 +1021,22 @@ public:
                             this->shard_);
                         return false;
                     }
+                    // Install the dirty range now: split ops are replayed
+                    // before the data log, and data log replay needs it to
+                    // write a new range's keys on both the old and the new
+                    // range's cores (TemplateCcMap::Execute(ReplayLogCc&)).
+                    // The recovery tx's PrepareCommit installs it again on
+                    // core 0, with the same new keys, range ids and commit ts,
+                    // all taken from this log record, so that second install
+                    // changes nothing.
+                    old_table_range_entry =
+                        shard_->local_shards_.UploadNewRangeInfo(
+                            this->table_name_,
+                            this->cc_ng_id_,
+                            *old_range_key_ptr,
+                            new_range_keys,
+                            new_range_ids,
+                            req.CommitTs());
                     old_table_range_entry->TypedStoreRange()->Lock();
                 }
             }

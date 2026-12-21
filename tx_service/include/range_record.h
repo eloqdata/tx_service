@@ -57,24 +57,36 @@ struct CcEntry;
 // KV storage during table range initialization.
 struct InitRangeEntry
 {
-    InitRangeEntry() : key_(), partition_id_(-1), version_ts_(0)
+    InitRangeEntry() : key_(), partition_id_(-1), version_ts_(0), range_size_(0)
     {
     }
 
     InitRangeEntry(const InitRangeEntry &rhs) = delete;
     InitRangeEntry &operator=(const InitRangeEntry &rhs) = delete;
 
-    InitRangeEntry(TxKey start_key, int32_t partition_id, uint64_t version_ts)
+    /**
+     * @brief Describes a range read from the data store.
+     * @param start_key The range's start key.
+     * @param partition_id The range id.
+     * @param version_ts The range's version.
+     * @param range_size The range's size stored with it.
+     */
+    InitRangeEntry(TxKey start_key,
+                   int32_t partition_id,
+                   uint64_t version_ts,
+                   int32_t range_size = 0)
         : key_(std::move(start_key)),
           partition_id_(partition_id),
-          version_ts_(version_ts)
+          version_ts_(version_ts),
+          range_size_(range_size)
     {
     }
 
     InitRangeEntry(InitRangeEntry &&rhs) noexcept
         : key_(std::move(rhs.key_)),
           partition_id_(rhs.partition_id_),
-          version_ts_(rhs.version_ts_)
+          version_ts_(rhs.version_ts_),
+          range_size_(rhs.range_size_)
     {
     }
 
@@ -85,6 +97,7 @@ struct InitRangeEntry
             key_ = std::move(rhs.key_);
             partition_id_ = rhs.partition_id_;
             version_ts_ = rhs.version_ts_;
+            range_size_ = rhs.range_size_;
         }
 
         return *this;
@@ -93,6 +106,11 @@ struct InitRangeEntry
     TxKey key_;
     int32_t partition_id_{0};
     uint64_t version_ts_{0};
+    /**
+     * The range's size stored with it in the data store: the sum of its slice
+     * sizes at its last checkpoint.
+     */
+    int32_t range_size_{0};
 };
 
 struct RangeInfo

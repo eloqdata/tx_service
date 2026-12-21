@@ -102,10 +102,25 @@ public:
         }
     }
 
+    /**
+     * @brief Reports one core's first run of the request. Every core reports
+     * exactly once. When the last core has reported and at least one core is
+     * waiting, sends the acknowledgement, which lists the waiting cores' locks
+     * and carries the first error, if any, and the validation ts of the cores
+     * already granted.
+     * @param term The node group's term if the request waits on this core,
+     * -1 otherwise.
+     * @param node_group_id The waiting lock's node group.
+     * @param core_id The waiting lock's core.
+     * @param cce_lock_ptr The waiting lock's address.
+     * @param err The error the request failed with on this core, or
+     * NO_ERROR.
+     */
     void TryAcknowledge(int64_t term = -1,
                         uint32_t node_group_id = 0,
                         uint32_t core_id = 0,
-                        uint64_t cce_lock_ptr = 0)
+                        uint64_t cce_lock_ptr = 0,
+                        CcErrorCode err = CcErrorCode::NO_ERROR)
     {
         if (Protocol() == CcProtocol::Locking)
         {
@@ -117,6 +132,11 @@ public:
                 auto &cce_addr = cce_addrs_.emplace_back();
                 cce_addr.SetNodeGroupId(node_group_id);
                 cce_addr.SetCceLock(cce_lock_ptr, term, core_id);
+            }
+            if (err != CcErrorCode::NO_ERROR &&
+                ack_err_ == CcErrorCode::NO_ERROR)
+            {
+                ack_err_ = err;
             }
 
             if (core_cnt_ == 0 && !cce_addrs_.empty())
@@ -143,6 +163,8 @@ private:
 
     size_t core_cnt_{0};
     std::vector<CcEntryAddr> cce_addrs_;
+    /** The first error a core reported; the acknowledgement carries it. */
+    CcErrorCode ack_err_{CcErrorCode::NO_ERROR};
     CcHandlerResult<AcquireAllResult> cc_res_{nullptr};
 
     void Acknowledge();
@@ -977,6 +999,33 @@ public:
     void Reset(std::unique_ptr<CcMessage> input_msg, size_t unfinished_cnt);
     bool Execute(CcShard &ccs) override;
 
+    /**
+     * @brief Checks one key lock for the probed request.
+     * @param lock The key lock the request waited for.
+     * @param txn The request's transaction.
+     * @param requested The lock the request asked for.
+     * @return BlockQueue if the request is still in the lock's queue, Granted
+     * if the transaction holds the requested lock (a write lock also covers a
+     * read), Finished otherwise.
+     */
+    static AckStatus ProbeLock(NonBlockingLock &lock,
+                               TxNumber txn,
+                               LockType requested);
+
+    /**
+     * @brief Combines the cores' findings into the probe's answer.
+     * @param term_changed Whether a core found the node group's term changed.
+     * @param all_finished Whether no core found the request still waiting.
+     * @param all_granted Whether every core found the transaction holding the
+     * lock.
+     * @return ErrorTerm if the term changed, else BlockQueue if a core found
+     * the request waiting, else Granted if every core found the lock held,
+     * else Finished.
+     */
+    static AckStatus ProbeAnswer(bool term_changed,
+                                 bool all_finished,
+                                 bool all_granted);
+
 private:
     CcMessage output_msg_;
     std::unique_ptr<CcMessage> input_msg_;
@@ -985,6 +1034,10 @@ private:
     size_t unfinish_core_cnt_{0};
     bool term_changed_{false};
     bool all_finished_{true};
+    /// Whether every core found the transaction holding the lock.
+    bool all_granted_{true};
+    /// Largest last validation ts of the held locks.
+    uint64_t vali_ts_{0};
     CcStreamSender *hd_{nullptr};
 };
 

@@ -292,10 +292,30 @@ bool FetchTableRangesCc::Execute(CcShard &ccs)
             // time, the creating catalog will be cleaned by ClearCcNodeGroup,
             // and the running cc_requests will check term invalid.
 
+            // Hand each waiting size request its range's size before the
+            // ranges' keys move into the range map. A request whose range did
+            // not load gets none, and fails when it runs.
+            for (CcRequestBase *req = size_requesters_.Front(); req != nullptr;
+                 req = CcRequestList::NextOf(req))
+            {
+                auto *size_req = static_cast<FetchTableRangeSizeCc *>(req);
+                for (const InitRangeEntry &range : ranges_vec_)
+                {
+                    if (range.partition_id_ == size_req->partition_id_)
+                    {
+                        size_req->SetSizeFromRanges(range.range_size_);
+                        break;
+                    }
+                }
+            }
             ccs.InitTableRanges(table_name_, ranges_vec_, cc_ng_id_);
             for (CcRequestBase *req : requesters_)
             {
                 ccs.Enqueue(ccs.core_id_, req);
+            }
+            while (!size_requesters_.Empty())
+            {
+                ccs.Enqueue(ccs.core_id_, size_requesters_.PopFront());
             }
         }
         else
@@ -304,6 +324,11 @@ bool FetchTableRangesCc::Execute(CcShard &ccs)
             {
                 req->AbortCcRequest(CcErrorCode::NG_TERM_CHANGED);
             }
+            while (!size_requesters_.Empty())
+            {
+                size_requesters_.PopFront()->AbortCcRequest(
+                    CcErrorCode::NG_TERM_CHANGED);
+            }
         }
     }
     else
@@ -311,6 +336,11 @@ bool FetchTableRangesCc::Execute(CcShard &ccs)
         for (CcRequestBase *req : requesters_)
         {
             req->AbortCcRequest(CcErrorCode::DATA_STORE_ERR);
+        }
+        while (!size_requesters_.Empty())
+        {
+            size_requesters_.PopFront()->AbortCcRequest(
+                CcErrorCode::DATA_STORE_ERR);
         }
     }
 
@@ -331,6 +361,11 @@ void FetchTableRangesCc::AppendTableRange(int32_t kv_part_id,
                                           InitRangeEntry &&range)
 {
     partition_ranges_vec_.at(kv_part_id).push_back(std::move(range));
+}
+
+void FetchTableRangesCc::AddSizeRequester(FetchTableRangeSizeCc *requester)
+{
+    size_requesters_.PushBack(requester);
 }
 
 bool FetchTableRangesCc::EmptyRanges() const
@@ -2098,19 +2133,19 @@ bool ShardCleanCc::Execute(CcShard &ccs)
 
 void FetchTableRangeSizeCc::Reset(const TableName &table_name,
                                   int32_t partition_id,
-                                  const TxKey &start_key,
                                   CcShard *ccs,
                                   NodeGroupId ng_id,
                                   int64_t ng_term)
 {
     table_name_ = &table_name;
     partition_id_ = partition_id;
-    start_key_ = start_key.GetShallowCopy();
+    start_key_ = TxKey();
     node_group_id_ = ng_id;
     node_group_term_ = ng_term;
     ccs_ = ccs;
     error_code_ = 0;
     store_range_size_ = 0;
+    stage_ = Stage::FindRange;
 }
 
 bool FetchTableRangeSizeCc::ValidTermCheck()
@@ -2124,6 +2159,51 @@ bool FetchTableRangeSizeCc::Execute(CcShard &ccs)
     if (!ValidTermCheck())
     {
         error_code_ = static_cast<uint32_t>(CcErrorCode::NG_TERM_CHANGED);
+    }
+
+    if (error_code_ == 0)
+    {
+        switch (stage_)
+        {
+        case Stage::FindRange:
+        {
+            const TableName range_table_name(table_name_->StringView(),
+                                             TableType::RangePartition,
+                                             table_name_->Engine());
+            const TableRangeEntry *range_entry = ccs.GetTableRangeEntry(
+                range_table_name, node_group_id_, partition_id_);
+            if (range_entry == nullptr)
+            {
+                // This node does not have the range yet. Load the table's
+                // ranges, which carry the range's size.
+                LOG(INFO) << "Range " << partition_id_ << " of table "
+                          << table_name_->StringView()
+                          << " is not installed on ng#" << node_group_id_
+                          << " yet; loading the table's ranges, which carry "
+                             "its size";
+                stage_ = Stage::LoadRanges;
+                ccs.FetchTableRangesForSize(
+                    range_table_name, this, node_group_id_, node_group_term_);
+                return false;
+            }
+            TxKey start_key = range_entry->GetRangeInfo()->StartTxKey();
+            start_key_ = start_key.GetShallowCopy();
+            stage_ = Stage::ReadSize;
+            ccs.local_shards_.store_hd_->FetchTableRangeSize(this);
+            return false;
+        }
+        case Stage::LoadRanges:
+            // The table's ranges loaded without this range: the data store
+            // does not have it either. A later write loads the size again.
+            error_code_ = static_cast<uint32_t>(CcErrorCode::GET_RANGE_ID_ERR);
+            break;
+        case Stage::ReadSize:
+            // SetFinish() moves the request on before it runs again.
+            assert(false);
+            break;
+        case Stage::ApplySize:
+            break;
+        }
     }
 
     bool succ = (error_code_ == 0);
@@ -2150,10 +2230,25 @@ bool FetchTableRangeSizeCc::Execute(CcShard &ccs)
     return true;
 }
 
+void FetchTableRangeSizeCc::AbortCcRequest(CcErrorCode err_code)
+{
+    // Execute() resets the range size to unset and frees the request.
+    error_code_ = static_cast<uint32_t>(err_code);
+    ccs_->Enqueue(this);
+}
+
 void FetchTableRangeSizeCc::SetFinish(uint32_t error)
 {
     error_code_ = error;
+    stage_ = Stage::ApplySize;
     ccs_->Enqueue(this);
+}
+
+void FetchTableRangeSizeCc::SetSizeFromRanges(int32_t range_size)
+{
+    // The range load re-enqueues the request.
+    store_range_size_ = range_size;
+    stage_ = Stage::ApplySize;
 }
 
 }  // namespace txservice

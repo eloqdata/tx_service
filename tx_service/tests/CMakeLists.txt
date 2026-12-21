@@ -74,6 +74,7 @@ set(CATCH_MAIN_TESTS
     CheckpointFlush-Test
     FetchRecordCc-Test
     RangeSplitCheckpoint-Test
+    RangeSplitWrite-Test
     RealDataStore-Test
     NonBlockingLock-Test
     AcquireAllError-Test

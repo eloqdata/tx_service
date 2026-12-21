@@ -48,7 +48,12 @@ enum class AckStatus : unsigned char
     Unknown = 0,  // Not set ack status;
     BlockQueue,   // The cc request is in block queue
     Finished,     // THe cc request has been executed.
-    ErrorTerm     // cc node group term has changed
+    ErrorTerm,    // cc node group term has changed
+    /**
+     * The transaction holds the locks the request asked for. A probe checks
+     * only the locks the request was waiting for.
+     */
+    Granted
 };
 
 enum class ResultTemplateType
@@ -112,11 +117,17 @@ struct AcquireAllResult
         node_term_ = -1;
         local_cce_addr_ = {};
         blocked_remote_cce_addr_.clear();
+        ack_err_ = CcErrorCode::NO_ERROR;
         remote_ack_cnt_ = nullptr;
     }
 
     uint64_t last_vali_ts_{1};
     uint64_t commit_ts_{1};
+    /**
+     * Term of the node group that processes the request, or -1 if not known
+     * yet. For a remote request, it is set by the first message from the
+     * remote node.
+     */
     int64_t node_term_{-1};
     /**
      * @brief The address of the cc entry that co-locates with the sending tx in
@@ -127,6 +138,15 @@ struct AcquireAllResult
     CcEntryAddr local_cce_addr_;
 
     std::vector<CcEntryAddr> blocked_remote_cce_addr_;
+    /**
+     * The error reported by the request's acknowledgement, or NO_ERROR. The
+     * request failed on one core and still waits on others.
+     */
+    CcErrorCode ack_err_{CcErrorCode::NO_ERROR};
+    /**
+     * The operation's count of remote requests not yet acknowledged. Null for
+     * a local request.
+     */
     std::atomic<int32_t> *remote_ack_cnt_{nullptr};
 };
 

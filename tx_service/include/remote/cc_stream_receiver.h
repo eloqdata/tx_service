@@ -39,7 +39,10 @@ namespace txservice
 {
 class LocalCcShards;
 class CcHandlerResultBase;
+template <typename T>
+class CcHandlerResult;
 struct AcquireKeyResult;
+struct AcquireAllResult;
 enum class AckStatus : unsigned char;
 
 namespace remote
@@ -55,6 +58,40 @@ namespace remote
 void ApplyAcquireBlockCheckStatus(AcquireKeyResult &slot,
                                   CcHandlerResultBase &hd_res,
                                   AckStatus status);
+
+/**
+ * @brief Applies a remote node's acknowledgement of, or response to, an
+ * acquire-all. Declared here so that tests can call it.
+ *
+ * An acknowledgement lists the cores where the request is waiting. If it
+ * carries an error, the error is kept in AcquireAllResult::ack_err_ and the
+ * request is not finished: it finishes when the response, or a probe, reports
+ * that the waiting cores are done.
+ *
+ * @param hd_res The acquire-all's result.
+ * @param resp The node's message.
+ */
+void ApplyAcquireAllResponse(CcHandlerResult<AcquireAllResult> &hd_res,
+                             const AcquireAllResponse &resp);
+
+/**
+ * @brief Applies the reply to a blocked-request probe to a remote read's
+ * result. Declared here so that tests can call it.
+ * @param hd_res The read's result.
+ * @param status The remote node's answer.
+ */
+void ApplyReadBlockCheckStatus(CcHandlerResultBase &hd_res, AckStatus status);
+
+/**
+ * @brief Applies the reply to a blocked-request probe to a remote
+ * acquire-all's result. Declared here so that tests can call it.
+ * @param hd_res The acquire-all's result.
+ * @param status The remote node's answer.
+ * @param vali_ts The probed cores' validation ts, for a Granted answer.
+ */
+void ApplyAcquireAllBlockCheckStatus(CcHandlerResult<AcquireAllResult> &hd_res,
+                                     AckStatus status,
+                                     uint64_t vali_ts);
 
 class CcStreamReceiver : public brpc::StreamInputHandler, public CcStreamService
 {
