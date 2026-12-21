@@ -71,7 +71,7 @@ public:
 
     LogAgent(const LogAgent &rhs) = delete;
 
-    LogAgent() : log_group_cnt_(0)
+    LogAgent()
     {
         check_leader_thd_ = std::thread([this] { CheckLeaderRun(); });
     }
@@ -84,12 +84,21 @@ public:
             check_leader_cv_.notify_one();
         }
         check_leader_thd_.join();
-        // No thread uses the agent any more, so no reader holds the map.
+        // No thread uses the agent any more, so no reader holds the map or
+        // the config.
         delete bundler_map_.load(std::memory_order_acquire);
+        delete config_.load(std::memory_order_acquire);
     }
 
     /**
-     * @brief initialize channel map and stub map.
+     * @brief Publishes the first config: the log groups of the layout over
+     * the given log nodes, the routing rule, and a channel to each node; and
+     * gives each log group a bundler.
+     * @param ips The log nodes' host names or IP addresses, by node id.
+     * @param ports The log nodes' ports, by node id.
+     * @param start_log_group_id The first log group's id; the others count
+     * up from it.
+     * @param log_group_replica_num The replicas per log group.
      */
     void Init(std::vector<std::string> &ips,
               std::vector<uint16_t> &ports,
@@ -119,7 +128,9 @@ public:
      * @param request The record; a bundled record is serialized before this
      * returns.
      * @param[out] response The log group's answer.
-     * @param done Run once the outcome is known.
+     * @param done Run once the outcome is known. When the group has no
+     * channel, the controller reports the failure and done runs before this
+     * returns.
      */
     void WriteLog(uint32_t log_group_id,
                   brpc::Controller *controller,
@@ -127,6 +138,17 @@ public:
                   LogResponse *response,
                   ::google::protobuf::Closure *done);
 
+    /**
+     * @brief Asks the group's cached leader whether a cluster scale
+     * transaction's data migration has finished, asynchronously.
+     * @param log_group_id The log group.
+     * @param controller The call's controller; reports an RPC failure.
+     * @param request The request.
+     * @param[out] response The log group's answer.
+     * @param done Run once the outcome is known. When the group has no
+     * channel, the controller reports the failure and done runs before this
+     * returns.
+     */
     void CheckMigrationIsFinished(
         uint32_t log_group_id,
         brpc::Controller *controller,
@@ -246,18 +268,15 @@ public:
      * Typically the number of log nodes = LogGroupCount() *
      * LogGroupReplicaNum()
      */
-    uint32_t LogGroupCount()
-    {
-        std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
-        return log_group_cnt_;
-    }
+    uint32_t LogGroupCount();
 
-    uint32_t LogGroupId(uint32_t log_group_idx)
-    {
-        std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
-        assert(log_group_idx < log_group_ids_.size());
-        return log_group_ids_[log_group_idx];
-    }
+    /**
+     * @brief The id of a log group, by its index in the order the hash rule
+     * of LogGroupIdOfTx() uses.
+     * @param log_group_idx The index, below LogGroupCount().
+     * @return The log group id.
+     */
+    uint32_t LogGroupId(uint32_t log_group_idx);
 
     /**
      * @brief The log group a transaction writes its log to.
@@ -292,29 +311,25 @@ public:
      * @brief The number of log group replica. Default value is 3, which is
      * defined in log_server.h.
      */
-    uint32_t LogGroupReplicaNum()
-    {
-        std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
-        // TODO(liunyl): For now only accommodate the case for 1 log group.
-        // We need to pass in the exact log group configuration in the future.
-        return log_group_replica_num_;
-    }
+    uint32_t LogGroupReplicaNum();
 
     /**
-     * @brief Get the leader node id of the log group.(This is only for test
-     * now)
-     *
-     * @param log_group_id
-     * @return the leader node id of the log group.
+     * @brief The node id of a log group's cached leader (for tests).
+     * @param log_group_id The log group, which must exist.
+     * @return The node id.
      */
-    uint32_t TEST_LogGroupLeaderNode(uint32_t log_group_id)
-    {
-        const std::atomic<uint32_t> &leader_node_id =
-            lg_leader_cache_[log_group_id];
-        return leader_node_id.load(std::memory_order_acquire);
-    }
+    uint32_t TEST_LogGroupLeaderNode(uint32_t log_group_id);
 
-    std::shared_ptr<brpc::Channel> GetChannel(uint32_t log_group_id);
+    /**
+     * @brief The channel to a log group's cached leader.
+     * @param log_group_id The log group.
+     * @param[out] leader_id If not null, set to the leader's node id; left as
+     * is when there is no channel.
+     * @return The channel, or null if the agent has no such group or no
+     * channel to its leader.
+     */
+    std::shared_ptr<brpc::Channel> GetChannel(uint32_t log_group_id,
+                                              uint32_t *leader_id = nullptr);
 
     void UpdateLeaderCache(uint32_t lg_id, uint32_t node_id);
 
@@ -353,6 +368,13 @@ public:
      * no bundler for the log group.
      */
     std::weak_ptr<const void> TEST_BundlerRef(uint32_t log_group_id);
+
+    /**
+     * @brief Publishes a config in which a log node has no channel, as if
+     * creating it had failed (for tests).
+     * @param node_id The log node, which must exist.
+     */
+    void TEST_DropChannel(uint32_t node_id);
 
 private:
     /**
@@ -584,39 +606,109 @@ private:
      */
     std::atomic<const BundlerMap *> bundler_map_{nullptr};
 
-    std::shared_mutex config_map_mutex_;
-    std::unordered_map<uint32_t, std::pair<std::string, uint16_t>> log_nodes_;
-
-    uint32_t log_group_cnt_;
-    uint32_t log_group_replica_num_;
-    std::vector<uint32_t> log_group_ids_;
-    /** Lowest log group id: log group 0, and node group 0's group. */
-    uint32_t first_log_group_id_{0};
     /**
-     * --txlog_route_by_node_group as Init() read it: whether an unpinned
-     * transaction logs to the group whose id is its node group, modulo the
-     * group count, rather than to the group at tx_number % group count.
+     * @brief The agent's view of the log service: the log groups, the routing
+     * rule, the log nodes and the channels to them.
+     *
+     * Never modified once published in config_, except for each group's
+     * leader: a hint that RefreshLeader and UpdateLeaderCache store without
+     * publishing a new config.
      */
-    bool route_by_node_group_{false};
+    struct LogAgentConfig
+    {
+        /** One log group. */
+        struct Group
+        {
+            Group() = default;
+
+            /**
+             * @brief Copies a group into a new config, with its leader as
+             * last stored.
+             * @param rhs The group in the config being replaced.
+             */
+            Group(const Group &rhs)
+                : nodes_(rhs.nodes_),
+                  leader_(rhs.leader_.load(std::memory_order_acquire))
+            {
+            }
+
+            std::vector<uint32_t> nodes_;  ///< The group's node ids.
+            /** The node id of the group's leader as last seen. */
+            mutable std::atomic<uint32_t> leader_{0};
+        };
+
+        /** One log node. */
+        struct Node
+        {
+            std::string host_;  ///< Host name or IP address.
+            uint16_t port_{0};  ///< Log service port.
+            /** Channel to the node; null if it could not be initialized. */
+            std::shared_ptr<brpc::Channel> channel_;
+        };
+
+        /**
+         * @brief The node group rule: the log group of a node group's
+         * unpinned transactions under --txlog_route_by_node_group.
+         * @param cc_ng_id The coordinator's node group.
+         * @return The log group id.
+         */
+        uint32_t NodeGroupRuleLogGroupId(uint32_t cc_ng_id) const;
+
+        /**
+         * --txlog_route_by_node_group as Init() read it: whether an unpinned
+         * transaction logs to the group whose id is its node group, modulo
+         * the group count, rather than to the group at tx_number % group
+         * count.
+         */
+        bool route_by_node_group_{false};
+        /**
+         * The first log group's id, as given to Init(); the others count up
+         * from it. Tx nodes always pass 0.
+         */
+        uint32_t first_log_group_id_{0};
+        uint32_t replica_num_{0};  ///< Replicas per log group.
+        /** The log group ids, in the order the hash rule indexes them. */
+        std::vector<uint32_t> group_ids_;
+        std::unordered_map<uint32_t, Group> groups_;  ///< By log group id.
+        std::unordered_map<uint32_t, Node> nodes_;    ///< By log node id.
+    };
 
     /**
-     * @brief The node group rule: the log group of a node group's unpinned
-     * transactions under --txlog_route_by_node_group.
-     * @note The caller holds config_map_mutex_.
-     * @param cc_ng_id The coordinator's node group.
-     * @return The log group id.
+     * @brief Publishes a config and retires the one it replaces
+     * (RcuRetire), without waiting for readers. The caller holds
+     * config_mutex_.
+     * @param fresh The new config.
      */
-    uint32_t NodeGroupRuleLogGroupId(uint32_t cc_ng_id) const;
+    void ReplaceConfigLocked(std::unique_ptr<const LogAgentConfig> fresh);
 
-    std::unordered_map<uint32_t, LogUtil::RaftGroupConfig>
-        log_group_config_map_;
+    /**
+     * @brief The log group ids, copied out of the config for a caller that
+     * sends each group an RPC, which a read section does not allow.
+     * @return The ids, in the order of LogGroupId(); empty before Init.
+     */
+    std::vector<uint32_t> LogGroupIds();
 
-    std::unordered_map<uint32_t, std::shared_ptr<brpc::Channel>>
-        log_channel_map_;
+    /**
+     * @brief Creates a channel to a log node.
+     * @param host Host name or IP address.
+     * @param port Log service port.
+     * @return The channel, or null if it could not be initialized.
+     */
+    static std::shared_ptr<brpc::Channel> NewChannel(const std::string &host,
+                                                     uint16_t port);
 
-    // leader cache of log group: map key is log_group_id, map value is the
-    // node_id.
-    std::unordered_map<uint32_t, std::atomic<uint32_t>> lg_leader_cache_;
+    /** Serializes the writers of config_. */
+    std::mutex config_mutex_;
+    /**
+     * The config, protected by RCU (rcu_domain.h) as bundler_map_ is: read on
+     * every transaction and log RPC, and replaced only when a log group's
+     * members change or a node gets a channel it lacked. A reader loads it
+     * inside a read section of RcuDefaultDomain() and uses it inside that
+     * section only; a channel it keeps beyond the section it copies out as a
+     * shared_ptr. A writer, holding config_mutex_, stores a modified copy and
+     * retires the old config. Null before Init.
+     */
+    std::atomic<const LogAgentConfig *> config_{nullptr};
 
     // The background thread that periodically check the new log group leader.
     std::thread check_leader_thd_;

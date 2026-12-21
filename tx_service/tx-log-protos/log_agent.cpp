@@ -37,6 +37,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
 #include "log.pb.h"
@@ -160,171 +161,231 @@ namespace txlog
 {
 static const uint32_t RefreshThreshold = 5;
 
+std::shared_ptr<brpc::Channel> LogAgent::NewChannel(const std::string &host,
+                                                    uint16_t port)
+{
+    auto channel = std::make_shared<brpc::Channel>();
+    brpc::ChannelOptions options;
+    // brpc's default of 500 ms is too short, because a slow disk can delay a
+    // log write for longer. After a timeout the transaction does not know
+    // whether its log was written, so it has to send the log again.
+    options.timeout_ms = 10000;
+    options.max_retry = 3;
+    butil::ip_t ip_t;
+    int rc = 0;
+    if (0 != butil::str2ip(host.c_str(), &ip_t))
+    {
+        // A host name: resolve it through braft's naming service.
+        std::string naming_service_url;
+        braft::HostNameAddr hostname_addr(host, port);
+        braft::HostNameAddr2NSUrl(hostname_addr, naming_service_url);
+        rc = channel->Init(
+            naming_service_url.c_str(), braft::LOAD_BALANCER_NAME, &options);
+    }
+    else
+    {
+        rc = channel->Init(host.c_str(), static_cast<int>(port), &options);
+    }
+    if (rc != 0)
+    {
+        LOG(ERROR) << "Fail to init channel to " << host << ":" << port;
+        return nullptr;
+    }
+    return channel;
+}
+
 /**
- * @brief Initialize all the log service stub and store them in log_stub_map_.
- * For each log request, we use the current cached log_group_leader to search
- * the stub directly.
- *
- * Note that stub CallMethods are thread safe, which can be shared by
- * Txprocessors and replay/recover threads.
- *
+ * Builds the first config: the log groups of the layout, the routing rule
+ * and one channel per log node, which every log group of the node uses.
+ * brpc channels are thread safe, so TxProcessors and replay and recovery
+ * threads share them.
  */
 void LogAgent::Init(std::vector<std::string> &ip_list,
                     std::vector<uint16_t> &port_list,
                     const uint32_t start_log_group_id,
                     const uint32_t log_group_replica_num)
 {
+    auto fresh = std::make_unique<LogAgentConfig>();
+    fresh->route_by_node_group_ = FLAGS_txlog_route_by_node_group;
+    fresh->first_log_group_id_ = start_log_group_id;
+    fresh->replica_num_ = log_group_replica_num;
     for (uint32_t i = 0; i < ip_list.size(); ++i)
     {
-        log_nodes_.try_emplace(i, ip_list[i], port_list[i]);
+        LogAgentConfig::Node &node = fresh->nodes_.try_emplace(i).first->second;
+        node.host_ = ip_list[i];
+        node.port_ = port_list[i];
     }
+
     std::pair<std::unordered_map<uint32_t, LogUtil::RaftGroupConfig>, uint32_t>
         log_raft_group_config = LogUtil::GenerateLogRaftGroupConfig(
             ip_list, port_list, start_log_group_id, log_group_replica_num);
 
     LogUtil::DumpLogRaftGroupConfig(log_raft_group_config);
 
-    log_group_cnt_ = log_raft_group_config.first.size();
-    log_group_replica_num_ = log_group_replica_num;
-
-    std::vector<uint32_t> bundled_group_ids;
-    bundled_group_ids.reserve(log_raft_group_config.first.size());
-    for (const auto &group : log_raft_group_config.first)
-    {
-        bundled_group_ids.push_back(group.first);
-    }
-    AddBundlers(bundled_group_ids);
-
-    const bool route_by_node_group = FLAGS_txlog_route_by_node_group;
-    {
-        std::unique_lock<std::shared_mutex> lock(config_map_mutex_);
-        route_by_node_group_ = route_by_node_group;
-        first_log_group_id_ = start_log_group_id;
-    }
-    LOG(INFO) << "Log agent: " << log_group_cnt_
-              << " log groups; a transaction logs to log group "
-              << (route_by_node_group ? "(its node group % count)"
-                                      : "(its number % count)");
-
+    // The hash rule indexes the groups in this map's iteration order, which
+    // every process must therefore share; it is the order the agent has
+    // always used.
     for (auto &[log_group_id, raft_group_config] : log_raft_group_config.first)
     {
-        std::string log_group_name = raft_group_config.group_name_;
-        std::string log_group_conf = raft_group_config.group_conf_;
-        log_group_config_map_.try_emplace(log_group_id, raft_group_config);
-        if (braft::rtb::update_configuration(log_group_name, log_group_conf) !=
+        if (braft::rtb::update_configuration(raft_group_config.group_name_,
+                                             raft_group_config.group_conf_) !=
             0)
         {
             LOG(ERROR) << "Fail to register in the routing table the log group "
-                       << log_group_conf;
+                       << raft_group_config.group_conf_;
         }
 
-        log_group_ids_.push_back(log_group_id);
-        lg_leader_cache_.try_emplace(log_group_id, 0);
-        std::vector<uint32_t> group_nodes = raft_group_config.group_nodes_;
-        for (uint32_t node_id : group_nodes)
+        fresh->group_ids_.push_back(log_group_id);
+        fresh->groups_.try_emplace(log_group_id).first->second.nodes_ =
+            raft_group_config.group_nodes_;
+        for (uint32_t node_id : raft_group_config.group_nodes_)
         {
-            auto it = log_channel_map_.find(node_id);
-            if (it != log_channel_map_.end())
+            LogAgentConfig::Node &node = fresh->nodes_.at(node_id);
+            if (node.channel_ == nullptr)
             {
-                continue;
-            }
-
-            // initialize the channel and stub map.
-            auto channel_it = log_channel_map_.try_emplace(
-                node_id, std::make_shared<brpc::Channel>());
-            brpc::Channel &channel = *channel_it.first->second;
-
-            brpc::ChannelOptions options;
-            // The original timeout is 500ms, which is too short to finish the
-            // raft log request. Increase it to 10 seconds.
-            options.timeout_ms = 10000;
-            options.max_retry = 3;
-            butil::ip_t ip_t;
-            if (0 != butil::str2ip(log_nodes_[node_id].first.c_str(), &ip_t))
-            {
-                // for case `ips_[node_id]` is hostname format.
-                std::string naming_service_url;
-                braft::HostNameAddr hostname_addr(log_nodes_[node_id].first,
-                                                  log_nodes_[node_id].second);
-                braft::HostNameAddr2NSUrl(hostname_addr, naming_service_url);
-                if (channel.Init(naming_service_url.c_str(),
-                                 braft::LOAD_BALANCER_NAME,
-                                 &options) != 0)
-                {
-                    LOG(ERROR) << "Fail to init channel to "
-                               << log_nodes_[node_id].first.c_str() << ":"
-                               << log_nodes_[node_id]
-                                      .second;  // convert to log service port
-                    return;
-                }
-            }
-            else
-            {
-                if (channel.Init(
-                        log_nodes_[node_id].first.c_str(),
-                        static_cast<int>(
-                            log_nodes_[node_id]
-                                .second),  // convert to log service port
-                        &options) != 0)
-                {
-                    LOG(ERROR) << "Fail to init channel to "
-                               << log_nodes_[node_id].first.c_str() << ":"
-                               << log_nodes_[node_id]
-                                      .second;  // convert to log service port
-                    return;
-                }
+                node.channel_ = NewChannel(node.host_, node.port_);
             }
         }
     }
+
+    const size_t group_cnt = fresh->group_ids_.size();
+    const bool route_by_node_group = fresh->route_by_node_group_;
+    AddBundlers(fresh->group_ids_);
+    {
+        std::lock_guard<std::mutex> lk(config_mutex_);
+        ReplaceConfigLocked(std::move(fresh));
+    }
+    LOG(INFO) << "Log agent: " << group_cnt
+              << " log groups; a transaction logs to log group "
+              << (route_by_node_group ? "(its node group % count)"
+                                      : "(its number % count)");
+}
+
+void LogAgent::ReplaceConfigLocked(std::unique_ptr<const LogAgentConfig> fresh)
+{
+    const LogAgentConfig *replaced =
+        config_.exchange(fresh.release(), std::memory_order_acq_rel);
+    if (replaced != nullptr)
+    {
+        // Deleted once every read section that may have loaded it has ended;
+        // its channels go with it unless a caller still holds them.
+        txservice::RcuRetire(replaced);
+    }
+}
+
+uint32_t LogAgent::LogGroupCount()
+{
+    std::lock_guard<txservice::RcuDomain> read_section(
+        txservice::RcuDefaultDomain());
+    const LogAgentConfig *config = config_.load(std::memory_order_acquire);
+    return config == nullptr ? 0 : config->group_ids_.size();
+}
+
+uint32_t LogAgent::LogGroupId(uint32_t log_group_idx)
+{
+    std::lock_guard<txservice::RcuDomain> read_section(
+        txservice::RcuDefaultDomain());
+    const LogAgentConfig *config = config_.load(std::memory_order_acquire);
+    assert(config != nullptr && log_group_idx < config->group_ids_.size());
+    return config->group_ids_[log_group_idx];
+}
+
+std::vector<uint32_t> LogAgent::LogGroupIds()
+{
+    std::lock_guard<txservice::RcuDomain> read_section(
+        txservice::RcuDefaultDomain());
+    const LogAgentConfig *config = config_.load(std::memory_order_acquire);
+    return config == nullptr ? std::vector<uint32_t>{} : config->group_ids_;
+}
+
+uint32_t LogAgent::LogGroupReplicaNum()
+{
+    std::lock_guard<txservice::RcuDomain> read_section(
+        txservice::RcuDefaultDomain());
+    const LogAgentConfig *config = config_.load(std::memory_order_acquire);
+    return config == nullptr ? 0 : config->replica_num_;
+}
+
+uint32_t LogAgent::TEST_LogGroupLeaderNode(uint32_t log_group_id)
+{
+    std::lock_guard<txservice::RcuDomain> read_section(
+        txservice::RcuDefaultDomain());
+    const LogAgentConfig *config = config_.load(std::memory_order_acquire);
+    assert(config != nullptr);
+    return config->groups_.at(log_group_id)
+        .leader_.load(std::memory_order_acquire);
 }
 
 uint32_t LogAgent::LogGroupIdOfTx(uint64_t tx_number)
 {
-    std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
-    assert(log_group_cnt_ > 0 && log_group_cnt_ <= log_group_ids_.size());
+    std::lock_guard<txservice::RcuDomain> read_section(
+        txservice::RcuDefaultDomain());
+    const LogAgentConfig *config = config_.load(std::memory_order_acquire);
+    assert(config != nullptr && !config->group_ids_.empty());
     if (txservice::TxNumberPinnedToLogGroup0(tx_number))
     {
-        return first_log_group_id_;
+        return config->first_log_group_id_;
     }
-    if (route_by_node_group_)
+    if (config->route_by_node_group_)
     {
-        return NodeGroupRuleLogGroupId(txservice::TxNumberNodeGroup(tx_number));
+        return config->NodeGroupRuleLogGroupId(
+            txservice::TxNumberNodeGroup(tx_number));
     }
-    return log_group_ids_[tx_number % log_group_cnt_];
+    return config->group_ids_[tx_number % config->group_ids_.size()];
 }
 
 std::optional<uint32_t> LogAgent::LogGroupIdOfNodeGroup(uint32_t cc_ng_id)
 {
-    std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
-    if (!route_by_node_group_)
+    std::lock_guard<txservice::RcuDomain> read_section(
+        txservice::RcuDefaultDomain());
+    const LogAgentConfig *config = config_.load(std::memory_order_acquire);
+    if (config == nullptr || !config->route_by_node_group_)
     {
         return std::nullopt;
     }
-    return NodeGroupRuleLogGroupId(cc_ng_id);
+    return config->NodeGroupRuleLogGroupId(cc_ng_id);
 }
 
-uint32_t LogAgent::NodeGroupRuleLogGroupId(uint32_t cc_ng_id) const
+uint32_t LogAgent::LogAgentConfig::NodeGroupRuleLogGroupId(
+    uint32_t cc_ng_id) const
 {
-    assert(log_group_cnt_ > 0);
+    assert(!group_ids_.empty());
     // The node group id is the log group id, modulo the group count: a node
     // group added at runtime, as log groups cannot be, shares an existing
     // group. Group ids run from first_log_group_id_.
-    return first_log_group_id_ + cc_ng_id % log_group_cnt_;
+    return first_log_group_id_ + cc_ng_id % group_ids_.size();
 }
 
-std::shared_ptr<brpc::Channel> LogAgent::GetChannel(uint32_t log_group_id)
+std::shared_ptr<brpc::Channel> LogAgent::GetChannel(uint32_t log_group_id,
+                                                    uint32_t *leader_id)
 {
-    std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
-    uint32_t node_id =
-        lg_leader_cache_.at(log_group_id).load(std::memory_order_acquire);
-
-    auto log_channel_it = log_channel_map_.find(node_id);
-    if (log_channel_it == log_channel_map_.end())
+    std::lock_guard<txservice::RcuDomain> read_section(
+        txservice::RcuDefaultDomain());
+    const LogAgentConfig *config = config_.load(std::memory_order_acquire);
+    if (config == nullptr)
     {
         return nullptr;
     }
-    return log_channel_it->second;
+    auto group_it = config->groups_.find(log_group_id);
+    if (group_it == config->groups_.end())
+    {
+        return nullptr;
+    }
+    const uint32_t node_id =
+        group_it->second.leader_.load(std::memory_order_acquire);
+    auto node_it = config->nodes_.find(node_id);
+    if (node_it == config->nodes_.end() || node_it->second.channel_ == nullptr)
+    {
+        return nullptr;
+    }
+    if (leader_id != nullptr)
+    {
+        *leader_id = node_id;
+    }
+    // A copy: the caller sends RPCs on it after the read section.
+    return node_it->second.channel_;
 }
+
 /**
  * @brief Refresh log leader by asking braft service. Note that
  * braft::rtb::refresh_leader is a blocking call, don't use it in TxProcessor
@@ -367,78 +428,60 @@ int LogAgent::RefreshLeader(uint32_t log_group_id, int timeout_ms)
     assert(comma_pos != std::string::npos);
     std::string leader_ip_str = leader_ip_port.substr(0, comma_pos);
     uint16_t leader_port = std::stoi(leader_ip_port.substr(comma_pos + 1));
-    std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
+
+    // Points the group's cached leader at the leader if the group lists the
+    // leader's address, and returns the leader's channel then.
+    auto cache_leader = [this, log_group_id, &leader_ip_str, leader_port](
+                            bool *found) -> std::shared_ptr<brpc::Channel>
+    {
+        std::lock_guard<txservice::RcuDomain> read_section(
+            txservice::RcuDefaultDomain());
+        const LogAgentConfig *config = config_.load(std::memory_order_acquire);
+        if (config == nullptr)
+        {
+            return nullptr;
+        }
+        auto group_it = config->groups_.find(log_group_id);
+        if (group_it == config->groups_.end())
+        {
+            return nullptr;
+        }
+        const LogAgentConfig::Group &group = group_it->second;
+        for (uint32_t node_id : group.nodes_)
+        {
+            const LogAgentConfig::Node &node = config->nodes_.at(node_id);
+            if (node.host_ == leader_ip_str && node.port_ == leader_port)
+            {
+                const uint32_t old_node_id =
+                    group.leader_.load(std::memory_order_acquire);
+                if (old_node_id != node_id)
+                {
+                    LOG(INFO) << "Refresh log group:" << log_group_id
+                              << " leader from node_id: " << old_node_id
+                              << " to node_id: " << node_id;
+                }
+                group.leader_.store(node_id, std::memory_order_release);
+                *found = true;
+                return node.channel_;
+            }
+        }
+        return nullptr;
+    };
+
     bool found = false;
-    brpc::Channel *channel = nullptr;
-    std::unique_ptr<brpc::Channel> channel_uptr;
-
-    for (size_t idx = 0;
-         idx < log_group_config_map_.at(log_group_id).group_nodes_.size();
-         ++idx)
+    std::shared_ptr<brpc::Channel> channel = cache_leader(&found);
+    if (channel == nullptr)
     {
-        uint32_t node_id =
-            log_group_config_map_.at(log_group_id).group_nodes_[idx];
-        if (log_nodes_.at(node_id).first == leader_ip_str &&
-            log_nodes_.at(node_id).second == leader_port)
+        // The group's config does not list the leader yet: ask the leader
+        // for it on a channel of its own.
+        channel = NewChannel(leader_ip_str, leader_port);
+        if (channel == nullptr)
         {
-            uint32_t old_node_id = lg_leader_cache_.at(log_group_id)
-                                       .load(std::memory_order_acquire);
-
-            if (old_node_id != node_id)
-            {
-                LOG(INFO) << "Refresh log group:" << log_group_id
-                          << " leader from node_id: " << old_node_id
-                          << " to node_id: " << node_id;
-            }
-            lg_leader_cache_.at(log_group_id)
-                .store(node_id, std::memory_order_release);
-            found = true;
-            channel = log_channel_map_.at(node_id).get();
-            break;
+            return -1;
         }
     }
 
-    lock.unlock();
-
-    if (!found)
-    {
-        channel_uptr = std::make_unique<brpc::Channel>();
-        brpc::ChannelOptions options;
-        // The original timeout is 500ms, which is too short to finish the
-        // raft log request. Increase it to 10 seconds.
-        options.timeout_ms = 10000;
-        options.max_retry = 3;
-        if (leader.type_ != braft::PeerId::Type::EndPoint)
-        {
-            // for case `ips_[node_id]` is hostname format.
-            std::string naming_service_url;
-            braft::HostNameAddr hostname_addr(leader_ip_str, leader_port);
-            braft::HostNameAddr2NSUrl(hostname_addr, naming_service_url);
-            if (channel_uptr->Init(naming_service_url.c_str(),
-                                   braft::LOAD_BALANCER_NAME,
-                                   &options) != 0)
-            {
-                LOG(ERROR) << "Fail to init channel to " << leader_ip_str << ":"
-                           << leader_port;
-                return -1;
-            }
-        }
-        else
-        {
-            if (channel_uptr->Init(leader_ip_str.c_str(),
-                                   static_cast<int>(leader_port),
-                                   &options) != 0)
-            {
-                LOG(ERROR) << "Fail to init channel to " << leader_ip_str << ":"
-                           << leader_port;
-                return -1;
-            }
-        }
-
-        channel = channel_uptr.get();
-    }
-
-    LogService_Stub stub(channel);
+    LogService_Stub stub(channel.get());
     GetLogGroupConfigRequest request;
     request.set_log_group_id(log_group_id);
     GetLogGroupConfigResponse resp;
@@ -476,32 +519,8 @@ int LogAgent::RefreshLeader(uint32_t log_group_id, int timeout_ms)
 
     if (!found)
     {
-        lock.lock();
-        // If we did not find the leader node before updating group nodes,
-        // try to find the leader node again after updating group nodes.
-        for (size_t idx = 0;
-             idx < log_group_config_map_.at(log_group_id).group_nodes_.size();
-             ++idx)
-        {
-            uint32_t node_id =
-                log_group_config_map_.at(log_group_id).group_nodes_[idx];
-            if (log_nodes_.at(node_id).first == leader_ip_str &&
-                log_nodes_.at(node_id).second == leader_port)
-            {
-                uint32_t old_node_id = lg_leader_cache_.at(log_group_id)
-                                           .load(std::memory_order_acquire);
-
-                if (old_node_id != node_id)
-                {
-                    LOG(INFO) << "Refresh log group:" << log_group_id
-                              << " leader from node_id: " << old_node_id
-                              << " to node_id: " << node_id;
-                }
-                lg_leader_cache_.at(log_group_id)
-                    .store(node_id, std::memory_order_release);
-                break;
-            }
-        }
+        // The updated config may list the leader now.
+        cache_leader(&found);
     }
 
     return 0;
@@ -569,6 +588,12 @@ void LogAgent::WriteLog(uint32_t log_group_id,
     {
         controller->SetFailed("Log channel not found for group " +
                               std::to_string(log_group_id));
+        // The caller waits for done, as for a failed RPC; a null done is a
+        // synchronous call.
+        if (done != nullptr)
+        {
+            done->Run();
+        }
         return;
     }
     LogService_Stub stub(channel.get());
@@ -602,6 +627,16 @@ void LogAgent::TEST_RemoveBundlers()
 {
     std::lock_guard<std::mutex> lk(bundler_map_mutex_);
     ReplaceBundlerMapLocked(std::make_unique<BundlerMap>());
+}
+
+void LogAgent::TEST_DropChannel(uint32_t node_id)
+{
+    std::lock_guard<std::mutex> lk(config_mutex_);
+    const LogAgentConfig *current = config_.load(std::memory_order_relaxed);
+    assert(current != nullptr);
+    auto fresh = std::make_unique<LogAgentConfig>(*current);
+    fresh->nodes_.at(node_id).channel_ = nullptr;
+    ReplaceConfigLocked(std::move(fresh));
 }
 
 std::weak_ptr<const void> LogAgent::TEST_BundlerRef(uint32_t log_group_id)
@@ -879,6 +914,12 @@ void LogAgent::CheckMigrationIsFinished(
     {
         controller->SetFailed("Log channel not found for group " +
                               std::to_string(log_group_id));
+        // The caller waits for done, as for a failed RPC; a null done is a
+        // synchronous call.
+        if (done != nullptr)
+        {
+            done->Run();
+        }
         return;
     }
     LogService_Stub stub(channel.get());
@@ -892,21 +933,9 @@ void LogAgent::CdcScan(uint32_t log_group_id,
                        std::optional<uint32_t> *node_id,
                        ::google::protobuf::Closure *done)
 {
-    std::shared_ptr<brpc::Channel> channel;
-    uint32_t leader = 0;
-    {
-        std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
-        auto cache_it = lg_leader_cache_.find(log_group_id);
-        if (cache_it != lg_leader_cache_.end())
-        {
-            leader = cache_it->second.load(std::memory_order_acquire);
-            auto channel_it = log_channel_map_.find(leader);
-            if (channel_it != log_channel_map_.end())
-            {
-                channel = channel_it->second;
-            }
-        }
-    }
+    uint32_t leader_id = 0;
+    std::shared_ptr<brpc::Channel> channel =
+        GetChannel(log_group_id, &leader_id);
     if (channel == nullptr)
     {
         controller->SetFailed("Log channel not found for group " +
@@ -916,7 +945,7 @@ void LogAgent::CdcScan(uint32_t log_group_id,
     }
     // Before the call is sent: done may run on another thread before the stub
     // returns, and the caller reads the node ID from it.
-    *node_id = leader;
+    *node_id = leader_id;
     LogService_Stub stub(channel.get());
     stub.CdcScan(controller, request, response, done);
 }
@@ -980,11 +1009,11 @@ void LogAgent::UpdateCheckpointTs(uint32_t cc_node_group_id,
     update_ckpt_ts_req->set_cc_ng_term(term);
     update_ckpt_ts_req->set_ckpt_timestamp(checkpoint_timestamp);
     LogResponse resp;
-    std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
-    for (const auto &[lg_id, node_id] : lg_leader_cache_)
+    // The calls block, which a read section does not allow: take the ids
+    // first.
+    for (uint32_t lg_id : LogGroupIds())
     {
         DLOG(INFO) << "UpdateCheckpointTs lg_id:" << lg_id
-                   << " node_id:" << node_id.load(std::memory_order_acquire)
                    << " ckpt_ts:" << checkpoint_timestamp;
         cntl.Reset();
         cntl.set_timeout_ms(100);
@@ -1025,7 +1054,7 @@ void LogAgent::ReplayLog(uint32_t cc_node_group_id,
     std::vector<uint32_t> dest_log_groups;
     if (log_group < 0)  // send ReplayLogRequest to all log groups
     {
-        dest_log_groups = log_group_ids_;
+        dest_log_groups = LogGroupIds();
     }
     else
     {
@@ -1167,11 +1196,11 @@ void LogAgent::RemoveCcNodeGroup(uint32_t cc_node_group_id, int64_t term)
     remove_cc_node_group_req->set_cc_node_group_id(cc_node_group_id);
     remove_cc_node_group_req->set_cc_ng_term(term);
     LogResponse resp;
-    std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
-    for (const auto &[lg_id, node_id] : lg_leader_cache_)
+    // The calls block, which a read section does not allow: take the ids
+    // first.
+    for (uint32_t lg_id : LogGroupIds())
     {
         DLOG(INFO) << "RemoveCcNodeGroup lg_id:" << lg_id
-                   << " node_id:" << node_id.load(std::memory_order_acquire)
                    << ", cc_node_group_id:" << cc_node_group_id
                    << ", term:" << term;
         cntl.Reset();
@@ -1275,7 +1304,7 @@ void LogAgent::CheckLeaderRun()
         }
         else
         {
-            for (auto lg_id : log_group_ids_)
+            for (uint32_t lg_id : LogGroupIds())
             {
                 RefreshLeader(lg_id, 500);
             }
@@ -1303,8 +1332,18 @@ void LogAgent::CheckLeaderRun()
 
 void LogAgent::UpdateLeaderCache(uint32_t lg_id, uint32_t node_id)
 {
-    std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
-    lg_leader_cache_.at(lg_id).store(node_id, std::memory_order_release);
+    std::lock_guard<txservice::RcuDomain> read_section(
+        txservice::RcuDefaultDomain());
+    const LogAgentConfig *config = config_.load(std::memory_order_acquire);
+    if (config == nullptr)
+    {
+        return;
+    }
+    auto group_it = config->groups_.find(lg_id);
+    if (group_it != config->groups_.end())
+    {
+        group_it->second.leader_.store(node_id, std::memory_order_release);
+    }
 }
 
 std::optional<uint32_t> LogAgent::LogNodeByAddress(uint32_t log_group_id,
@@ -1332,18 +1371,22 @@ std::optional<uint32_t> LogAgent::LogNodeByAddress(uint32_t log_group_id,
         }
     }
 
-    std::shared_lock<std::shared_mutex> lock(config_map_mutex_);
-    auto config_it = log_group_config_map_.find(log_group_id);
-    if (config_it == log_group_config_map_.end())
+    std::lock_guard<txservice::RcuDomain> read_section(
+        txservice::RcuDefaultDomain());
+    const LogAgentConfig *config = config_.load(std::memory_order_acquire);
+    if (config == nullptr)
     {
         return std::nullopt;
     }
-    // The group's config holds node IDs only; their addresses are in
-    // log_nodes_, which UpdateLogGroupConfig updates with it.
-    for (uint32_t node_id : config_it->second.group_nodes_)
+    auto group_it = config->groups_.find(log_group_id);
+    if (group_it == config->groups_.end())
     {
-        const std::pair<std::string, uint16_t> &node = log_nodes_.at(node_id);
-        if (node.first == host && node.second == port)
+        return std::nullopt;
+    }
+    for (uint32_t node_id : group_it->second.nodes_)
+    {
+        const LogAgentConfig::Node &node = config->nodes_.at(node_id);
+        if (node.host_ == host && node.port_ == port)
         {
             return node_id;
         }
@@ -1355,141 +1398,107 @@ bool LogAgent::UpdateLogGroupConfig(std::vector<std::string> &ips,
                                     std::vector<uint16_t> &ports,
                                     uint32_t log_group_id)
 {
-    std::shared_lock<std::shared_mutex> share_lock(config_map_mutex_);
-
-    // Check if the log group id is valid
-    bool found = false;
-    for (uint32_t i = 0; i < log_group_ids_.size(); ++i)
-    {
-        if (log_group_ids_[i] == log_group_id)
-        {
-            found = true;
-            break;
-        }
-    }
-    if (!found)
+    std::lock_guard<std::mutex> lk(config_mutex_);
+    const LogAgentConfig *current = config_.load(std::memory_order_relaxed);
+    if (current == nullptr ||
+        current->groups_.find(log_group_id) == current->groups_.end())
     {
         LOG(ERROR) << "Log group id " << log_group_id << " not found";
         return false;
     }
 
-    // Create channels to new nodes
-    std::unordered_map<uint32_t, std::shared_ptr<brpc::Channel>> new_channels;
-    std::unordered_map<uint32_t, std::pair<std::string, uint16_t>>
-        new_log_nodes;
-    std::vector<uint32_t> new_log_node_ids;
+    // The group's members by node id: a known address keeps its id, a new one
+    // gets the lowest id no node has, and a channel.
+    std::unordered_map<uint32_t, LogAgentConfig::Node> new_nodes;
+    std::vector<uint32_t> members;
     uint32_t next_node_id = 0;
     for (uint32_t i = 0; i < ips.size(); ++i)
     {
-        bool found = false;
-        for (const auto &[node_id, log_node] : log_nodes_)
+        bool known = false;
+        for (const auto &[node_id, node] : current->nodes_)
         {
-            if (log_node.first == ips[i] && log_node.second == ports[i])
+            if (node.host_ == ips[i] && node.port_ == ports[i])
             {
-                new_log_node_ids.push_back(node_id);
-                found = true;
+                members.push_back(node_id);
+                known = true;
                 break;
             }
         }
-        if (!found)
+        if (known)
         {
-            while (log_nodes_.find(next_node_id) != log_nodes_.end())
-            {
-                ++next_node_id;
-            }
-            new_log_nodes.try_emplace(next_node_id, ips[i], ports[i]);
-            new_log_node_ids.push_back(next_node_id);
-            // Create a new channel
-            std::shared_ptr<brpc::Channel> channel =
-                std::make_shared<brpc::Channel>();
-            brpc::ChannelOptions options;
-            // The original timeout is 500ms, which is too short to finish the
-            // raft log request. Increase it to 10 seconds.
-            options.timeout_ms = 10000;
-            options.max_retry = 3;
-            butil::ip_t ip_t;
-            if (0 != butil::str2ip(ips[i].c_str(), &ip_t))
-            {
-                // for case `ips_[node_id]` is hostname format.
-                std::string naming_service_url;
-                braft::HostNameAddr hostname_addr(ips[i], ports[i]);
-                braft::HostNameAddr2NSUrl(hostname_addr, naming_service_url);
-                if (channel->Init(naming_service_url.c_str(),
-                                  braft::LOAD_BALANCER_NAME,
-                                  &options) != 0)
-                {
-                    LOG(ERROR) << "Fail to init channel to " << ips[i].c_str()
-                               << ":" << ports[i];
-                    return false;
-                }
-            }
-            else
-            {
-                if (channel->Init(ips[i].c_str(),
-                                  static_cast<int>(ports[i]),
-                                  &options) != 0)
-                {
-                    LOG(ERROR) << "Fail to init channel to " << ips[i].c_str()
-                               << ":" << ports[i];
-                    return false;
-                }
-            }
-            new_channels[next_node_id++] = std::move(channel);
+            continue;
         }
+        while (current->nodes_.find(next_node_id) != current->nodes_.end() ||
+               new_nodes.find(next_node_id) != new_nodes.end())
+        {
+            ++next_node_id;
+        }
+        std::shared_ptr<brpc::Channel> channel = NewChannel(ips[i], ports[i]);
+        if (channel == nullptr)
+        {
+            return false;
+        }
+        LogAgentConfig::Node &node =
+            new_nodes.try_emplace(next_node_id).first->second;
+        node.host_ = ips[i];
+        node.port_ = ports[i];
+        node.channel_ = std::move(channel);
+        members.push_back(next_node_id);
     }
-    // sort the log node ids in group in order
-    std::sort(new_log_node_ids.begin(), new_log_node_ids.end());
-    // Compare with old log node ids in group. Check if any node is removed.
+    std::sort(members.begin(), members.end());
 
-    std::vector<uint32_t> removed_log_node_ids;
-    const auto &old_log_node_ids =
-        log_group_config_map_.at(log_group_id).group_nodes_;
-
-    // Use a set for efficient lookup of new node IDs
-    std::unordered_set<uint32_t> new_node_id_set(new_log_node_ids.begin(),
-                                                 new_log_node_ids.end());
-
-    // Find nodes that exist in old group but not in new group
-    for (const auto &old_node_id : old_log_node_ids)
+    // A known member whose channel could not be created before gets another
+    // try, so that a failure to create it is not permanent.
+    std::unordered_map<uint32_t, std::shared_ptr<brpc::Channel>> repaired;
+    for (uint32_t node_id : members)
     {
-        if (new_node_id_set.find(old_node_id) == new_node_id_set.end())
+        auto node_it = current->nodes_.find(node_id);
+        if (node_it != current->nodes_.end() &&
+            node_it->second.channel_ == nullptr)
         {
-            // This old node is not in the new configuration
-            removed_log_node_ids.push_back(old_node_id);
+            std::shared_ptr<brpc::Channel> channel =
+                NewChannel(node_it->second.host_, node_it->second.port_);
+            if (channel != nullptr)
+            {
+                repaired.try_emplace(node_id, std::move(channel));
+            }
         }
     }
 
-    // Check if we have removed any nodes from cluster
-    share_lock.unlock();
-
-    if (removed_log_node_ids.empty() && new_log_nodes.empty())
+    // Init lists a group's nodes in layout order: compare as sets.
+    std::vector<uint32_t> current_members =
+        current->groups_.at(log_group_id).nodes_;
+    std::sort(current_members.begin(), current_members.end());
+    const bool members_changed = members != current_members;
+    if (!members_changed && repaired.empty())
     {
         // No change in log group config
         return true;
     }
 
+    auto fresh = std::make_unique<LogAgentConfig>(*current);
+    for (auto &[node_id, channel] : repaired)
     {
-        std::lock_guard<std::shared_mutex> lock(config_map_mutex_);
-        // Remove removed nodes from log_nodes_
-        for (const auto &node_id : removed_log_node_ids)
+        fresh->nodes_.at(node_id).channel_ = std::move(channel);
+    }
+    if (members_changed)
+    {
+        fresh->groups_.at(log_group_id).nodes_ = std::move(members);
+        for (auto &[node_id, node] : new_nodes)
         {
-            log_nodes_.erase(node_id);
-            log_channel_map_.erase(node_id);
+            fresh->nodes_.try_emplace(node_id, std::move(node));
         }
-        // Add new nodes to log_nodes_
-        for (const auto &[node_id, log_node] : new_log_nodes)
+        // A node that left this group may still serve another one: drop
+        // only the nodes no group lists any more.
+        std::unordered_set<uint32_t> listed;
+        for (const auto &[group_id, group] : fresh->groups_)
         {
-            log_nodes_[node_id] = std::move(log_node);
+            listed.insert(group.nodes_.begin(), group.nodes_.end());
         }
-
-        for (auto &channel_pair : new_channels)
+        for (auto it = fresh->nodes_.begin(); it != fresh->nodes_.end();)
         {
-            log_channel_map_[channel_pair.first] =
-                std::move(channel_pair.second);
+            it = listed.count(it->first) == 0 ? fresh->nodes_.erase(it) : ++it;
         }
-        log_group_config_map_.at(log_group_id).group_nodes_ =
-            std::move(new_log_node_ids);
-        lg_leader_cache_.try_emplace(log_group_id, log_group_id);
 
         std::string log_group_name = "lg" + std::to_string(log_group_id);
         std::string log_group_conf = "";
@@ -1508,6 +1517,7 @@ bool LogAgent::UpdateLogGroupConfig(std::vector<std::string> &ips,
         }
     }
 
+    ReplaceConfigLocked(std::move(fresh));
     return true;
 }
 }  // namespace txlog
