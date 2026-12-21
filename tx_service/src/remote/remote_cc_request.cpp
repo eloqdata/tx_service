@@ -273,6 +273,9 @@ void txservice::remote::RemoteAcquireAll::Acknowledge()
     // The first error a core reported, if any.
     acquire_all_resp->set_error_code(
         ToRemoteType::ConvertCcErrorCode(ack_err_));
+    // The validation ts of the cores granted on their first run. A probe that
+    // later finds the waiting cores granted reports only theirs.
+    acquire_all_resp->set_vali_ts(cc_res_.Value().last_vali_ts_);
     acquire_all_resp->set_node_term(cce_addrs_.at(0).Term());
 
     acquire_all_resp->clear_ack_cce_addr();
@@ -2019,8 +2022,10 @@ bool txservice::remote::RemoteBlockReqCheckCc::Execute(CcShard &ccs)
                         ProbeLock(*lock, input_msg_->tx_number(), requested);
                     if (status == AckStatus::Granted)
                     {
-                        // The sender uses this ts in place of the
-                        // response's. It is read later, so it is not lower.
+                        // With the acknowledgement's ts, which covers the
+                        // cores granted on their first run, the sender uses
+                        // this ts in place of the response's. It is read
+                        // after this core's grant, so it is not lower.
                         vali_ts = std::max(ccs.LastReadTs(), ccs.Now());
                     }
                 }

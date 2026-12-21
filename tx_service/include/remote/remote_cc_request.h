@@ -106,7 +106,8 @@ public:
      * @brief Reports one core's first run of the request. Every core reports
      * exactly once. When the last core has reported and at least one core is
      * waiting, sends the acknowledgement, which lists the waiting cores' locks
-     * and carries the first error, if any.
+     * and carries the first error, if any, and the validation ts of the cores
+     * already granted.
      * @param term The node group's term if the request waits on this core,
      * -1 otherwise.
      * @param node_group_id The waiting lock's node group.

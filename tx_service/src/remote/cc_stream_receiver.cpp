@@ -191,6 +191,10 @@ void ApplyAcquireAllResponse(CcHandlerResult<AcquireAllResult> &hd_res,
         // a probe finishes the request.
         acq_all_res.ack_err_ =
             ToLocalType::ConvertCcErrorCode(resp.error_code());
+        // The cores granted on their first run. A probe that finds the
+        // waiting cores granted reports only theirs.
+        acq_all_res.last_vali_ts_ =
+            std::max(acq_all_res.last_vali_ts_, resp.vali_ts());
     }
 }
 
@@ -249,7 +253,9 @@ void ApplyAcquireAllBlockCheckStatus(CcHandlerResult<AcquireAllResult> &hd_res,
         else
         {
             // The response's commit ts is not needed: the local request
-            // returns the same entry's commit ts.
+            // returns the same entry's commit ts. last_vali_ts_ already holds
+            // the acknowledgement's ts, for the cores granted on their first
+            // run; the probe's covers the cores that waited.
             value.last_vali_ts_ = std::max(value.last_vali_ts_, vali_ts);
             hd_res.SetFinished();
         }
@@ -757,21 +763,21 @@ void CcStreamReceiver::OnReceiveCcMsg(std::unique_ptr<CcMessage> msg)
 
             txm->AcquireSharedForwardLatch();
 
+            hd_res = reinterpret_cast<CcHandlerResult<AcquireAllResult> *>(
+                msg->handler_addr());
             // Check txm before accessing hd_res which might be invalid if the
             // txm has already been reused.
             if (txm->TxNumber() != msg->tx_number() ||
-                txm->CommandId() != msg->command_id())
+                txm->CommandId() != msg->command_id() || hd_res->IsFinished())
             {
                 // The original tx has terminated and the tx machine has been
-                // recycled. The response message is directed to an obsolete tx.
+                // recycled, or a probe or the upload timeout has already
+                // finished the request, whose result the tx may be reading.
                 // Skips setting the cc handler result.
                 msg_pool_.Recycle(std::move(msg));
                 txm->ReleaseSharedForwardLatch();
                 break;
             }
-
-            hd_res = reinterpret_cast<CcHandlerResult<AcquireAllResult> *>(
-                msg->handler_addr());
             assert(txm == hd_res->Txm());
         }
 

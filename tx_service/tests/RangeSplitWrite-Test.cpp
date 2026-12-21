@@ -845,13 +845,15 @@ struct RemoteAcquireAllResult
  *
  * @param err The error the request failed with on another core, NO_ERROR if
  * none.
+ * @param vali_ts The validation ts of the cores granted on their first run.
  * @return The message.
  */
-remote::AcquireAllResponse Ack(CcErrorCode err)
+remote::AcquireAllResponse Ack(CcErrorCode err, uint64_t vali_ts = 0)
 {
     remote::AcquireAllResponse resp;
     resp.set_is_ack(true);
     resp.set_error_code(static_cast<int>(err));
+    resp.set_vali_ts(vali_ts);
     resp.set_node_term(kTerm);
     remote::CceAddr_msg *addr = resp.add_ack_cce_addr();
     addr->set_cce_lock_ptr(0x1000);
@@ -971,6 +973,40 @@ TEST_CASE("an acquire-all that waits on a node without failing is unchanged",
         remote::ApplyAcquireAllBlockCheckStatus(res, AckStatus::ErrorTerm, 0);
         REQUIRE(res.IsFinished());
         CHECK(res.ErrorCode() == CcErrorCode::NG_TERM_CHANGED);
+    }
+}
+
+TEST_CASE(
+    "a Granted probe answer keeps the validation ts of the cores granted at "
+    "once",
+    "[RangeSplitWrite]")
+{
+    RemoteAcquireAllResult remote;
+    CcHandlerResult<AcquireAllResult> &res = remote.res;
+
+    // Core 0 was granted at once with ts 99; core 1 waits.
+    remote::ApplyAcquireAllResponse(res, Ack(CcErrorCode::NO_ERROR, 99));
+    CHECK_FALSE(res.IsFinished());
+
+    SECTION("A lower ts from the probe of core 1")
+    {
+        remote::ApplyAcquireAllBlockCheckStatus(res, AckStatus::Granted, 77);
+        REQUIRE(res.IsFinished());
+        CHECK_FALSE(res.IsError());
+        CHECK(res.Value().last_vali_ts_ == 99);
+    }
+    SECTION("A higher ts from the probe of core 1")
+    {
+        remote::ApplyAcquireAllBlockCheckStatus(res, AckStatus::Granted, 120);
+        REQUIRE(res.IsFinished());
+        CHECK(res.Value().last_vali_ts_ == 120);
+    }
+    SECTION("The response, which covers every core")
+    {
+        remote::ApplyAcquireAllResponse(res,
+                                        Response(CcErrorCode::NO_ERROR, 130));
+        REQUIRE(res.IsFinished());
+        CHECK(res.Value().last_vali_ts_ == 130);
     }
 }
 
