@@ -20,6 +20,7 @@
 #include <string>
 #include <thread>
 
+#include "../../include/rcu_domain.h"
 #include "raft_host_manager.h"
 #include "raft_host_manager_service.h"
 
@@ -85,6 +86,23 @@ void hm_exit_handler(int sig_num)
     }
 
     exit(0);
+}
+
+/**
+ * @brief Deletes the configs that this process's log agent has replaced, every
+ * 100 seconds; in the tx process the tx service's timer thread does so. Never
+ * returns.
+ *
+ * On a thread of its own, not the main thread: hm_exit_handler interrupts the
+ * main thread, and would wait forever for a lock RcuPoll() held there.
+ */
+static void ReclaimRun()
+{
+    while (true)
+    {
+        std::this_thread::sleep_for(std::chrono::seconds(100));
+        txservice::RcuPoll();
+    }
 }
 
 void init_signal()
@@ -343,8 +361,10 @@ int main(int argc, char *argv[])
         return -1;
     }
 
-    // Sleep forever until tx processor is dead. The registered exit handler
-    // will exit this process after tx service process is dead.
+    std::thread(ReclaimRun).detach();
+
+    // This loop never ends. When the tx process dies, the kernel sends this
+    // process a signal, and hm_exit_handler shuts it down and calls exit().
     while (true)
     {
         std::this_thread::sleep_for(std::chrono::seconds(100));

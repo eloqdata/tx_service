@@ -88,6 +88,7 @@ set(CATCH_MAIN_TESTS
     ClusterGate-Test
     LogAgentCdc-Test
     LogAgentBundle-Test
+    LogAgentConfig-Test
     Rcu-Test
     RcuReclaim-Test
     LogGroupLayout-Test
