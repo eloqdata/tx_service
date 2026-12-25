@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cctype>
 #include <cerrno>
@@ -141,6 +142,21 @@ DEFINE_uint32(eloq_store_pages_per_file_shift,
               "EloqStore pages per file shift.");
 DEFINE_uint32(eloq_store_overflow_pointers, 16, "EloqStore overflow pointers.");
 DEFINE_bool(eloq_store_data_append_mode, true, "EloqStore data append mode.");
+DEFINE_bool(eloq_store_kv_separation,
+            false,
+            "EloqStore keeps the values of partitions created from now on in "
+            "files of their own, apart from the keys. Experimental; needs "
+            "append mode, and does not work with a standby node unless the "
+            "data is in the cloud.");
+DEFINE_string(eloq_store_value_file_size,
+              "8MB",
+              "EloqStore size of a value file (eloq_store_kv_separation): a "
+              "power of two times the data page size. Must not change once "
+              "there is such data.");
+DEFINE_uint32(eloq_store_max_compact_concurrency,
+              1,
+              "EloqStore maximum number of compaction rounds a shard runs at "
+              "a time; 0 for no limit.");
 DEFINE_string(eloq_store_write_buffer_size,
               "1MB",
               "EloqStore append-mode write buffer size.");
@@ -789,6 +805,41 @@ EloqStoreConfig::EloqStoreConfig(const INIReader &config_reader,
             : config_reader.GetBoolean("store",
                                        "eloq_store_data_append_mode",
                                        FLAGS_eloq_store_data_append_mode);
+    eloqstore_configs_.kv_separation =
+        !CheckCommandLineFlagIsDefault("eloq_store_kv_separation")
+            ? FLAGS_eloq_store_kv_separation
+            : config_reader.GetBoolean("store",
+                                       "eloq_store_kv_separation",
+                                       FLAGS_eloq_store_kv_separation);
+    const std::string value_file_size_str =
+        !CheckCommandLineFlagIsDefault("eloq_store_value_file_size")
+            ? FLAGS_eloq_store_value_file_size
+            : config_reader.GetString("store",
+                                      "eloq_store_value_file_size",
+                                      FLAGS_eloq_store_value_file_size);
+    const uint64_t value_file_pages =
+        parse_size(value_file_size_str) / eloqstore_configs_.data_page_size;
+    if (!std::has_single_bit(value_file_pages) ||
+        value_file_pages * eloqstore_configs_.data_page_size !=
+            parse_size(value_file_size_str))
+    {
+        LOG(FATAL) << "eloq_store_value_file_size (" << value_file_size_str
+                   << ") is not a power of two times the data page size ("
+                   << eloqstore_configs_.data_page_size << ")";
+    }
+    eloqstore_configs_.value_pages_per_file_shift =
+        std::countr_zero(value_file_pages);
+    eloqstore_configs_.max_compact_concurrency =
+        !CheckCommandLineFlagIsDefault("eloq_store_max_compact_concurrency")
+            ? FLAGS_eloq_store_max_compact_concurrency
+            : config_reader.GetInteger(
+                  "store",
+                  "eloq_store_max_compact_concurrency",
+                  FLAGS_eloq_store_max_compact_concurrency);
+    LOG_IF(INFO, eloqstore_configs_.kv_separation)
+        << "EloqStore keeps keys and values apart in new partitions; value "
+           "files of "
+        << value_file_size_str;
     std::string write_buffer_size_str =
         !CheckCommandLineFlagIsDefault("eloq_store_write_buffer_size")
             ? FLAGS_eloq_store_write_buffer_size
