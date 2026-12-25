@@ -141,7 +141,7 @@ TEST_CASE("split-range checkpoint updates source CCE shard", "[checkpoint]")
     int record_key_suffix = 0;
     TestKey record_key =
         std::make_tuple(std::string("split_checkpoint"), record_key_suffix);
-    while ((TxKey(&record_key).Hash() & 0x3FF) % 2 != 1)
+    while (Sharder::MapKeyHashToBucketId(TxKey(&record_key).Hash()) % 2 != 1)
     {
         record_key = std::make_tuple(std::string("split_checkpoint"),
                                      ++record_key_suffix);

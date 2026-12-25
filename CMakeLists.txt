@@ -14,6 +14,7 @@ set_property(CACHE WITH_DATA_STORE PROPERTY STRINGS "ROCKSDB" "ELOQDSS_ROCKSDB" 
 option(WITH_LOG_SERVICE "Compile with built-in log service." ON)
 option(SMALL_RANGE "Whether enable small range" OFF)
 option(STATISTICS "Whether enable table statistics" ON)
+set(ELOQ_BUCKET_COUNT 1024 CACHE STRING "Buckets that keys are mapped to, and data store partitions of a hash-partitioned table. A power of two from 64 to 1024, and at least 64 per node group. All nodes, and all builds that open the same data, need the same value.")
 option(EXT_TX_PROC_ENABLED "Allows external threads to move forward the tx service." ON)
 option(WITH_TESTS "Build data_substrate unit tests (Catch2)." OFF)
 option(ELOQ_MODULE_ENABLED "Register the tx service as an ELOQ module." ON)
@@ -234,6 +235,9 @@ if(STATISTICS)
     add_compile_definitions(STATISTICS)
 endif()
 
+message(NOTICE "ELOQ_BUCKET_COUNT: ${ELOQ_BUCKET_COUNT}")
+add_compile_definitions(ELOQ_BUCKET_COUNT=${ELOQ_BUCKET_COUNT})
+
 
 # Include build files for subcomponents
 INCLUDE(build_tx_service.cmake)
@@ -355,6 +359,10 @@ target_link_libraries(${DATA_SUBSTRATE_LIB} PUBLIC ${DATA_SUBSTRATE_LINK_LIBS})
 if(WITH_JEMALLOC)
     target_link_libraries(${DATA_SUBSTRATE_LIB} PUBLIC jemalloc_cfg)
 endif()
+
+# The headers use it, so whatever links the library needs the same value.
+target_compile_definitions(${DATA_SUBSTRATE_LIB} PUBLIC
+    ELOQ_BUCKET_COUNT=${ELOQ_BUCKET_COUNT})
 
 # Export include directories for other targets
 TARGET_INCLUDE_DIRECTORIES(${DATA_SUBSTRATE_LIB} PUBLIC

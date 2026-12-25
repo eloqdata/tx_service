@@ -5446,7 +5446,8 @@ public:
                     size_t hash =
                         ccs.GetCatalogFactory(table_engine)
                             ->KeyHash(blob.data(), blob_offset, nullptr);
-                    dest_core = hash ? (hash & 0x3FF) % ccs.core_cnt_
+                    dest_core = hash ? Sharder::MapKeyHashToBucketId(hash) %
+                                           ccs.core_cnt_
                                      : (dest_core + 1) % ccs.core_cnt_;
                 }
                 ReplayLogCc *cc_req = replay_cc_pool_.NextRequest();
@@ -6537,7 +6538,7 @@ public:
             // serialize checkpoint with migration and prevent this race
             // entirely. However, that has significant downsides for hash
             // partitions: checkpoint is dispatched per-core, and each
-            // core owns 1024/num_cores buckets (e.g. 128 on an 8-core
+            // core owns its share of all buckets (128 of 1024 on an 8-core
             // node), so locking all of them via ReadTxRequest adds
             // overhead to every checkpoint cycle even when no migration
             // is in progress.
