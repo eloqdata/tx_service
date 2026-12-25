@@ -25,8 +25,10 @@
 #include "log_agent.h"
 // clang-format on
 
+#include <brpc/server.h>
 #include <gflags/gflags.h>
 
+#include <atomic>
 #include <catch2/catch_all.hpp>
 #include <cstdint>
 #include <optional>
@@ -69,7 +71,79 @@ struct CountingClosure : public ::google::protobuf::Closure
 
     int runs_{0};  ///< How often Run() was called.
 };
+
+/** A log group that answers checkpoint timestamps with a fixed status. */
+class CheckpointLogService : public txlog::LogService
+{
+public:
+    void UpdateCheckpointTs(::google::protobuf::RpcController *,
+                            const txlog::LogRequest *request,
+                            txlog::LogResponse *response,
+                            ::google::protobuf::Closure *done) override
+    {
+        brpc::ClosureGuard done_guard(done);
+        last_ts_ = request->update_ckpt_ts_request().ckpt_timestamp();
+        response->set_response_status(status_);
+    }
+
+    std::atomic<uint64_t> last_ts_{0};  ///< The last timestamp received.
+    /** The status of every answer. */
+    std::atomic<txlog::LogResponse::ResponseStatus> status_{
+        txlog::LogResponse::Success};
+};
 }  // namespace
+
+TEST_CASE("A checkpoint timestamp counts once every log group has recorded it",
+          "[LogAgentConfig]")
+{
+    GFLAGS_NAMESPACE::FlagSaver saver;
+    // One node, one replica, per log group.
+    FLAGS_txlog_group_count = 2;
+    CheckpointLogService services[2];
+    brpc::Server servers[2];
+    std::vector<uint16_t> node_ports;
+    for (int i = 0; i < 2; ++i)
+    {
+        REQUIRE(servers[i].AddService(&services[i],
+                                      brpc::SERVER_DOESNT_OWN_SERVICE) == 0);
+        REQUIRE(servers[i].Start("127.0.0.1:0", nullptr) == 0);
+        node_ports.push_back(servers[i].listen_address().port);
+    }
+    std::vector<std::string> ips;
+    std::vector<uint16_t> ports;
+    LocalNodes(node_ports, &ips, &ports);
+    {
+        txlog::LogAgent agent;
+        agent.Init(ips, ports, 0, 1);
+        REQUIRE(agent.LogGroupCount() == 2);
+        agent.UpdateLeaderCache(0, 0);
+        agent.UpdateLeaderCache(1, 1);
+
+        CHECK(agent.UpdateCheckpointTs(1, 5, 100));
+        CHECK(services[0].last_ts_ == 100);
+        CHECK(services[1].last_ts_ == 100);
+
+        // A group that refuses it does not keep it from the others.
+        services[0].status_ = txlog::LogResponse::Fail;
+        CHECK_FALSE(agent.UpdateCheckpointTs(1, 5, 200));
+        CHECK(services[1].last_ts_ == 200);
+        services[0].status_ = txlog::LogResponse::Success;
+        services[1].status_ = txlog::LogResponse::NotLeader;
+        CHECK_FALSE(agent.UpdateCheckpointTs(1, 5, 300));
+
+        services[1].status_ = txlog::LogResponse::Success;
+        CHECK(agent.UpdateCheckpointTs(1, 5, 400));
+
+        // A group that does not answer.
+        servers[1].Stop(0);
+        servers[1].Join();
+        CHECK_FALSE(agent.UpdateCheckpointTs(1, 5, 500));
+        CHECK(services[0].last_ts_ == 500);
+    }
+    servers[0].Stop(0);
+    servers[0].Join();
+    txservice::RcuBarrier();
+}
 
 TEST_CASE("The agent has no log group before Init", "[LogAgentConfig]")
 {

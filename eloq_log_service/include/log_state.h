@@ -1236,6 +1236,45 @@ public:
         }
     }
 
+    /**
+     * @brief The commit timestamp of the newest multi-stage operation (schema
+     * change, range split or cluster scale) this log group has on record.
+     *
+     * Finished operations stay on record until every node group's checkpoint
+     * is well past them (TryCleanMultiStageOps()).
+     * @return UINT64_MAX while one is unfinished; 0 if there is none.
+     */
+    uint64_t LastMultiStageOpTs() const
+    {
+        std::shared_lock s_lk(log_state_mutex_);
+        uint64_t last_ts = 0;
+        for (const auto &[txn, op] : tx_catalog_ops_)
+        {
+            last_ts = std::max(
+                last_ts,
+                op.SchemasOpStage() == SchemaOpMessage_Stage_CleanSchema
+                    ? op.CommitTs()
+                    : UINT64_MAX);
+        }
+        for (const auto &[txn, op] : tx_split_range_ops_)
+        {
+            last_ts = std::max(last_ts,
+                               op.split_range_op_message_.stage() ==
+                                       SplitRangeOpMessage_Stage_CleanSplit
+                                   ? op.commit_ts_
+                                   : UINT64_MAX);
+        }
+        for (const auto &[txn, op] : tx_cluster_scale_ops_)
+        {
+            last_ts = std::max(last_ts,
+                               op.cluster_scale_op_message_.stage() ==
+                                       ClusterScaleStage::CleanScale
+                                   ? op.commit_ts_
+                                   : UINT64_MAX);
+        }
+        return last_ts;
+    }
+
     std::unordered_map<uint32_t, CcNgInfo> CopyCcNgInfo() const
     {
         std::shared_lock s_lk(log_state_mutex_);

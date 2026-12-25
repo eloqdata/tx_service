@@ -48,6 +48,26 @@ public:
         bool start_db = true,
         int64_t term = 0) = 0;
 
+    /**
+     * @brief Finds the largest leader term that a data shard's existing data
+     * was written in. Changes nothing in the data.
+     *
+     * A store that puts terms in its files cannot be opened at a smaller one,
+     * so whoever hands out terms starts from here: the data may come from an
+     * earlier cluster, whose terms the present one does not know.
+     *
+     * @param shard_id The data shard.
+     * @param[out] term The term; 0 when there is no data, or when the store
+     * keeps no terms.
+     * @return Whether the term could be read.
+     */
+    virtual bool LargestTerm(uint32_t shard_id, int64_t &term)
+    {
+        (void) shard_id;
+        term = 0;
+        return true;
+    }
+
     virtual DataStoreFactoryType DataStoreType() const = 0;
 
     /**

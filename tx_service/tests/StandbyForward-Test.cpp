@@ -217,7 +217,6 @@ TEST_CASE("Standby overwrite preserves routing and following commands",
           "[standby-forward]")
 {
     StandbyForwardEntry entry;
-    entry.SetSequenceId(17);
     auto &req = entry.Request();
     req.set_key("key");
     req.set_table_name("table");
@@ -250,7 +249,6 @@ TEST_CASE("Standby overwrite preserves routing and following commands",
     REQUIRE(received_req.cmd_list(1) == "following");
     REQUIRE(received_req.has_overwrite());
     REQUIRE_FALSE(received_req.out_of_sync());
-    REQUIRE(entry.SequenceId() == 17);
     REQUIRE(received_req.key() == "key");
     REQUIRE(received_req.table_name() == "table");
     REQUIRE(received_req.key_shard_code() == 42);

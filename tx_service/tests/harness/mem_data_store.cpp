@@ -13,7 +13,7 @@ bool MemDataStore::Initialize()
 }
 
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-bool MemDataStore::StartDB(int64_t, uint32_t)
+bool MemDataStore::StartDB(int64_t, uint32_t, bool)
 {
     return true;
 }
@@ -86,6 +86,7 @@ void MemDataStore::BatchWriteRecords(WriteRecordsRequest *req)
     // closure) only after releasing mux_, so the closure never executes under
     // the store mutex (a re-entrancy / lock-ordering hazard).
     ::EloqDS::remote::CommonResult result;
+    last_expiry_clock_ = req->ExpiryClock();
     {
         std::lock_guard<std::mutex> lk(mux_);
         if (read_only_)

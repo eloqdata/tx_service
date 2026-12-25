@@ -24,9 +24,11 @@
 #include <brpc/channel.h>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "cc_request.pb.h"
@@ -98,12 +100,58 @@ public:
      */
     void UnpinData();
 
+    /**
+     * @brief Raises the timestamp up to which the node group's data is
+     * checkpointed.
+     *
+     * On a standby the caller has made the checkpoint visible in this node's
+     * data store first. Entries it covers become evictable, and the shards
+     * look again at the writes that wait for memory.
+     * @param new_ckpt_ts The new timestamp.
+     * @return Whether the timestamp advanced.
+     */
     bool UpdateCkptTs(uint64_t new_ckpt_ts);
 
     uint64_t GetCkptTs()
     {
         return last_ckpt_ts_.load(std::memory_order_relaxed);
     }
+
+    /**
+     * @brief Raises the checkpoint timestamp that every log group has
+     * recorded.
+     *
+     * Never goes back: no replay by a node that starts from the data store
+     * alone begins before a recorded timestamp, whichever node leads.
+     * @param ckpt_ts The recorded timestamp. With the log off, that of a
+     * finished checkpoint.
+     */
+    void UpdateLogCkptTs(uint64_t ckpt_ts);
+
+    /**
+     * @brief The latest checkpoint timestamp that every log group is known to
+     * have recorded.
+     * @return The timestamp; 0 if none is known.
+     */
+    uint64_t GetLogCkptTs() const
+    {
+        return log_ckpt_ts_.load(std::memory_order_relaxed);
+    }
+
+    /**
+     * @brief The time by which the data store decides what has expired, when
+     * this node writes the node group's data to it.
+     *
+     * An expiry leaves no log record. If the store dropped an expired object
+     * that the log can still replay a command on, the replay would not find
+     * the object, or would bring it back from an older record. So this clock
+     * is not the machine's: it is the last checkpoint that both the log and
+     * this node's data store have, before which nothing is replayed. Nothing
+     * expires while the node group recovers.
+     * @return The latest expiration time, in milliseconds, of the objects that
+     * the data store may drop; 0 if it may drop none.
+     */
+    uint64_t ExpiryClock() const;
 
     bool OnLeaderStart(int64_t term,
                        uint64_t &replay_start_ts,
@@ -119,6 +167,25 @@ public:
     void OnStartFollowing(uint32_t node_id, int64_t term, bool resubscribe);
     bool OnSnapshotReceived(const remote::OnSnapshotSyncedRequest *req);
     bool PromoteStandbyTermIfCandidate(int64_t standby_term);
+
+    /**
+     * @brief On a backup node, prepares for a copy of the primary's data store
+     * or takes over what the primary has pushed (store::BackupPusher).
+     *
+     * Not while the node becomes the leader: from then on the data store is
+     * its own.
+     * @param standby_term The standby term the primary pushes in.
+     * @param copy_name Prepares for a copy of all data under this name; empty
+     * to take over what was pushed.
+     * @param pushed What was pushed; empty if nothing was.
+     * @param[out] following Whether this node still follows the primary in
+     * that term.
+     * @return Whether it is done, durably.
+     */
+    bool InstallCheckpoint(int64_t standby_term,
+                           const std::string &copy_name,
+                           const std::string &pushed,
+                           bool &following);
 
 private:
     /**
@@ -145,6 +212,99 @@ private:
                               uint32_t leader_node_id,
                               int64_t term);
     void SubscribePrimaryNode(uint32_t node_id, int64_t term, bool resubscribe);
+
+    /**
+     * @brief Runs a task on every shard and waits until all have run it.
+     * @param task The task, given the shard it runs on.
+     * @warning Must not be called from a shard's own thread.
+     */
+    void RunOnEveryShard(const std::function<void(CcShard &)> &task);
+
+    /**
+     * @brief Ends this standby's subscription on every shard.
+     *
+     * Unsubscribes the sequence groups, so that later messages are rejected,
+     * and releases the received writes that wait for memory or for a newer
+     * table schema. The caller first makes the change that decides what a
+     * released write does (KeyObjectStandbyForwardCc): with no standby term
+     * set it is discarded; with the becoming-leader term set it is applied, or
+     * dropped if it waits for a newer schema
+     * (CcShard::OnStandbyWriteDropped()). Returns once the writes are
+     * re-enqueued or marked, not when they are finished.
+     */
+    void EndStandbySubscription();
+
+    /**
+     * @brief Tells every log group the new term of the node group, and waits
+     * up to 30 s for their answers.
+     *
+     * From then on they refuse the checkpoints of an older leader, which may
+     * still be writing to shared storage. The checkpoint they have recorded
+     * stays the last one, and they replay all writes after it. So this comes
+     * before the data store is opened at the new term: what the store loads
+     * from then on includes that checkpoint.
+     * @param term The new term.
+     * @param[out] log_ckpt_ts The last checkpoint the log groups have
+     * recorded.
+     * @param[out] log_op_ts The commit timestamp of the newest multi-stage
+     * operation they have on record; UINT64_MAX while one is unfinished.
+     * @return true if every log group has registered the term; false also
+     * without a log service.
+     */
+    bool RegisterTermWithLog(int64_t term,
+                             uint64_t &log_ckpt_ts,
+                             uint64_t &log_op_ts);
+
+    /**
+     * @brief Whether this node can lead with the data on its own disks: with
+     * what the log replays, that must give all data.
+     *
+     * It does if this node has a full copy
+     * (DataStoreHandler::ReadHasFullCopy()). The log keeps what is not in the
+     * data store of every node that can lead, and a schema change or range
+     * split ends only after it is in all of them.
+     * @param log_ckpt_ts The last checkpoint the log groups have recorded; 0
+     * if none, unset if unknown.
+     * @return Whether it can, which it must if no other node can lead; unset
+     * if only the log can tell.
+     */
+    std::optional<bool> CanLeadFromOwnStore(
+        std::optional<uint64_t> log_ckpt_ts);
+
+    /**
+     * @brief Ends this node's time as a standby: it receives no more writes
+     * from the primary, and those received are applied when this returns.
+     * @param term The node group's new term, which this node leads.
+     */
+    void StopFollowing(int64_t term);
+
+    /**
+     * @brief Whether a standby that becomes the leader can keep its memory,
+     * with the log on.
+     *
+     * The log groups drop the records up to the node group's last checkpoint
+     * and replay the later ones. So the memory must hold every write up to
+     * that checkpoint, and every schema change: these are replayed only while
+     * unfinished. Otherwise the node starts from the data store and the log
+     * alone.
+     *
+     * Call it after RegisterTermWithLog() and StopFollowing(). The node's data
+     * store must have the checkpoint this node evicts by (GetCkptTs()), but may
+     * miss later ones.
+     * @param term The new term.
+     * @param log_ckpt_ts The last checkpoint the log groups have recorded.
+     * @param log_op_ts Their newest multi-stage operation.
+     * @return Whether the memory holds all that the log does not replay.
+     */
+    bool CanKeepStandbyMemory(int64_t term,
+                              uint64_t log_ckpt_ts,
+                              uint64_t log_op_ts);
+
+    /**
+     * @brief Waits until no thread pins the node group's data (PinData()).
+     */
+    void WaitUntilUnpinned();
+
     void ClearCcNodeGroupData();
     bool WaitForShardSyncWithRetry(const size_t shard_idx,
                                    const uint32_t target_node_id,
@@ -157,8 +317,16 @@ private:
 
     std::atomic<bool> is_processing_{false};
     std::atomic<int64_t> requested_subscribe_primary_term_{-1};
+    /** The latest term this node was told to step down from. A leader start at
+     * that term need not wait for anything any more. */
+    std::atomic<int64_t> stopped_term_{-1};
+    /** The cluster configuration's version when this node last subscribed to
+     * a primary. */
+    uint64_t subscribed_config_version_{0};
 
     std::atomic<uint64_t> last_ckpt_ts_;
+    /** See GetLogCkptTs(). */
+    std::atomic<uint64_t> log_ckpt_ts_{0};
 
     // number of threads currently accessing data of this node group, this node
     // group's data cannot be cleared unless pinning_threads_ is 0

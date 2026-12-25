@@ -183,11 +183,17 @@ public:
     CheckClusterScaleStatusResponse::Status CheckClusterScaleStatus(
         uint32_t log_group_id, const std::string &id);
 
-    /*
-     * UpdateCheckpointTs request informs all log groups of this node
-     * group's checkpoint timestamp. Triggerred by checkpointer thread.
+    /**
+     * @brief Tells all log groups this node group's checkpoint timestamp.
+     *
+     * Blocks until each has answered or timed out.
+     * @param cc_node_group_id The node group.
+     * @param term The term of its leader, the caller.
+     * @param checkpoint_timestamp The timestamp of a finished checkpoint.
+     * @return Whether every log group has recorded the timestamp, so that none
+     * will start the node group's replay before it.
      */
-    void UpdateCheckpointTs(uint32_t cc_node_group_id,
+    bool UpdateCheckpointTs(uint32_t cc_node_group_id,
                             int64_t term,
                             uint64_t checkpoint_timestamp);
 
@@ -237,7 +243,36 @@ public:
                        uint32_t log_group_id,
                        uint64_t start_ts);
 
-    /** @brief The deadline of one ReplayLogOnce request, in milliseconds. */
+    /**
+     * @brief Registers a node group's new term with one log group, once,
+     * without asking for the replay: looks up the group's leader (at most 1 s)
+     * and sends the request (deadline kReplayRequestTimeoutMs).
+     *
+     * From then on the log group refuses the checkpoints of older terms, so
+     * what it returns stays true until the new term's first checkpoint.
+     *
+     * @param cc_node_group_id The node group.
+     * @param term The node group's new term.
+     * @param source_ip The address of the node's log replay service.
+     * @param source_port The port of the node's log replay service.
+     * @param log_group_id The log group.
+     * @param[out] last_ckpt_ts The node group's last checkpoint; 0 if none.
+     * @param[out] last_multi_stage_op_ts The commit timestamp of the newest
+     * schema change, range split or cluster scale on record; UINT64_MAX while
+     * one is unfinished, 0 if there is none.
+     * @return true if the log group has registered the term. The outputs are
+     * only set then.
+     */
+    bool RegisterTermOnce(uint32_t cc_node_group_id,
+                          int64_t term,
+                          const std::string &source_ip,
+                          uint16_t source_port,
+                          uint32_t log_group_id,
+                          uint64_t &last_ckpt_ts,
+                          uint64_t &last_multi_stage_op_ts);
+
+    /** @brief The deadline of one request of ReplayLogOnce() or
+     * RegisterTermOnce(), in milliseconds. */
     static constexpr int32_t kReplayRequestTimeoutMs = 2000;
 
     /*
@@ -377,6 +412,16 @@ public:
     void TEST_DropChannel(uint32_t node_id);
 
 private:
+    /**
+     * @brief Sends a ReplayLogRequest to the leader of its log group, once:
+     * looks up the leader (at most 1 s) and sends it (deadline
+     * kReplayRequestTimeoutMs).
+     * @param req Carries the request.
+     * @param[out] resp The leader's answer.
+     * @return true if the leader accepted the request.
+     */
+    bool SendReplayLogRequest(const LogRequest &req, LogResponse &resp);
+
     /**
      * @brief Bundles the data-log WriteLog requests this node sends to one
      * log group into WriteLogBundle RPCs: group commit with a bounded window.

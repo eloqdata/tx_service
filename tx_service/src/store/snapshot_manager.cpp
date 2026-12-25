@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "cc/local_cc_shards.h"
+#include "checkpointer.h"
 
 namespace txservice
 {
@@ -41,8 +42,6 @@ namespace store
 namespace
 {
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-constexpr auto kStandbySnapshotTtl = std::chrono::hours(1);
-
 struct RequestSyncSnapshotAggregate
 {
     bthread::Mutex mux;
@@ -109,10 +108,24 @@ private:
     std::shared_ptr<RequestSyncSnapshotRpcCtx> ctx_;
 };
 
+/**
+ * @brief Tells a standby that the data store now has what its cache lacks, so
+ * that it opens the data store. Does not wait for the answer.
+ * @param ng_id The node group.
+ * @param standby_node_id The standby.
+ * @param standby_term The subscription this is for.
+ * @param snapshot_ts When the data store had it. Orders this request among the
+ * checkpoints that the standby is told about.
+ * @param ckpt_ts The data store holds every write committed before this
+ * timestamp; 0 if not known.
+ * @param aggregate Counts the answers of one round; may be null.
+ * @return Whether the request was sent.
+ */
 bool DispatchRequestSyncSnapshotAsync(uint32_t ng_id,
                                       uint32_t standby_node_id,
                                       int64_t standby_term,
                                       uint64_t snapshot_ts,
+                                      uint64_t ckpt_ts,
                                       RequestSyncSnapshotAggregate *aggregate)
 {
     auto channel = Sharder::Instance().GetCcNodeServiceChannel(standby_node_id);
@@ -130,6 +143,7 @@ bool DispatchRequestSyncSnapshotAsync(uint32_t ng_id,
     rpc_ctx->req.set_standby_node_term(standby_term);
     rpc_ctx->req.set_ng_id(ng_id);
     rpc_ctx->req.set_snapshot_ts(snapshot_ts);
+    rpc_ctx->req.set_ckpt_ts(ckpt_ts);
     rpc_ctx->aggregate = aggregate;
     rpc_ctx->standby_node_id = standby_node_id;
     rpc_ctx->standby_term = standby_term;
@@ -158,17 +172,6 @@ bool DispatchRequestSyncSnapshotAsync(uint32_t ng_id,
 
 void SnapshotManager::Start()
 {
-#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    if (store_hd_ != nullptr)
-    {
-        auto local_ngs = Sharder::Instance().LocalNodeGroups();
-        for (uint32_t ng_id : local_ngs)
-        {
-            store_hd_->DeleteStandbySnapshotsBefore(
-                ng_id, std::numeric_limits<uint64_t>::max());
-        }
-    }
-#endif
     standby_sync_worker_ = std::thread([this] { StandbySyncWorker(); });
     pthread_setname_np(standby_sync_worker_.native_handle(), "ss_standby_sync");
 }
@@ -189,7 +192,6 @@ void SnapshotManager::Shutdown()
 void SnapshotManager::StandbySyncWorker()
 {
     constexpr auto kBlockedTaskRetryInterval = std::chrono::milliseconds(200);
-#ifndef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
     while (true)
     {
         std::unique_lock<std::mutex> lk(standby_sync_mux_);
@@ -216,92 +218,6 @@ void SnapshotManager::StandbySyncWorker()
             standby_sync_cv_.wait_for(lk, kBlockedTaskRetryInterval);
         }
     }
-#else
-    while (true)
-    {
-        std::unique_lock<std::mutex> lk(standby_sync_mux_);
-        std::vector<std::pair<uint32_t, uint64_t>> snapshots_to_delete;
-        CollectExpiredSnapshotsLocked(std::chrono::system_clock::now(),
-                                      &snapshots_to_delete);
-        if (terminated_)
-        {
-            return;
-        }
-        if (!snapshots_to_delete.empty())
-        {
-            lk.unlock();
-            for (const auto &[ng_id, snapshot_ts] : snapshots_to_delete)
-            {
-                store_hd_->DeleteStandbySnapshot(ng_id, snapshot_ts);
-            }
-            continue;
-        }
-
-        if (pending_req_.empty())
-        {
-            const auto deadline = NextSnapshotCleanupDeadlineLocked();
-            if (deadline == std::chrono::system_clock::time_point::max())
-            {
-                standby_sync_cv_.wait(
-                    lk,
-                    [this]
-                    {
-                        return !pending_req_.empty() ||
-                               !snapshot_cleanup_queue_.empty() || terminated_;
-                    });
-            }
-            else
-            {
-                standby_sync_cv_.wait_until(
-                    lk,
-                    deadline,
-                    [this, deadline]
-                    {
-                        return !pending_req_.empty() || terminated_ ||
-                               NextSnapshotCleanupDeadlineLocked() < deadline;
-                    });
-            }
-        }
-
-        if (terminated_)
-        {
-            return;
-        }
-
-        CollectExpiredSnapshotsLocked(std::chrono::system_clock::now(),
-                                      &snapshots_to_delete);
-        if (!snapshots_to_delete.empty())
-        {
-            lk.unlock();
-            for (const auto &[ng_id, snapshot_ts] : snapshots_to_delete)
-            {
-                store_hd_->DeleteStandbySnapshot(ng_id, snapshot_ts);
-            }
-            continue;
-        }
-
-        if (pending_req_.empty())
-        {
-            continue;
-        }
-        assert(!pending_req_.empty());
-        lk.unlock();
-        SyncWithStandby();
-        lk.lock();
-
-        if (terminated_)
-        {
-            return;
-        }
-
-        if (!pending_req_.empty())
-        {
-            // Pending requests are still blocked by subscribe/barrier checks.
-            // Back off to avoid tight checkpoint retry loops.
-            standby_sync_cv_.wait_for(lk, kBlockedTaskRetryInterval);
-        }
-    }
-#endif
 }
 
 bool SnapshotManager::OnSnapshotSyncRequested(
@@ -454,6 +370,7 @@ bool SnapshotManager::OnSnapshotSyncRequested(
                                                 completed_standby_node_id,
                                                 completed_standby_term,
                                                 completed_snapshot_ts,
+                                                /*ckpt_ts=*/0,
                                                 nullptr);
     }
 #endif
@@ -704,46 +621,6 @@ bool SnapshotManager::IsSnapshotSyncCompletedLocked(
 }
 
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-void SnapshotManager::TrackSnapshotLocked(uint32_t ng_id, uint64_t snapshot_ts)
-{
-    snapshot_cleanup_queue_.push_back(
-        {ng_id,
-         snapshot_ts,
-         std::chrono::system_clock::now() + kStandbySnapshotTtl});
-}
-
-void SnapshotManager::CollectExpiredSnapshotsLocked(
-    std::chrono::system_clock::time_point now,
-    std::vector<std::pair<uint32_t, uint64_t>> *snapshots_to_delete)
-{
-    if (snapshots_to_delete == nullptr)
-    {
-        return;
-    }
-
-    while (!snapshot_cleanup_queue_.empty())
-    {
-        const auto &entry = snapshot_cleanup_queue_.front();
-        if (entry.expire_at > now)
-        {
-            break;
-        }
-        snapshots_to_delete->emplace_back(entry.ng_id, entry.snapshot_ts);
-        EraseSnapshotSyncCompletedBySnapshotTsLocked(entry.snapshot_ts);
-        snapshot_cleanup_queue_.pop_front();
-    }
-}
-
-std::chrono::system_clock::time_point
-SnapshotManager::NextSnapshotCleanupDeadlineLocked() const
-{
-    if (snapshot_cleanup_queue_.empty())
-    {
-        return std::chrono::system_clock::time_point::max();
-    }
-    return snapshot_cleanup_queue_.front().expire_at;
-}
-
 bool SnapshotManager::GetCompletedSnapshotTsLocked(
     uint32_t standby_node_id,
     int64_t standby_node_term,
@@ -822,41 +699,7 @@ void SnapshotManager::EraseSnapshotSyncCompletedByNodeLocked(
 #endif
 }
 
-#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-void SnapshotManager::EraseSnapshotSyncCompletedBySnapshotTsLocked(
-    uint64_t snapshot_ts)
-{
-    for (auto node_it = completed_snapshot_term_and_ts_.begin();
-         node_it != completed_snapshot_term_and_ts_.end();)
-    {
-        auto &term_and_ts = node_it->second;
-        for (auto term_it = term_and_ts.begin(); term_it != term_and_ts.end();)
-        {
-            if (term_it->second == snapshot_ts)
-            {
-                term_it = term_and_ts.erase(term_it);
-            }
-            else
-            {
-                ++term_it;
-            }
-        }
-
-        if (term_and_ts.empty())
-        {
-            node_it = completed_snapshot_term_and_ts_.erase(node_it);
-        }
-        else
-        {
-            ++node_it;
-        }
-    }
-}
-#endif
-
 // If kvstore is enabled, we must flush data in-memory to kvstore firstly.
-// For non-shared kvstore, also we create and send the snapshot to standby
-// nodes.
 // Then, notify standby nodes that data committed before subscribe timepoint
 // has been flushed to kvstore. (standby nodes begin fetch record from
 // kvstore on cache miss).
@@ -883,7 +726,6 @@ void SnapshotManager::SyncWithStandby()
         subscription_barrier_.clear();
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
         completed_snapshot_term_and_ts_.clear();
-        snapshot_cleanup_queue_.clear();
 #else
         completed_snapshot_terms_.clear();
 #endif
@@ -892,7 +734,13 @@ void SnapshotManager::SyncWithStandby()
 
     uint32_t current_subscribe_id = Sharder::Instance().GetCurrentSubscribeId();
 
-    uint64_t cur_ckpt_ts = GetCurrentCheckpointTs(node_group);
+    // Without shared storage the standby gets a copy of the data store and then
+    // every checkpoint (BackupPusher). Nothing is flushed for it here: a flush
+    // would wait for the table lock of a schema change that waits for this very
+    // copy.
+    const bool pushes_to_backups = store_hd_->PushesToBackups();
+    uint64_t cur_ckpt_ts =
+        pushes_to_backups ? 0 : GetCurrentCheckpointTs(node_group);
 
     std::vector<PendingSnapshotSyncTask> tasks;
 
@@ -925,6 +773,36 @@ void SnapshotManager::SyncWithStandby()
                 return;
             }
 
+            // The checkpoint that the standby can start from.
+            uint64_t ckpt_ts = cur_ckpt_ts;
+            if (pushes_to_backups)
+            {
+                const auto &req = pending_task.req;
+                BackupNode backup;
+                uint16_t port = 0;
+                Sharder::Instance().GetNodeAddress(
+                    pending_node_id, backup.host_, port);
+                backup.node_id_ = pending_node_id;
+                backup.user_ = req.user();
+                backup.store_paths_ = req.dest_path();
+                BackupPusher &pusher =
+                    Sharder::Instance().GetCheckpointer()->GetBackupPusher();
+                pusher.AddBackup(node_group,
+                                 leader_term,
+                                 backup,
+                                 pending_task_standby_node_term);
+                const std::optional<uint64_t> stored = pusher.StoredCkptTs(
+                    pending_node_id, pending_task_standby_node_term);
+                ckpt_ts = stored.value_or(0);
+                if (stored.has_value() &&
+                    ckpt_ts <= pending_task.subscription_active_tx_max_ts)
+                {
+                    // All that is missing. Limits how often it is granted.
+                    Sharder::Instance().GetCheckpointer()->Notify(
+                        true, "standby_has_copy");
+                }
+            }
+
             bool covered = true;
             uint32_t pending_task_subscribe_id =
                 SubscribeIdFromStandbyTerm(pending_task_standby_node_term);
@@ -938,16 +816,16 @@ void SnapshotManager::SyncWithStandby()
                     << pending_task_subscribe_id << ". Wait for next round";
                 covered = false;
             }
-            else if (cur_ckpt_ts <= pending_task.subscription_active_tx_max_ts)
+            else if (ckpt_ts <= pending_task.subscription_active_tx_max_ts)
             {
-                LOG(INFO) << "Current checkpoint ts " << cur_ckpt_ts
-                          << " does not pass subscription barrier ts "
-                          << pending_task.subscription_active_tx_max_ts
-                          << " for standby node #"
-                          << pending_task.req.standby_node_id()
-                          << ", standby term "
-                          << pending_task.req.standby_node_term()
-                          << ". Wait for next round";
+                LOG_IF(INFO, !pushes_to_backups)
+                    << "Current checkpoint ts " << ckpt_ts
+                    << " does not pass subscription barrier ts "
+                    << pending_task.subscription_active_tx_max_ts
+                    << " for standby node #"
+                    << pending_task.req.standby_node_id() << ", standby term "
+                    << pending_task.req.standby_node_term()
+                    << ". Wait for next round";
                 covered = false;
             }
 
@@ -962,6 +840,7 @@ void SnapshotManager::SyncWithStandby()
             // pending_req_, because completion logic still needs the original
             // standby term to decide whether the queued task is stale.
             tasks.emplace_back(pending_task);
+            tasks.back().ckpt_ts_ = ckpt_ts;
 
             // Keep the request entry so completion logic can check whether it
             // needs to stay queued, but make sure to advance the iterator so we
@@ -976,38 +855,27 @@ void SnapshotManager::SyncWithStandby()
         return;
     }
 
-    bool ckpt_res = this->RunOneRoundCheckpoint(node_group, leader_term);
-    if (!ckpt_res)
+    if (!pushes_to_backups &&
+        !this->RunOneRoundCheckpoint(node_group, leader_term))
     {
         // Data flush failed. Retry on next run.
         LOG(ERROR) << "Failed to do checkpoint on SyncWithStandby";
         return;
     }
 
-    std::vector<std::string> snapshot_files;
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    // Create a fresh standby snapshot after the checkpoint completed.
-    const uint64_t standby_snapshot_ts = static_cast<uint64_t>(
+    // The standby opens the newest data. A later checkpoint may add to it
+    // meanwhile: the standby skips the forwarded writes that its data store
+    // already has.
+    const uint64_t synced_ts = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::system_clock::now().time_since_epoch())
             .count());
-    bool res = store_hd_->CreateSnapshotForStandby(
-        node_group, snapshot_files, standby_snapshot_ts);
-    if (!res)
-    {
-        LOG(ERROR) << "Failed to create snpashot for sync with standby";
-        return;
-    }
-    {
-        std::unique_lock<std::mutex> lk(standby_sync_mux_);
-        TrackSnapshotLocked(node_group, standby_snapshot_ts);
-    }
-    DLOG(INFO) << "SyncWithStandby created standby snapshot, ng_id="
-               << node_group << ", term=" << leader_term
-               << ", snapshot_ts=" << standby_snapshot_ts;
     size_t sync_snapshot_rpc_count = 0;
     size_t sync_snapshot_success = 0;
     RequestSyncSnapshotAggregate sync_snapshot_agg;
+#else
+    std::vector<std::string> snapshot_files;
 #endif
 
     for (auto &task : tasks)
@@ -1051,8 +919,6 @@ void SnapshotManager::SyncWithStandby()
             succ = store_hd_->SendSnapshotToRemote(
                 req.ng_id(), req_primary_term, snapshot_files, remote_dest);
         }
-#else
-        assert(snapshot_files.empty());
 #endif
 
         if (succ)
@@ -1063,7 +929,8 @@ void SnapshotManager::SyncWithStandby()
                 DispatchRequestSyncSnapshotAsync(req.ng_id(),
                                                  req.standby_node_id(),
                                                  req.standby_node_term(),
-                                                 standby_snapshot_ts,
+                                                 synced_ts,
+                                                 task.ckpt_ts_,
                                                  &sync_snapshot_agg);
             if (notify_succ)
             {
@@ -1137,7 +1004,7 @@ void SnapshotManager::SyncWithStandby()
             {
                 std::unique_lock<std::mutex> lk(standby_sync_mux_);
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-                const uint64_t completed_snapshot_ts = standby_snapshot_ts;
+                const uint64_t completed_snapshot_ts = synced_ts;
 #else
                 const uint64_t completed_snapshot_ts = 0;
 #endif
@@ -1201,9 +1068,9 @@ void SnapshotManager::SyncWithStandby()
 #endif
 
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    DLOG(INFO) << "SyncWithStandby dispatched bootstrap snapshot, ng_id="
-               << node_group << ", term=" << leader_term
-               << ", current_snapshot_ts=" << standby_snapshot_ts
+    DLOG(INFO) << "SyncWithStandby told the standbys to open the data store, "
+               << "ng_id=" << node_group << ", term=" << leader_term
+               << ", snapshot_ts=" << synced_ts
                << ", sync_snapshot_rpc_count=" << sync_snapshot_rpc_count
                << ", sync_snapshot_success=" << sync_snapshot_success;
 #endif
@@ -1285,17 +1152,7 @@ bool SnapshotManager::RunOneRoundCheckpoint(uint32_t node_group,
         }
     }
 
-    std::unique_lock<std::mutex> task_sender_lk(data_sync_status->mux_);
-    if (data_sync_status->EndEnqueuingLocked())
-    {
-        data_sync_status->FinishLocked(nullptr);
-    }
-
-    // Waiting for the flush task to be completed.
-    data_sync_status->cv_.wait(
-        task_sender_lk,
-        [&data_sync_status]
-        { return data_sync_status->unfinished_tasks_ == 0; });
+    local_shards.EndEnqueuingAndWait(*data_sync_status);
 
     DLOG_IF(WARNING, data_sync_status->err_code_ != CcErrorCode::NO_ERROR)
         << "SyncWithStandby for node_group: " << node_group

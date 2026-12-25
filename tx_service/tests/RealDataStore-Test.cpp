@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -40,9 +41,13 @@
 #elif defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB_CLOUD_S3)
 #include "eloq_data_store_service/rocksdb_cloud_data_store_factory.h"
 #include "eloq_data_store_service/rocksdb_config.h"
+#elif defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB)
+#include "eloq_data_store_service/rocksdb_config.h"
+#include "eloq_data_store_service/rocksdb_data_store_factory.h"
 #endif
 #include "eloq_string_key_record.h"
 #include "harness/port_util.h"
+#include "harness/test_node.h"
 
 using namespace txservice;
 
@@ -64,8 +69,10 @@ std::string RequireEnvironment(std::string_view name)
 }
 #endif
 
-std::shared_ptr<DataSyncTask> MakeTask(const TableName &table_name,
-                                       int64_t term)
+std::shared_ptr<DataSyncTask> MakeTask(
+    const TableName &table_name,
+    int64_t term,
+    std::shared_ptr<DataSyncStatus> status = nullptr)
 {
     return std::make_shared<DataSyncTask>(table_name,
                                           /*id=*/0,
@@ -73,7 +80,7 @@ std::shared_ptr<DataSyncTask> MakeTask(const TableName &table_name,
                                           /*ng_id=*/1,
                                           term,
                                           /*data_sync_ts=*/100,
-                                          /*status=*/nullptr,
+                                          std::move(status),
                                           /*is_dirty=*/false,
                                           /*need_adjust_ts=*/false,
                                           /*hres=*/nullptr);
@@ -96,14 +103,15 @@ std::unique_ptr<FlushTaskEntry> MakeFlushEntry(
 FlushRecord MakeObjectRecord(int key,
                              RecordStatus status,
                              uint64_t commit_ts,
-                             int32_t partition_id)
+                             int32_t partition_id,
+                             uint64_t ttl = UINT64_MAX)
 {
     std::shared_ptr<TxRecord> payload;
     if (status == RecordStatus::Normal)
     {
         auto record = std::make_shared<BlobTxRecord>();
         record->value_ = "value-" + std::to_string(key);
-        record->ttl_ = UINT64_MAX;
+        record->ttl_ = ttl;
         payload = std::move(record);
     }
     return FlushRecord(
@@ -171,10 +179,10 @@ EloqDS::remote::DataStoreError ReadKey(EloqDS::DataStoreService &service,
                                        std::string_view table_name,
                                        int32_t partition_id,
                                        int key,
-                                       uint64_t &record_ts)
+                                       uint64_t &record_ts,
+                                       std::string &record,
+                                       uint64_t &ttl)
 {
-    std::string record;
-    uint64_t ttl = 0;
     EloqDS::remote::CommonResult result;
     const std::string key_string = std::to_string(key);
     auto completion = std::make_shared<ReadCompletionState>();
@@ -191,6 +199,26 @@ EloqDS::remote::DataStoreError ReadKey(EloqDS::DataStoreService &service,
     std::unique_lock lock(completion->mutex_);
     completion->cv_.wait(lock, [&] { return completion->done_; });
     return static_cast<EloqDS::remote::DataStoreError>(result.error_code());
+}
+
+EloqDS::remote::DataStoreError ReadKey(EloqDS::DataStoreService &service,
+                                       std::string_view table_name,
+                                       int32_t partition_id,
+                                       int key,
+                                       uint64_t &record_ts)
+{
+    std::string record;
+    uint64_t ttl = 0;
+    return ReadKey(
+        service, table_name, partition_id, key, record_ts, record, ttl);
+}
+
+/** Whether ELOQ_RUN_REAL_STORE_TEST allows these tests to do real IO. */
+bool RunRealStore()
+{
+    const char *run_real_store =
+        std::getenv(std::string(kRunRealStoreEnv).c_str());
+    return run_real_store != nullptr && std::string_view(run_real_store) == "1";
 }
 
 class RealStoreFixture
@@ -229,6 +257,9 @@ public:
                << "rocksdb_cloud_db_file_deletion_delay_sec=0\n"
                << "rocksdb_cloud_run_purger=false\n"
                << "rocksdb_cloud_warm_up_thread_num=1\n";
+#elif defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB)
+        config << "rocksdb_write_buffer_size=4MB\n"
+               << "rocksdb_target_file_size_base=4MB\n";
 #endif
         config.close();
 
@@ -311,6 +342,10 @@ private:
             rocksdb_config,
             cloud_config,
             /*tx_enable_cache_replacement=*/false);
+#elif defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB)
+        return std::make_unique<EloqDS::RocksDBDataStoreFactory>(
+            EloqDS::RocksDBConfig(config, dir_.string()),
+            /*tx_enable_cache_replacement=*/false);
 #else
         throw std::runtime_error("unsupported real-store test backend");
 #endif
@@ -380,15 +415,14 @@ private:
 TEST_CASE("production datastore persists only newest-term checkpoint data",
           "[real-datastore][checkpoint-flush]")
 {
-    const char *run_real_store =
-        std::getenv(std::string(kRunRealStoreEnv).c_str());
-    if (run_real_store == nullptr || std::string_view(run_real_store) != "1")
+    if (!RunRealStore())
     {
         SKIP("set ELOQ_RUN_REAL_STORE_TEST=1 to run production datastore IO");
     }
 
-#if !defined(DATA_STORE_TYPE_ELOQDSS_ELOQSTORE) && \
-    !defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB_CLOUD_S3)
+#if !defined(DATA_STORE_TYPE_ELOQDSS_ELOQSTORE) &&        \
+    !defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB_CLOUD_S3) && \
+    !defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB)
     SKIP("the configured datastore is not covered by this integration test");
 #else
     RealStoreFixture fixture;
@@ -515,5 +549,166 @@ TEST_CASE("production datastore persists only newest-term checkpoint data",
     verify();
     fixture.RestartWithoutVolatileCloudState();
     verify();
+#endif
+}
+
+TEST_CASE("production datastore keeps the deletes of a flush during recovery",
+          "[real-datastore][recovery-delete]")
+{
+    if (!RunRealStore())
+    {
+        SKIP("set ELOQ_RUN_REAL_STORE_TEST=1 to run production datastore IO");
+    }
+
+#if !defined(DATA_STORE_TYPE_ELOQDSS_ELOQSTORE) &&        \
+    !defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB_CLOUD_S3) && \
+    !defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB)
+    SKIP("the configured datastore is not covered by this integration test");
+#else
+    // A DataSyncStatus reports to the checkpointer of a running node.
+    // Its core count matches the worker threads that RealStoreFixture sets.
+    txservice::test::TestNode node(
+        txservice::test::TestNodeOptions{}.CoreNum(4));
+    RealStoreFixture fixture;
+    REQUIRE(fixture.Client().KeepsRecoveryDeletes());
+
+    constexpr std::string_view kKvTable = "eloqkv_real_recovery";
+    constexpr int kDeleted = 1;
+    constexpr int kExpired = 2;
+    constexpr int kRewritten = 3;
+    constexpr int kKept = 4;
+    const TableName table{std::string_view("real_recovery"),
+                          TableType::Primary,
+                          TableEngine::EloqKv};
+    const uint64_t now = LocalCcShards::ClockTsInMillseconds();
+
+    auto flush = [&](bool during_recovery, std::vector<FlushRecord> records)
+    {
+        auto status =
+            std::make_shared<DataSyncStatus>(/*node_group_id=*/1,
+                                             /*node_group_term=*/10,
+                                             /*need_truncate_log=*/false,
+                                             DataSyncStatus::Origin::Checkpoint,
+                                             during_recovery);
+        FlushTaskEntryMap flush_task;
+        flush_task.try_emplace(kKvTable).first->second.push_back(MakeFlushEntry(
+            MakeTask(table, /*term=*/10, std::move(status)),
+            std::make_unique<std::vector<FlushRecord>>(std::move(records))));
+        REQUIRE(fixture.Client().PutAll(flush_task));
+    };
+
+    std::vector<FlushRecord> objects;
+    for (int key : {kDeleted, kExpired, kRewritten, kKept})
+    {
+        objects.push_back(MakeObjectRecord(
+            key, RecordStatus::Normal, /*commit_ts=*/1000, /*partition_id=*/0));
+    }
+    flush(/*during_recovery=*/false, std::move(objects));
+
+    std::vector<FlushRecord> changes;
+    changes.push_back(
+        MakeObjectRecord(kDeleted, RecordStatus::Deleted, 2001, 0));
+    changes.push_back(
+        MakeObjectRecord(kExpired, RecordStatus::Normal, 2002, 0, now - 1));
+    changes.push_back(
+        MakeObjectRecord(kRewritten, RecordStatus::Deleted, 2003, 0));
+    flush(/*during_recovery=*/true, std::move(changes));
+
+    std::vector<FlushRecord> rewrite;
+    rewrite.push_back(
+        MakeObjectRecord(kRewritten, RecordStatus::Normal, 3003, 0));
+    flush(/*during_recovery=*/false, std::move(rewrite));
+
+    const auto persist = [&fixture, kKvTable]
+    {
+        if (fixture.Client().NeedPersistKV())
+        {
+            REQUIRE(fixture.Client().PersistKV({std::string(kKvTable)}));
+        }
+    };
+    persist();
+
+    auto verify = [&]
+    {
+        for (int key : {kDeleted, kExpired, kRewritten, kKept})
+        {
+            CAPTURE(key);
+            uint64_t record_ts = 0;
+            uint64_t ttl = 0;
+            std::string record;
+            REQUIRE(ReadKey(fixture.Service(),
+                            kKvTable,
+                            /*partition_id=*/0,
+                            key,
+                            record_ts,
+                            record,
+                            ttl) == EloqDS::remote::DataStoreError::NO_ERROR);
+            // An empty value is a deleted key. An object that has expired is
+            // kept like it.
+            REQUIRE(record.empty() == (key == kDeleted));
+            REQUIRE(record_ts == (key == kDeleted || key == kExpired
+                                      ? 2000 + key
+                                  : key == kRewritten ? 3003
+                                                      : 1000));
+#if !defined(DATA_STORE_TYPE_ELOQDSS_ELOQSTORE)
+            // EloqStore keeps the TTL to itself.
+            REQUIRE(ttl == (key == kDeleted   ? RecoveryDeleteExpireTs(2001)
+                            : key == kExpired ? now - 1
+                                              : UINT64_MAX));
+#endif
+        }
+    };
+    verify();
+    fixture.RestartWithoutVolatileCloudState();
+    verify();
+
+    // A finished checkpoint is not enough for the store to drop anything: the
+    // log has to record it.
+    Sharder &sharder = Sharder::Instance();
+    const uint64_t ckpt_ts = (now + 1000) * 1000;
+    const auto touch = [&](uint64_t commit_ts)
+    {
+        std::vector<FlushRecord> records;
+        records.push_back(MakeObjectRecord(
+            /*key=*/9, RecordStatus::Normal, commit_ts, /*partition_id=*/0));
+        flush(/*during_recovery=*/false, std::move(records));
+        persist();
+    };
+    sharder.UpdateNodeGroupCkptTs(0, ckpt_ts);
+    REQUIRE(sharder.NodeGroupExpiryClock(0) == 0);
+    touch(4000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    verify();
+
+#if defined(DATA_STORE_TYPE_ELOQDSS_ELOQSTORE)
+    // Then the next write to the partition drops the deleted and the expired
+    // key. (RocksDB drops them in its next compaction.)
+    sharder.UpdateNodeGroupLogCkptTs(0, ckpt_ts);
+    REQUIRE(sharder.NodeGroupExpiryClock(0) == now + 999);
+    touch(5000);
+    const auto read = [&](int key)
+    {
+        uint64_t record_ts = 0;
+        uint64_t ttl = 0;
+        std::string record;
+        return ReadKey(
+            fixture.Service(), kKvTable, 0, key, record_ts, record, ttl);
+    };
+    for (int key : {kDeleted, kExpired})
+    {
+        CAPTURE(key);
+        for (int i = 0;
+             i < 1000 && read(key) == EloqDS::remote::DataStoreError::NO_ERROR;
+             ++i)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        REQUIRE(read(key) == EloqDS::remote::DataStoreError::KEY_NOT_FOUND);
+    }
+    for (int key : {kRewritten, kKept})
+    {
+        REQUIRE(read(key) == EloqDS::remote::DataStoreError::NO_ERROR);
+    }
+#endif
 #endif
 }

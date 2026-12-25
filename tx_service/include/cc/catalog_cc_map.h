@@ -323,15 +323,10 @@ public:
         assert(req.IsLocal());
 
         uint32_t ng_id = req.NodeGroupId();
-        int64_t ng_term = Sharder::Instance().LeaderTerm(ng_id);
+        int64_t ng_term = req.IsInRecovering()
+                              ? Sharder::Instance().LeaderOrCandidateTerm(ng_id)
+                              : Sharder::Instance().LeaderTerm(ng_id);
         ng_term = std::max(ng_term, Sharder::Instance().StandbyNodeTerm());
-
-        if (req.IsInRecovering())
-        {
-            ng_term = ng_term > 0
-                          ? ng_term
-                          : Sharder::Instance().CandidateLeaderTerm(ng_id);
-        }
 
         CODE_FAULT_INJECTOR("term_CatalogCcMap_Execute_ReadCc", {
             LOG(INFO) << "FaultInject  term_CatalogCcMap_Execute_ReadCc";
@@ -2399,8 +2394,7 @@ private:
                                     ng_id,
                                     catalog_entry.dirty_schema_.get(),
                                     dirty_version);
-            if (shard_->core_id_ == 0 &&
-                !shard_->GetSubscribedStandbys().empty())
+            if (shard_->core_id_ == 0 && shard_->HasSubscribedStandby())
             {
                 ForwardTruncateToStandbys(
                     req, table_key, catalog_entry, ng_term);
@@ -2749,7 +2743,7 @@ private:
                                    const CatalogEntry &catalog_entry,
                                    int64_t ng_term)
     {
-        auto forward_entry_ptr = std::make_unique<StandbyForwardEntry>();
+        auto forward_entry_ptr = shard_->NewStandbyForwardEntry();
         StandbyForwardEntry *forward_entry = forward_entry_ptr.get();
         auto *forward_req = &forward_entry->Request();
         forward_req->set_primary_leader_term(ng_term);

@@ -66,9 +66,19 @@ enum class MemoryWait : uint8_t
      * Never rejected for waiting, however many checkpoint cycles conclude;
      * re-enqueued when a slice load it waits on runs out of memory. For the
      * requests that must be applied: log replay (ReplayLogCc) and a write
-     * forwarded to a standby (KeyObjectStandbyForwardCc).
+     * forwarded to a standby (KeyObjectStandbyForwardCc). The memory that
+     * parked forwarded writes hold is bounded instead
+     * (CcRequestBase::ParkedBytes()).
      */
     kUnbounded,
+    /**
+     * Never rejected either, but applied above the shard's memory limit once
+     * it has stayed parked across FLAGS_shard_memory_wait_ckpt_cycles
+     * concluded checkpoint cycles (CcShard::LetReplayExceedMemoryLimit()).
+     * For the log replay of object tables: a recovery that cannot free memory
+     * would otherwise never finish.
+     */
+    kOverLimit,
 };
 
 /**
@@ -151,6 +161,17 @@ public:
         memory_park_stamp_ = stamp;
     }
 
+    /**
+     * @brief Ends the current attempt: the next park counts as the first one.
+     *
+     * For a request that applies several records and waits for memory for each
+     * of them. Only the shard that executes the request calls this.
+     */
+    void ClearMemoryParkStamp()
+    {
+        memory_park_stamp_ = 0;
+    }
+
     TxNumber Txn() const
     {
         return tx_number_;
@@ -191,6 +212,35 @@ public:
     virtual MemoryWait MemoryWaitPolicy() const
     {
         return MemoryWait::kBounded;
+    }
+
+    /**
+     * @brief The shard memory this request itself holds while it is parked
+     * for memory.
+     *
+     * The shard adds it up over its parked requests (CcShard::ParkedBytes())
+     * to bound what they hold, since that memory is not available for the
+     * cache and comes back only when the requests finish. The value must not
+     * change while the request is parked.
+     * @return Bytes; 0 unless the request type says otherwise.
+     */
+    virtual size_t ParkedBytes() const
+    {
+        return 0;
+    }
+
+    /**
+     * @brief Whether a request parked for shard memory can now finish without
+     * any.
+     *
+     * CcShard::ReleaseParkedNeedingNoMemory() asks each parked request after
+     * an event that may have changed the answer, and re-enqueues those that
+     * say yes, whatever the heap's state.
+     * @return false unless the request type says otherwise.
+     */
+    virtual bool FinishesWithoutMemory()
+    {
+        return false;
     }
 
 protected:

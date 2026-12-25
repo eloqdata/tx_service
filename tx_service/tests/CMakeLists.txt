@@ -73,6 +73,8 @@ set(CATCH_MAIN_TESTS
     CheckpointMetricsState-Test
     CheckpointFlush-Test
     FetchRecordCc-Test
+    RecoveryReplay-Test
+    ExpiryClock-Test
     RangeSplitCheckpoint-Test
     RangeSplitWrite-Test
     RealDataStore-Test
@@ -80,6 +82,9 @@ set(CATCH_MAIN_TESTS
     AcquireAllError-Test
     StandbyForward-Test
     StandbyHistory-Test
+    StandbyTakeover-Test
+    LeaderStart-Test
+    BackupPusher-Test
     ApplyResponseBoundary-Test
     RemoteUploadTxCommands-Test
     TransactionImageLifetime-Test

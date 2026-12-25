@@ -49,16 +49,23 @@ The EloqStore engine is a separate submodule with its own architecture
 documentation. At this layer, only its `DataStore` adapter and the
 `DataStoreHandler`/EloqDSS integration contract are authoritative. A node runs
 one EloqStore, owned by the factory and started with the first data store, and
-that store hosts every data shard the node leads: opening a data shard
-attaches it at its term (`EloqStore::AttachShard`) and closing it detaches it,
-while the other shards keep serving, so the node has one buffer pool, fd
-budget and cache quota however many node groups it leads. RocksDB backends
+that store hosts every data shard the node leads: opening a data shard attaches
+it at its term (`EloqStore::AttachShard`) and closing it detaches it, while the
+other shards keep serving, so the node has one buffer pool, fd budget and cache
+quota however many node groups it leads. The factory also finds the largest term
+in a data shard's existing data (`DataStoreFactory::LargestTerm`), which the
+shard's next term must not be below ([06](06-distribution-and-clustering.md)); a
+single node, which has no elections, opens its shards at that term. A standby
+opens the primary's data shard at the primary's term, but only to read it
+(`DataStore::StartDB` with `read_only`): on shared storage it writes nothing.
+Local files that carry terms are opened in EloqStore's standby mode even on a
+single node, since its plain local mode only looks for term 0. RocksDB backends
 give each data shard a database of its own, but EloqStore keeps every shard's
 partitions side by side, so each request names its data shard and the
-storage-wide sweeps (cloud prewarm, archives for backups and standby
-snapshots, branches, a global reopen) consult a filter for the partitions of
-that shard's buckets, set before every attach (`SetPartitionBuckets`);
-ordinary reads and writes do not.
+storage-wide sweeps (cloud prewarm, archives for backups and pushes, branches,
+a global reopen) consult a filter for the partitions of that shard's buckets,
+set before every attach (`SetPartitionBuckets`); ordinary reads and writes do
+not.
 
 EloqDSS can run as a separate brpc service or be colocated with the tx service.
 The client resolves a KV partition to a DSS shard and current owner. A colocated
@@ -123,6 +130,32 @@ count as flushed and become evictable. Lower-term tasks in a merged flush are ex
 from both datastore work and checkpoint publication. NG checkpoint timestamps
 and WAL truncation still wait for the entire included round to succeed.
 
+A flush during leader recovery stores a deleted object with the delete's commit
+timestamp, and with an expiry at that time, because the replay may still bring
+older records of the key ([07](07-durability-and-recovery.md)). The EloqDSS
+client stores an empty value, which an object never has otherwise; the embedded
+RocksDB handler sets its value's deleted flag. Point reads report the key as
+deleted at that timestamp and bucket scans skip it. A handler declares this
+support with `KeepsRecoveryDeletes()`; without it, it gets no flush during
+recovery.
+
+## Expired records
+
+A store never decides by the machine's clock what has expired. Each write request
+carries `expiry_clock`, in ms: records whose expiry is at or before it may be
+dropped, and 0 lets none go. It follows the last checkpoint that the log has
+recorded ([07](07-durability-and-recovery.md)).
+
+- EloqStore uses it for the batch itself and for the cleanup that the batch
+  triggers, so only partitions that are written to get cleaned up.
+- The RocksDB stores remember the clock of the latest write, 0 after opening the
+  database, and drop expired records in compactions
+  (`TTLCompactionFilter`). The embedded handler has one database for all NGs of
+  the node and uses their earliest clock (`Sharder::LocalExpiryClock()`).
+
+Until it is dropped, an expired object reads like any other in a point read,
+since the object carries its TTL. Bucket scans skip it.
+
 This distinction between entry-level progress and the NG-wide truncation
 boundary is the central contract between `DataStoreHandler` and the durability
 layer.
@@ -147,6 +180,16 @@ The interface exposes snapshot creation, transport, installation, and cleanup
 for standby bootstrap and backup. Concrete support is backend-dependent and is
 reported through backend behavior and capability methods; generic code must not
 assume every handler implements every snapshot mode.
+
+A handler whose data lives on each node's own disks returns true from
+`PushesToBackups()`. The tx service then keeps a replica on every backup through
+`PushToBackup` and `InstallPushed`, and a record of whether a node's store has
+ever been complete through `ReadHasFullCopy` / `WriteHasFullCopy`
+([standby_replication_protocol.md](standby_replication_protocol.md)). Only
+EloqStore without shared storage does. Requests that change the store outside a
+checkpoint, which are `DropTable` and batch writes without `skip_wal`, end
+through the function set with `SetFinishOnBackups`, once every backup has the
+change. So does `FlushData`, for the writes with `skip_wal` before it.
 
 Leader and follower hooks allow the backend to open, close, or refresh NG-local
 state in step with tx-service terms. The tx layer pins NG ownership across work
@@ -186,4 +229,5 @@ term writable again.
 | Checkpoint data sync depends on `PutAll` and the optional persistence barrier | `tx_service/src/cc/local_cc_shards.cpp`; `tx_service/include/data_sync_task.h`; `tx_service/src/data_sync_task.cpp`; `tx_service/src/checkpointer.cpp` |
 | Cache-miss requests are coalesced, retained across retry, and safely recycled or destroyed | `tx_service/include/cc/cc_req_misc.h`; `tx_service/src/cc/cc_req_misc.cpp`; `tx_service/include/cc/cc_shard.h`; `tx_service/src/cc/cc_shard.cpp` |
 | Range loads and MVCC archive reads cross the same handler boundary | `tx_service/src/cc/range_slice.cpp`; `tx_service/include/store/data_store_handler.h`; `store_handler/data_store_service_scanner.cpp` |
+| Stores drop expired records by the write request's clock | `store_handler/eloq_data_store_service/ds_request.proto` (`expiry_clock`); `store_handler/eloq_data_store_service/eloq_store_data_store.cpp`; `store_handler/eloq_data_store_service/rocksdb_data_store_common.cpp`; `store_handler/rocksdb_handler.cpp`; `tx_service/tests/TTLCompactionFilter-Test.cpp`; `tx_service/tests/RealDataStore-Test.cpp` |
 | The in-process DSS request path is covered by store read/write/scan tests | `tx_service/tests/MemDataStore-Test.cpp`; `tx_service/tests/TTLCompactionFilter-Test.cpp` |

@@ -130,7 +130,8 @@ DEFINE_uint32(eloq_store_prewarm_task_count,
               "EloqStore prewarm task count per shard.");
 DEFINE_uint32(eloq_store_auto_reopen_pending_time_sec,
               10,
-              "EloqStore auto-reopen pending time in seconds.");
+              "How long a read that needs newer data than EloqStore has waits "
+              "before EloqStore reloads the partition, in seconds.");
 DEFINE_bool(eloq_store_reuse_local_files,
             true,
             "EloqStore reuse local files in cloud mode");

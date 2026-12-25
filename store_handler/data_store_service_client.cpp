@@ -35,7 +35,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -59,9 +61,9 @@
 #include "tx_service/include/sequences/sequences.h"
 
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
+#include "eloq_data_store_service/eloqstore/include/utils.h"
 #include "gflags/gflags.h"
 DECLARE_string(eloq_store_data_path_list);
-DECLARE_string(tx_standby_ip_port_list);
 #endif
 
 namespace EloqDS
@@ -254,6 +256,7 @@ bool DataStoreServiceClient::Connect()
     {
         return true;
     }
+    creating_prebuilt_tables_.store(true, std::memory_order_release);
     bool succeed = false;
     for (int retry = 1; retry <= 5 && !succeed; retry++)
     {
@@ -267,6 +270,7 @@ bool DataStoreServiceClient::Connect()
             succeed = true;
         }
     }
+    creating_prebuilt_tables_.store(false, std::memory_order_release);
     return succeed;
 }
 
@@ -3895,33 +3899,6 @@ bool DataStoreServiceClient::CreateSnapshotForBackup(
     return !callback_data->HasError();
 }
 
-bool DataStoreServiceClient::CreateSnapshotForStandby(
-    uint32_t ng_id,
-    std::vector<std::string> &snapshot_files,
-    uint64_t snapshot_ts)
-{
-#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    if (!bind_data_shard_with_ng_ || data_store_service_ == nullptr)
-    {
-        return false;
-    }
-    DLOG(INFO) << "CreateSnapshotForStandby begin, generated_snapshot_ts="
-               << snapshot_ts;
-    const bool ok = data_store_service_->CreateSnapshotForStandby(
-        ng_id, ng_id, snapshot_ts);
-    snapshot_files.clear();
-    DLOG(INFO) << "CreateSnapshotForStandby success, snapshot_ts="
-               << snapshot_ts << ", snapshot_files=" << snapshot_files.size()
-               << ", ok=" << ok;
-    return ok;
-#else
-    (void) ng_id;
-    (void) snapshot_files;
-    (void) snapshot_ts;
-    return false;
-#endif
-}
-
 /**
  * @brief Internal method for creating snapshots for backup operations.
  *
@@ -4025,6 +4002,7 @@ bool DataStoreServiceClient::OnLeaderStart(uint32_t ng_id,
 
     if (data_store_service_ != nullptr)
     {
+        std::lock_guard<bthread::Mutex> lk(open_data_store_mux_);
         // If the node is standby, close the data store opened before.
         data_store_service_->CloseDataStore(ng_id);
 
@@ -4040,15 +4018,9 @@ bool DataStoreServiceClient::OnLeaderStart(uint32_t ng_id,
             << "bucket_ids is empty, ng_id: " << ng_id;
         // Binded data store shard with ng.
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-        const bool enable_local_standby =
-            !FLAGS_tx_standby_ip_port_list.empty();
+        // Another candidate can write its copy of the data later on.
         data_store_service_->SetEnableLocalStandbyForEloqStore(
-            enable_local_standby);
-        data_store_service_->ClearStandbySnapshotPayloadForEloqStore(ng_id);
-        DLOG(INFO) << "OnLeaderStart reset eloqstore standby snapshot payload, "
-                   << "enable_local_standby=" << enable_local_standby
-                   << ", tx_standby_ip_port_list="
-                   << FLAGS_tx_standby_ip_port_list;
+            !txservice::Sharder::Instance().OtherCandidates(ng_id).empty());
 #endif
         data_store_service_->OpenDataStore(ng_id, std::move(bucket_ids), term);
     }
@@ -4096,15 +4068,21 @@ void DataStoreServiceClient::OnStartFollowing(uint32_t ng_id,
     if (data_store_service_ != nullptr)
     {
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-        const bool enable_local_standby =
-            !FLAGS_tx_standby_ip_port_list.empty();
-        data_store_service_->SetEnableLocalStandbyForEloqStore(
-            enable_local_standby);
-        DLOG(INFO) << "OnStartFollowing set eloqstore enable_local_standby="
-                   << enable_local_standby << ", tx_standby_ip_port_list="
-                   << FLAGS_tx_standby_ip_port_list;
+        data_store_service_->SetEnableLocalStandbyForEloqStore(true);
 #endif
+        std::lock_guard<bthread::Mutex> lk(open_data_store_mux_);
         data_store_service_->CloseDataStore(ng_id);
+        if (PushesToBackups())
+        {
+            // A node that has neither led nor had a copy yet must not lead
+            // before its first copy is complete.
+            std::optional<bool> has_full_copy;
+            if (ReadHasFullCopy(ng_id, has_full_copy) &&
+                !has_full_copy.has_value())
+            {
+                WriteHasFullCopy(ng_id, false);
+            }
+        }
     }
 
     // Treat leader_node_id as dss_leader_node_id
@@ -4247,7 +4225,19 @@ void DataStoreServiceClient::OnShutdown()
 std::string DataStoreServiceClient::SnapshotSyncDestPath() const
 {
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    return FLAGS_eloq_store_data_path_list;
+    // Absolute, since the primary uses the paths from another directory.
+    std::vector<std::string> paths;
+    std::vector<uint64_t> weights;
+    if (!::eloqstore::ParseStorePathListWithWeights(
+            FLAGS_eloq_store_data_path_list, paths, weights))
+    {
+        return "";
+    }
+    for (std::string &path : paths)
+    {
+        path = std::filesystem::absolute(path).string();
+    }
+    return ::eloqstore::BuildStorePathListWithWeights(paths, weights);
 #else
     return std::string("");
 #endif
@@ -4272,10 +4262,15 @@ bool DataStoreServiceClient::OnUpdateStandbyCkptTs(uint32_t ng_id,
         return true;
     }
     assert(data_store_service_ != nullptr);
+    if (PushesToBackups())
+    {
+        // The primary announces a checkpoint only after this node has it.
+        return data_store_service_->ReopenInstalled(ng_id, ng_term);
+    }
     if (!skip_reload_data)
     {
         const bool reload_ok =
-            data_store_service_->ReloadData(ng_id, ng_term, snapshot_ts, false);
+            data_store_service_->ReloadData(ng_id, ng_term, snapshot_ts);
         if (!reload_ok)
         {
             LOG(WARNING)
@@ -4313,35 +4308,29 @@ bool DataStoreServiceClient::RequestSyncSnapshot(uint32_t ng_id,
                << ng_id << ", term=" << ng_term
                << ", bucket_count=" << bucket_ids.size()
                << ", snapshot_ts=" << snapshot_ts;
-    if (data_store_service_->FetchDSShardStatus(ng_id) == DSShardStatus::Closed)
     {
-        data_store_service_->OpenDataStore(
-            ng_id, std::move(bucket_ids), ng_term);
+        std::lock_guard<bthread::Mutex> lk(open_data_store_mux_);
+        // A closed store may have been open at a newer term since this
+        // request was sent. Leave it alone then: ReloadData() refuses.
+        if (data_store_service_->FetchDSShardStatus(ng_id) ==
+                DSShardStatus::Closed &&
+            ng_term >= data_store_service_->LatestTerm(ng_id))
+        {
+            data_store_service_->OpenDataStore(
+                ng_id, std::move(bucket_ids), ng_term, /*for_standby=*/true);
+        }
     }
-    return data_store_service_->ReloadData(ng_id, ng_term, snapshot_ts, true);
+    if (PushesToBackups())
+    {
+        // The store has just been opened on the files that the primary pushed.
+        return data_store_service_->ReopenInstalled(ng_id, ng_term);
+    }
+    return data_store_service_->ReloadData(ng_id, ng_term, snapshot_ts);
 #else
     (void) ng_id;
     (void) ng_term;
     (void) snapshot_ts;
     return false;
-#endif
-}
-
-void DataStoreServiceClient::DeleteStandbySnapshot(uint32_t ng_id,
-                                                   uint64_t snapshot_ts)
-{
-#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    if (data_store_service_ == nullptr)
-    {
-        return;
-    }
-    const bool ok =
-        data_store_service_->DeleteStandbySnapshot(ng_id, snapshot_ts);
-    DLOG(INFO) << "DataStoreServiceClient::DeleteStandbySnapshot, ng_id="
-               << ng_id << ", snapshot_ts=" << snapshot_ts << ", ok=" << ok;
-#else
-    (void) ng_id;
-    (void) snapshot_ts;
 #endif
 }
 
@@ -4379,23 +4368,99 @@ uint64_t DataStoreServiceClient::CurrentStandbySnapshotTs(uint32_t ng_id)
 #endif
 }
 
-void DataStoreServiceClient::SetStandbySnapshotPayload(
-    uint32_t ng_id, const std::string &snapshot_path)
+bool DataStoreServiceClient::PushToBackup(
+    uint32_t ng_id,
+    const txservice::store::BackupNode &backup,
+    const std::string &copy_name,
+    const std::function<bool()> &keep_going,
+    std::string &pushed)
 {
-#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    if (!bind_data_shard_with_ng_)
+    std::string own_host;
+    uint16_t own_port = 0;
+    txservice::Sharder::Instance().GetNodeAddress(
+        txservice::Sharder::Instance().NodeId(), own_host, own_port);
+    std::string addr = "local";
+    if (backup.host_ != own_host)
+    {
+        addr = backup.user_.empty() ? backup.host_
+                                    : backup.user_ + "@" + backup.host_;
+    }
+    return data_store_service_->PushToBackup(ng_id,
+                                             backup.node_id_,
+                                             addr,
+                                             backup.store_paths_,
+                                             copy_name,
+                                             keep_going,
+                                             pushed);
+}
+
+void DataStoreServiceClient::OnBackupInstalled(uint32_t ng_id,
+                                               uint32_t backup_node_id)
+{
+    data_store_service_->OnBackupInstalled(ng_id, backup_node_id);
+}
+
+void DataStoreServiceClient::SetFinishOnBackups(
+    std::function<void(uint32_t, std::function<void(bool)>)> finish_on_backups)
+{
+    if (data_store_service_ == nullptr)
     {
         return;
     }
-
-    if (data_store_service_ != nullptr)
+    if (!finish_on_backups)
     {
-        data_store_service_->SetStandbySnapshotPayload(ng_id, snapshot_path);
+        data_store_service_->SetFinishOnBackups(nullptr);
+        return;
     }
-#else
-    (void) ng_id;
-    (void) snapshot_path;
-#endif
+    data_store_service_->SetFinishOnBackups(
+        [this, finish_on_backups = std::move(finish_on_backups)](
+            uint32_t ng_id, std::function<void(bool)> finish)
+        {
+            if (PushesToBackups() &&
+                !creating_prebuilt_tables_.load(std::memory_order_acquire))
+            {
+                finish_on_backups(ng_id, std::move(finish));
+            }
+            else
+            {
+                finish(true);
+            }
+        });
+}
+
+bool DataStoreServiceClient::SyncLocalFiles()
+{
+    return data_store_service_->SyncLocalFiles();
+}
+
+bool DataStoreServiceClient::PrepareCopy(const std::string &copy_name)
+{
+    return data_store_service_->PrepareCopy(copy_name);
+}
+
+bool DataStoreServiceClient::InstallPushed(uint32_t ng_id,
+                                           const std::string &pushed)
+{
+    // Not while the store is being opened or closed.
+    std::lock_guard<bthread::Mutex> lk(open_data_store_mux_);
+    return data_store_service_->InstallPushed(ng_id, pushed);
+}
+
+bool DataStoreServiceClient::ReadHasFullCopy(uint32_t ng_id,
+                                             std::optional<bool> &has_full_copy)
+{
+    return data_store_service_->ReadHasFullCopy(ng_id, has_full_copy);
+}
+
+bool DataStoreServiceClient::WriteHasFullCopy(uint32_t ng_id,
+                                              bool has_full_copy)
+{
+    return data_store_service_->WriteHasFullCopy(ng_id, has_full_copy);
+}
+
+bool DataStoreServiceClient::HasStoredData(uint32_t ng_id)
+{
+    return data_store_service_->HasLocalData(ng_id);
 }
 
 /**
@@ -5542,6 +5607,10 @@ void DataStoreServiceClient::BatchWriteRecordsInternal(
 {
     assert(closure != nullptr);
 
+    // A data shard holds the data of the node group whose id it has.
+    closure->expiry_clock_ =
+        txservice::Sharder::Instance().NodeGroupExpiryClock(closure->shard_id_);
+
     if (IsLocalShard(closure->shard_id_))
     {
         closure->PrepareRequest(true);
@@ -5554,6 +5623,7 @@ void DataStoreServiceClient::BatchWriteRecordsInternal(
                                                closure->record_ttl_,
                                                closure->op_types_,
                                                closure->skip_wal_,
+                                               closure->expiry_clock_,
                                                closure->result_,
                                                closure,
                                                closure->PartsCountPerKey(),
@@ -6053,17 +6123,16 @@ void DataStoreServiceClient::PreparePartitionBatches(
     PartitionBatchRequest batch_request;
     batch_request.Reset(
         parts_cnt_per_key, parts_cnt_per_record, flush_recs.size());
+    // keep_delete: the flush runs while the node still replays its log, so a
+    // deleted key stays in the store until a checkpoint covers it
+    // (RecoveryDeleteExpireTs()).
     auto PrepareObjectData = [&](txservice::FlushRecord &ckpt_rec,
+                                 bool keep_delete,
                                  size_t &batch_size,
                                  PartitionBatchRequest &batch_request)
     {
         txservice::TxKey tx_key = ckpt_rec.Key();
-        uint64_t ttl =
-            ckpt_rec.payload_status_ == txservice::RecordStatus::Normal
-                ? ckpt_rec.Payload()->GetTTL()
-                : 0;
-        if (ckpt_rec.payload_status_ == txservice::RecordStatus::Normal &&
-            (!ckpt_rec.Payload()->HasTTL() || ttl > now))
+        if (ckpt_rec.payload_status_ == txservice::RecordStatus::Normal)
         {
             batch_request.key_parts.emplace_back(
                 std::string_view(tx_key.Data(), tx_key.Size()));
@@ -6077,7 +6146,11 @@ void DataStoreServiceClient::PreparePartitionBatches(
             batch_request.records_ts.push_back(ckpt_rec.commit_ts_);
             batch_size += sizeof(uint64_t);
 
-            batch_request.records_ttl.push_back(ttl);
+            // An object that has expired is written like any other: the store
+            // drops it once the log has no more updates of it to replay
+            // (Sharder::NodeGroupExpiryClock). 0 would mean no TTL.
+            batch_request.records_ttl.push_back(
+                std::max<uint64_t>(rec->GetTTL(), 1));
             batch_size += sizeof(uint64_t);
 
             batch_request.op_types.push_back(WriteOpType::PUT);
@@ -6095,10 +6168,14 @@ void DataStoreServiceClient::PreparePartitionBatches(
             batch_request.records_ts.push_back(ckpt_rec.commit_ts_);
             batch_size += sizeof(uint64_t);
 
-            batch_request.records_ttl.push_back(0);
+            batch_request.records_ttl.push_back(
+                keep_delete
+                    ? txservice::RecoveryDeleteExpireTs(ckpt_rec.commit_ts_)
+                    : 0);
             batch_size += sizeof(uint64_t);
 
-            batch_request.op_types.push_back(WriteOpType::DELETE);
+            batch_request.op_types.push_back(keep_delete ? WriteOpType::PUT
+                                                         : WriteOpType::DELETE);
             batch_size += sizeof(WriteOpType);
         }
     };
@@ -6189,7 +6266,11 @@ void DataStoreServiceClient::PreparePartitionBatches(
 
         if (table_name.IsObjectTable())
         {
-            PrepareObjectData(ckpt_rec, write_batch_size, batch_request);
+            const auto &status = flush_entry->data_sync_task_->status_;
+            PrepareObjectData(ckpt_rec,
+                              status != nullptr && status->during_recovery_,
+                              write_batch_size,
+                              batch_request);
         }
         else
         {

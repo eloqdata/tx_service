@@ -70,11 +70,13 @@ void RaftHostManagerService::StartNode(
     }
 
     // start braft node
-    if (!hm_.ConnectToTxNode(node_id,
-                             nodes_config.at(node_id),
-                             std::move(cluster_config),
-                             request->config_version(),
-                             request->txservice_pid()))
+    if (!hm_.ConnectToTxNode(
+            node_id,
+            nodes_config.at(node_id),
+            std::move(cluster_config),
+            request->config_version(),
+            request->txservice_pid(),
+            {request->data_terms().begin(), request->data_terms().end()}))
     {
         // Add node failed
         DLOG(INFO) << "Failed to connect to TxNode " << node_id;

@@ -28,11 +28,14 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "brpc/server.h"
@@ -60,7 +63,7 @@ class Checkpointer;
 namespace store
 {
 class DataStoreHandler;
-}
+}  // namespace store
 
 namespace fault
 {
@@ -427,6 +430,28 @@ public:
     int64_t CandidateLeaderTerm(uint32_t ng_id) const;
 
     /**
+     * @brief The term under which this node owns a cc node group's data,
+     * whether it already serves the group or is still replaying its log.
+     *
+     * For work that a recovering node does too, such as a checkpoint. A
+     * request that serves clients uses LeaderTerm() instead.
+     *
+     * @param ng_id The cc node group ID.
+     * @return The leader term, or the candidate leader term during recovery;
+     * negative when this node is neither.
+     */
+    int64_t LeaderOrCandidateTerm(uint32_t ng_id) const;
+
+    /**
+     * @brief Whether LeaderOrCandidateTerm() is the given term.
+     *
+     * @param ng_id The cc node group ID.
+     * @param term The expected term; a negative one never matches.
+     * @return true if this node owns the group's data at that term.
+     */
+    bool CheckLeaderOrCandidateTerm(uint32_t ng_id, int64_t term) const;
+
+    /**
      * @brief Updates the leader cache of all cc node groups.
      *
      */
@@ -477,6 +502,40 @@ public:
 
     bool OnSnapshotReceived(const remote::OnSnapshotSyncedRequest *req);
     bool PromoteStandbyTermIfCandidate(uint32_t ng_id, int64_t standby_term);
+
+    /**
+     * @brief On a backup node, prepares for a copy of the primary's data store
+     * or takes over what the primary has pushed
+     * (fault::CcNode::InstallCheckpoint).
+     * @param ng_id The node group.
+     * @param standby_term The standby term the primary pushes in.
+     * @param copy_name Prepares for a copy of all data under this name; empty
+     * to take over what was pushed.
+     * @param pushed What was pushed; empty if nothing was.
+     * @param[out] following Whether this node still follows the primary in
+     * that term.
+     * @return Whether it is done.
+     */
+    bool InstallCheckpoint(uint32_t ng_id,
+                           int64_t standby_term,
+                           const std::string &copy_name,
+                           const std::string &pushed,
+                           bool &following);
+
+    /**
+     * @brief The nodes other than this one that may lead a node group.
+     * @param ng_id The node group.
+     * @return Their node ids.
+     */
+    std::vector<uint32_t> OtherCandidates(uint32_t ng_id);
+
+    /**
+     * @brief Whether this node is a node group's preferred leader
+     * (NodeRole::PreferredLeader).
+     * @param ng_id The node group.
+     * @return Whether it is.
+     */
+    bool IsPreferredLeader(uint32_t ng_id);
 
     /**
      * @brief Update the log group's leader node id when the log group leader
@@ -539,6 +598,16 @@ public:
                          int64_t cc_ng_term,
                          const std::vector<TxNumber> &tx_numbers);
 
+    /**
+     * @brief Whether the replay of a recovering node group is past the schema
+     * and range split records of every log group
+     * (fault::RecoveryService::DdlReplayed).
+     * @param cc_ng_id The recovering node group.
+     * @param cc_ng_term The term of the replay.
+     * @return false also when there is no replay at that term.
+     */
+    bool DdlReplayed(uint32_t cc_ng_id, int64_t cc_ng_term);
+
     bool CheckLogGroupReplayFinished(uint32_t cc_ng_id,
                                      uint32_t log_group_id,
                                      int64_t cc_ng_term);
@@ -559,6 +628,27 @@ public:
     void RequestLogReplay(uint32_t cc_ng_id,
                           int64_t cc_ng_term,
                           uint64_t replay_start_ts);
+
+    /**
+     * @brief Registers a node group's new term with every log group before the
+     * node becomes its candidate leader (RecoveryService::RegisterTerm()).
+     *
+     * @param cc_ng_id The node group.
+     * @param cc_ng_term The node group's new term.
+     * @param give_up Whether to stop asking the log groups that do not answer.
+     * @param[out] last_ckpt_ts The latest checkpoint of the node group that
+     * any log group has recorded.
+     * @param[out] last_multi_stage_op_ts The commit timestamp of the newest
+     * schema change, range split or cluster scale on record; UINT64_MAX while
+     * one is unfinished.
+     * @return true if every log group has registered the term; false also
+     * without a log service.
+     */
+    bool RegisterTermWithLog(uint32_t cc_ng_id,
+                             int64_t cc_ng_term,
+                             const std::function<bool()> &give_up,
+                             uint64_t &last_ckpt_ts,
+                             uint64_t &last_multi_stage_op_ts);
 
     /**
      * @brief Wait for all the tx_service nodes to finish the log recovery
@@ -650,6 +740,39 @@ public:
     uint64_t NativeNodeGroupCkptTs();
 
     bool UpdateNodeGroupCkptTs(uint32_t cc_ng_id, uint64_t ckpt_ts);
+
+    /**
+     * @brief Raises the checkpoint timestamp that every log group has recorded
+     * for a node group (fault::CcNode::UpdateLogCkptTs).
+     * @param cc_ng_id The node group; ignored if this node is no member.
+     * @param ckpt_ts The recorded timestamp.
+     */
+    void UpdateNodeGroupLogCkptTs(uint32_t cc_ng_id, uint64_t ckpt_ts);
+
+    /**
+     * @brief The latest checkpoint timestamp that every log group is known to
+     * have recorded for a node group (fault::CcNode::GetLogCkptTs).
+     * @param cc_ng_id The node group.
+     * @return The timestamp; 0 if none is known.
+     */
+    uint64_t GetNodeGroupLogCkptTs(uint32_t cc_ng_id);
+
+    /**
+     * @brief The time by which the data store decides what has expired in a
+     * node group's data (fault::CcNode::ExpiryClock).
+     * @param cc_ng_id The node group.
+     * @return The latest expiration time, in milliseconds, of the objects that
+     * the data store may drop; 0 if it may drop none.
+     */
+    uint64_t NodeGroupExpiryClock(uint32_t cc_ng_id);
+
+    /**
+     * @brief The time by which a data store that holds the data of all of this
+     * node's node groups together decides what has expired.
+     * @return The earliest NodeGroupExpiryClock() of the node groups that this
+     * node leads, recovers or is a standby of; 0 if there is none.
+     */
+    uint64_t LocalExpiryClock();
 
     TxWorkerPool *GetTxWorkerPool()
     {

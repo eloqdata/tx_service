@@ -1245,7 +1245,16 @@ LogInstance::ExecuteResult LogInstance::execute(const LogRequest *request,
                       << " term: " << cc_ng_term << " ip: " << cc_node_ip
                       << " port: " << cc_node_port << " term match? "
                       << (term_match ? "yes" : "no");
-            // if req.no_replay set, skip replay, only for test
+            if (term_match && response != nullptr)
+            {
+                ReplayLogResponse *answer =
+                    response->mutable_replay_log_response();
+                answer->set_term_registered(true);
+                answer->set_last_ckpt_ts(
+                    log_state_->LastCkptTimestamp(cc_ng_id));
+                answer->set_last_multi_stage_op_ts(
+                    log_state_->LastMultiStageOpTs());
+            }
             if (term_match && !req.no_replay())
             {
                 LOG(INFO) << "shipping log records to: " << cc_node_ip << " "
@@ -1364,7 +1373,8 @@ LogInstance::ExecuteResult LogInstance::execute(const LogRequest *request,
         const ::google::protobuf::int64 &term = req.cc_ng_term();
         const ::google::protobuf::uint64 &timestamp = req.ckpt_timestamp();
         // only update checkpoint ts if request term matches latest term
-        if (term == log_state_->GetNgLeaderTerm(node_group))
+        const bool term_match = term == log_state_->GetNgLeaderTerm(node_group);
+        if (term_match)
         {
             // TODO: keep txn logs for a period of time (weeks or months) for
             //  future point in time recovery, truncate log routinely instead
@@ -1387,9 +1397,13 @@ LogInstance::ExecuteResult LogInstance::execute(const LogRequest *request,
         }
         if (response)
         {
+            // The node group relies on a recorded timestamp: tell it when this
+            // one was not.
             response->set_response_status(
-                LogResponse::ResponseStatus::
-                    LogResponse_ResponseStatus_Success);
+                term_match ? LogResponse::ResponseStatus::
+                                 LogResponse_ResponseStatus_Success
+                           : LogResponse::ResponseStatus::
+                                 LogResponse_ResponseStatus_Fail);
         }
         break;
     }

@@ -619,14 +619,15 @@ bool txservice::LocalCcHandler::ReadLocal(const TableName &table_name,
     {
         ccs = cc_shards_.cc_shards_[thd_id_].get();
     }
-    int64_t term;
+    int64_t term = -1;
     uint32_t shard_code = TxNumberGlobalCoreId(tx_number);
     uint32_t cc_ng_id = shard_code >> 10;
     if (is_recovering)
     {
         term = Sharder::Instance().CandidateLeaderTerm(cc_ng_id);
     }
-    else
+
+    if (term < 0)
     {
         int64_t ng_leader_term = Sharder::Instance().LeaderTerm(cc_ng_id);
         int64_t standby_node_term = Sharder::Instance().StandbyNodeTerm();
@@ -1383,11 +1384,14 @@ void txservice::LocalCcHandler::ScanClose(const TableName &table_name,
 void txservice::LocalCcHandler::NewTxn(CcHandlerResult<InitTxResult> &hres,
                                        IsolationLevel iso_level,
                                        NodeGroupId tx_ng_id,
-                                       uint32_t log_group_id)
+                                       uint32_t log_group_id,
+                                       bool allow_during_recovery)
 {
     CcShard &ccs = *(cc_shards_.cc_shards_[thd_id_]);
 
-    int64_t term = Sharder::Instance().LeaderTerm(tx_ng_id);
+    int64_t term = allow_during_recovery
+                       ? Sharder::Instance().LeaderOrCandidateTerm(tx_ng_id)
+                       : Sharder::Instance().LeaderTerm(tx_ng_id);
     if (term < 0)
     {
         term = Sharder::Instance().StandbyNodeTerm();
@@ -1401,9 +1405,6 @@ void txservice::LocalCcHandler::NewTxn(CcHandlerResult<InitTxResult> &hres,
 
     if (term >= 0)
     {
-        // NewTx reads each ccshard's next_tx_ident_, which is set concurrently
-        // by log replay thread when native cc node finishes log replay. The two
-        // events are synchronized by leader_term_.
         TEntry &tx = ccs.NewTx(term, iso_level == IsolationLevel::Snapshot);
         uint32_t global_core_id = ccs.GlobalCoreId(tx_ng_id);
         if (log_group_id != UINT32_MAX)

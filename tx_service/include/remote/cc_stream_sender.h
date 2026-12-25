@@ -98,7 +98,7 @@ class CcStreamSender
 {
 public:
     explicit CcStreamSender(CcMessagePool &msg_pool);
-    ~CcStreamSender();
+    virtual ~CcStreamSender();
 
     void RecycleCcMsg(std::unique_ptr<CcMessage> msg);
     SendMessageResult SendMessageToNg(uint32_t node_group_id,
@@ -114,17 +114,18 @@ public:
                                          bool resend = false);
 
     /**
-     * @brief Send standby message with best-effort semantics (no
-     * retry/queuing).
+     * @brief Sends a batch of forwarded writes to a standby.
      *
-     * Unlike SendMessageToNode, this does not queue failed messages for retry.
-     * Use for standby replication which has a dedicated resend logic. The
-     * caller only cares whether the message is successfully sent into stream or
-     * not.
-     *
-     * @return true if sent immediately, false otherwise
+     * Unlike SendMessageToNode(), this does not queue a batch that the stream
+     * does not take: the shard that forwards the writes keeps and resends them.
+     * Virtual for the tests of that.
+     * @param dest_node_id The standby's node ID.
+     * @param batch The message (StandbyForwardBatch).
+     * @return true if the stream took it. false if the stream is full or
+     * broken; a broken stream gets reconnected.
      */
-    bool SendStandbyMessageToNode(uint32_t dest_node_id, const CcMessage &msg);
+    virtual bool SendStandbyBatchToNode(uint32_t dest_node_id,
+                                        const butil::IOBuf &batch);
 
     void UpdateRemoteNodes(
         const std::unordered_map<NodeId, NodeConfig> &nodes_configs);

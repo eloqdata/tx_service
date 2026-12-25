@@ -170,19 +170,14 @@ void FetchRecordCallback(void *data,
     {
         if (fetch_cc->table_name_.Engine() == txservice::TableEngine::EloqKv)
         {
-            // Hash partition
-            const uint64_t rec_ttl = read_closure->Ttl();
-            if (rec_ttl > 0 &&
-                rec_ttl < txservice::LocalCcShards::ClockTsInMillseconds())
-            {
-                // expired record
-                fetch_cc->rec_status_ = txservice::RecordStatus::Deleted;
-                fetch_cc->rec_ts_ = 1U;
-                fetch_cc->SetFinish(0);
-                return;
-            }
-
-            fetch_cc->rec_status_ = txservice::RecordStatus::Normal;
+            // Hash partition. An object is never empty: an empty value is a
+            // key deleted by a flush during recovery (RecoveryDeleteExpireTs).
+            // The timestamp tells a log replay which older writes to skip. An
+            // object that has expired is returned like any other: it carries
+            // its TTL, which every access checks.
+            fetch_cc->rec_status_ = read_closure->Value().empty()
+                                        ? txservice::RecordStatus::Deleted
+                                        : txservice::RecordStatus::Normal;
             fetch_cc->rec_ts_ = read_closure->Ts();
             fetch_cc->rec_str_ = read_closure->TakeValue();
             fetch_cc->SetFinish(0);
@@ -277,7 +272,9 @@ void FetchBucketDataCallback(void *data,
     {
         scan_next_closure->GetItem(item_idx, key_str, value_str, ts, ttl);
         last_scanned_key = key_str;
-        if (ttl > 0 && ttl < now)
+        // An empty value is a key deleted by a flush during recovery
+        // (RecoveryDeleteExpireTs).
+        if ((ttl > 0 && ttl < now) || value_str.empty())
         {
             // fetch_bucket_data_cc->AddDataItem(std::move(tx_key), "", 1,
             // true);

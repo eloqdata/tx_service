@@ -124,10 +124,15 @@ public:
         return std::nullopt;
     }
 
-    // Invoked by a cc node group's leader to update its checkpoint
-    // timestamp in all log groups (so that the transaction logs before
-    // checkpoint timestamp can be ignored and truncated).
-    virtual void UpdateCheckpointTs(uint32_t cc_node_group_id,
+    /**
+     * @brief Tells all log groups a node group's checkpoint timestamp, so that
+     * they can ignore and truncate the log before it.
+     * @param cc_node_group_id The node group, which the caller leads.
+     * @param term The leader's term.
+     * @param checkpoint_timestamp The timestamp of a finished checkpoint.
+     * @return Whether every log group has recorded it.
+     */
+    virtual bool UpdateCheckpointTs(uint32_t cc_node_group_id,
                                     int64_t term,
                                     uint64_t checkpoint_timestamp) = 0;
 
@@ -156,6 +161,30 @@ public:
                            uint16_t source_port,
                            uint32_t log_group_id,
                            uint64_t start_ts) = 0;
+
+    /**
+     * @brief Registers a node group's new term with one log group, once,
+     * without asking for the replay (LogAgent::RegisterTermOnce).
+     *
+     * @param cc_node_group_id The node group.
+     * @param term The node group's new term.
+     * @param source_ip The address of the node's log replay service.
+     * @param source_port The port of the node's log replay service.
+     * @param log_group_id The log group.
+     * @param[out] last_ckpt_ts The node group's last checkpoint; 0 if none.
+     * @param[out] last_multi_stage_op_ts The commit timestamp of the newest
+     * schema change, range split or cluster scale on record; UINT64_MAX while
+     * one is unfinished, 0 if there is none.
+     * @return true if the log group has registered the term. The outputs are
+     * only set then.
+     */
+    virtual bool RegisterTerm(uint32_t cc_node_group_id,
+                              int64_t term,
+                              const std::string &source_ip,
+                              uint16_t source_port,
+                              uint32_t log_group_id,
+                              uint64_t &last_ckpt_ts,
+                              uint64_t &last_multi_stage_op_ts) = 0;
 
     virtual RecoverTxStatus RecoverTx(uint64_t tx_number,
                                       int64_t tx_term,

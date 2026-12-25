@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -26,7 +27,9 @@ public:
     bool Initialize() override;
 
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    bool StartDB(int64_t term, uint32_t shard_id) override;
+    bool StartDB(int64_t term,
+                 uint32_t shard_id,
+                 bool read_only = false) override;
 #else
     bool StartDB(int64_t term) override;
 #endif
@@ -46,6 +49,12 @@ public:
     void SwitchToReadWrite() override;
 
     uint64_t ApproxStoreKeyCount() override;
+
+    /**
+     * The expiry clock of the latest write to any instance
+     * (WriteRecordsRequest::ExpiryClock). The store itself expires nothing.
+     */
+    static inline std::atomic<uint64_t> last_expiry_clock_{0};
 
 private:
     struct Value

@@ -226,7 +226,8 @@ parked aborts fail-fast requests when the heap is full or the pass freed
 nothing, and, whatever the heap's state, any request parked across
 `shard_memory_wait_ckpt_cycles` (default 5) concluded checkpoint
 cycles, unless it is a log replay request or a write forwarded to a standby,
-which must be applied and so wait without bound. A request is stamped with the
+which must be applied. A replay request waits without bound; the end of a
+forwarded write's wait is described below. A request is stamped with the
 node's concluded-cycle count when it first parks in an attempt, and the stamp
 survives release and re-park, so a request that cannot fit below the limit
 still ages; taking a pooled request into use again clears it. A cycle is one
@@ -238,6 +239,23 @@ Counting cycles rather than time gives a flush that many chances, on the shard
 heap every hosted group shares, before a request is given up on, and it is the
 only exit for a transaction that is parked while holding the lock or the
 reservation another parked transaction needs.
+
+Writes forwarded to a standby hold memory themselves while they are parked, and
+on a standby only the primary's checkpoints make entries evictable. The shard
+therefore counts the bytes its parked requests hold (`CcShard::ParkedBytes`),
+and a forwarded write leaves the wait list in one of three ways besides freed
+memory. A checkpoint that covers it, once this node's store shows it, makes the
+write unnecessary: it is dropped, together with an older version of the key in
+memory, and a later access loads the key from the store. When the subscription
+ends, or the standby becomes the leader, waiting writes are dropped or applied
+at once. And when parked writes hold
+`standby_parked_write_limit_percent` (a tx service gflag, default 25, zero
+meaning no limit) of the shard's memory limit, the standby drops its cache and
+those writes and subscribes to the primary again
+([standby_replication_protocol.md](standby_replication_protocol.md)). After
+each such event the cleaner first asks every parked request whether it can now
+finish without memory (`CcRequestBase::FinishesWithoutMemory`), a bounded
+number at a time, and releases those that can whatever the heap's state.
 
 A pass that ends asks for a checkpoint when it reached the tail with requests
 still parked, however much it reclaimed, since eviction could not make the room
@@ -305,11 +323,15 @@ directly.
 - Reserved payload bytes count as allocated in every admission decision, and
   each charge has exactly one owner, the pending acquire request or the
   granted write lock, until a terminal failure or a lock release returns it.
-- A request parked for memory is not left waiting indefinitely: it is
-  rejected once the configured number of checkpoint cycles have concluded
-  around it. The exception is log replay: rejecting a replay request makes
-  the log groups that had not finished replay again, and recovery's own
-  checkpoints flush what the replay installs. A released replay request
+- A request parked for memory is not left waiting indefinitely: it is rejected
+  once the configured number of checkpoint cycles have concluded around it. One
+  exception is a write forwarded to a standby, which ends with a checkpoint
+  that covers it, with its subscription, or at the limit on what parked writes
+  hold. The other is log replay: rejecting a replay request makes the log
+  groups that had not finished replay again, and recovery's own checkpoints
+  flush what the replay installs in object tables. Where that frees nothing for
+  the same number of cycles, the replay of an object table goes on above the
+  memory limit ([07](07-durability-and-recovery.md)). A released replay request
   checks its node group term before applying anything.
 
 ## Source map
@@ -327,6 +349,7 @@ directly.
 | Scanners retain CC ownership across batched progress | `tx_service/include/cc/ccm_scanner.h`; `tx_service/include/cc/cc_request.h`; `tx_service/src/tx_execution.cpp` |
 | Shard-local eviction admits only unowned persistent entries | `tx_service/include/cc/cc_entry.h`; `tx_service/include/cc/cc_page_clean_guard.h`; `tx_service/src/cc/cc_shard.cpp` |
 | Payload reservations are charged before the write-lock attempt, owned by the request then the lock, and counted as allocated | `tx_service/include/cc/cc_shard.h` (`CcShardHeap`); `tx_service/include/cc/cc_request.h` (`AcquireCc`); `tx_service/include/cc/template_cc_map.h` (`FindEmplace`, `Execute(AcquireCc&)`); `tx_service/include/cc/non_blocking_lock.h`; `tx_service/src/cc/cc_entry.cpp`; `tx_service/tests/PayloadReservation-Test.cpp` |
+| A forwarded write parked for memory ends with a covering checkpoint, its subscription, or the parked-bytes limit | `tx_service/include/cc/cc_request.h` (`KeyObjectStandbyForwardCc`); `tx_service/src/cc/cc_shard.cpp` (`EnqueueWaitListIfMemoryFull`, `RecheckParkedRequests`, `ReleaseParkedNeedingNoMemory`, `ResubscribeToPrimary`); `tx_service/src/fault/cc_node.cpp` (`UpdateCkptTs`, `EndStandbySubscription`); `tx_service/tests/PayloadReservation-Test.cpp` |
 | A store fetch checks shard memory after the store answers and before it installs its record | `tx_service/include/cc/cc_req_misc.h` (`FetchRecordCc`); `tx_service/src/cc/cc_req_misc.cpp` (`FetchRecordCc::Execute`, `MustWaitForMemory`, `MemoryWaitPolicy`, `AbortCcRequest`); `tx_service/tests/PayloadReservation-Test.cpp` |
 | Parked requests are rejected after the configured number of concluded checkpoint cycles | `tx_service/include/cc/cc_req_base.h`; `tx_service/src/cc/cc_shard.cpp` (`EnqueueWaitListIfMemoryFull`, `AbortRequestsAfterMemoryFree`); `tx_service/src/cc/cc_req_misc.cpp` (`ShardCleanCc::Execute`); `tx_service/tests/PayloadReservation-Test.cpp` |
 | Each request type says how long it may wait for memory: fail fast, bounded by checkpoint cycles, or unbounded for log replay | `tx_service/include/cc/cc_req_base.h` (`MemoryWait`, `MemoryWaitPolicy`); `tx_service/include/cc/cc_request.h` (`AcquireCc`, `ReadCc` and the other transactional requests, `ScanSliceCc`, `UploadBatchCc`, `UploadBatchSlicesCc`, `ReplayLogCc`, `RequestAborterCc`); `tx_service/include/cc/cc_req_misc.h` (`FillStoreSliceCc`); `tx_service/src/cc/cc_shard.cpp` (`AbortRequestsAfterMemoryFree`); `tx_service/src/fault/log_replay_service.cpp` (a replay error closes the node group's replay streams and the watchdog asks again) |

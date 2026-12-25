@@ -29,6 +29,7 @@
 
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -176,11 +177,44 @@ public:
                    int log_group = -1,
                    uint64_t replay_start_ts = 0);
 
+    /**
+     * @brief Registers a node group's new term with every log group, without
+     * asking for the replay (LogAgent::RegisterTermOnce). Runs on the
+     * caller's thread and asks each log group until it answers.
+     *
+     * @param cc_ng_id The node group.
+     * @param cc_ng_term The node group's new term.
+     * @param give_up Asked before each attempt, which takes up to a few
+     * seconds: whether to stop asking.
+     * @param[out] last_ckpt_ts The latest checkpoint of the node group that
+     * any log group has recorded; 0 if none has.
+     * @param[out] last_multi_stage_op_ts The commit timestamp of the newest
+     * schema change, range split or cluster scale any log group has on record;
+     * UINT64_MAX while one is unfinished, 0 if there is none.
+     * @return true if every log group has registered the term. The outputs are
+     * only set then.
+     */
+    bool RegisterTerm(uint32_t cc_ng_id,
+                      int64_t cc_ng_term,
+                      const std::function<bool()> &give_up,
+                      uint64_t &last_ckpt_ts,
+                      uint64_t &last_multi_stage_op_ts);
+
     void RecoverTx(uint64_t tx_number,
                    int64_t tx_term,
                    uint64_t write_lock_ts,
                    uint32_t cc_ng_id,
                    int64_t cc_ng_term);
+
+    /**
+     * @brief Whether the replay of a recovering node group is past the schema
+     * and range split records of every log group, so that only data records
+     * may be left.
+     * @param cc_ng_id The recovering node group.
+     * @param cc_ng_term The term of the replay.
+     * @return false also when there is no replay at that term.
+     */
+    bool DdlReplayed(uint32_t cc_ng_id, int64_t cc_ng_term);
 
     int on_received_messages(brpc::StreamId stream_id,
                              butil::IOBuf *const messages[],

@@ -527,6 +527,7 @@ void FetchRangeSlicesReq::SetFinish(CcErrorCode err)
 
 bool ClearCcNodeGroup::Execute(CcShard &ccs)
 {
+    ccs.GiveUpRecordLoads(cc_ng_id_, /*keep_entries=*/false);
     ccs.DropLockHoldingTxs(cc_ng_id_);
     ccs.DropCcms(cc_ng_id_);
     ccs.ResetStandbySequence();
@@ -968,18 +969,9 @@ bool FetchRecordCc::ValidTermCheck()
 
 bool FetchRecordCc::Execute(CcShard &ccs)
 {
-    if (!ValidTermCheck())
+    if (!ValidTermCheck() || !ccs.IsRecordLoadActive(this))
     {
-        // term has changed and the ccm has been erased already. It is no
-        // longer safe to access cce. Just abort all the reqs.
-        for (CcRequestBase *req : requesters_)
-        {
-            if (req)
-            {
-                req->AbortCcRequest(CcErrorCode::NG_TERM_CHANGED);
-            }
-        }
-        ccs.RemoveFetchRecordRequest(cce_);
+        EndAfterTermChange(ccs);
         return false;
     }
 
@@ -1043,11 +1035,16 @@ bool FetchRecordCc::Execute(CcShard &ccs)
         }
 
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
+        // A standby whose buffered commands need a newer version than the
+        // store returned waits for the primary's next checkpoint. A recovering
+        // leader gets the missing commands from the log instead.
         // An archives-only fetch goes through BackFillArchives instead of
         // BackFill, so its buffered commands are untouched and their presence
         // proves nothing.
-        should_reopen = error_code_ == 0 && !only_fetch_archives_ &&
-                        cce_->HasBufferedCommandList();
+        should_reopen =
+            error_code_ == 0 && !only_fetch_archives_ &&
+            cce_->HasBufferedCommandList() &&
+            Sharder::Instance().LeaderOrCandidateTerm(cc_ng_id_) < 0;
 #endif
     }
 
@@ -1105,7 +1102,7 @@ bool FetchRecordCc::Execute(CcShard &ccs)
             cce_->GetKeyGapLockAndExtraData()->ReleasePin();
             cce_->RecycleKeyLock(ccs);
             // Removing the active owner can destroy a temporary request.
-            ccs.RemoveFetchRecordRequest(cce_);
+            ccs.RemoveFetchRecordRequest(this);
         }
         return false;
     }
@@ -1125,7 +1122,7 @@ bool FetchRecordCc::Execute(CcShard &ccs)
     // but retain ownership until they finish. A nested fetch must neither
     // coalesce into this request nor recycle its pooled shell. The owner also
     // keeps temporary overflow requests alive throughout inline completion.
-    auto finishing_fetch = ccs.RemoveFetchRecordRequest(cce_);
+    auto finishing_fetch = ccs.RemoveFetchRecordRequest(this);
     for (CcRequestBase *req : ready_requesters)
     {
         if (req != nullptr && req->Execute(ccs))
@@ -1218,24 +1215,62 @@ void FetchRecordCc::AbortRequesters(CcShard &ccs, CcErrorCode err_code)
     cce_->RecycleKeyLock(ccs);
 }
 
-void FetchRecordCc::AbortCcRequest(CcErrorCode err_code)
+void FetchRecordCc::ReleaseEntry(CcShard &ccs)
 {
-    assert(err_code != CcErrorCode::NO_ERROR);
-    CcShard &ccs = *ccs_;
-
-    if (!ValidTermCheck())
+    if (lock_->GetCcEntry() == cce_)
     {
-        // As in Execute(): the term changed while the fetch was parked and
-        // the cc map has been erased, so the entry must not be accessed.
+        cce_->GetKeyGapLockAndExtraData()->ReleasePin();
+        AbortRequesters(ccs, CcErrorCode::NG_TERM_CHANGED);
+    }
+    else
+    {
+        // The entry was dropped, with its lock and pins.
         for (CcRequestBase *req : requesters_)
         {
-            if (req)
+            if (req != nullptr)
             {
                 req->AbortCcRequest(CcErrorCode::NG_TERM_CHANGED);
             }
         }
     }
-    else if (lock_->GetCcEntry() != nullptr)
+    requesters_.clear();
+}
+
+void FetchRecordCc::EndAfterTermChange(CcShard &ccs)
+{
+    if (ccs.IsRecordLoadActive(this))
+    {
+        // Clearing the entries, or keeping them for the next term, gives the
+        // load up first (CcShard::GiveUpRecordLoads()): neither has happened
+        // yet.
+        ReleaseEntry(ccs);
+    }
+    else
+    {
+        // The entry must not be accessed.
+        for (CcRequestBase *req : requesters_)
+        {
+            if (req != nullptr)
+            {
+                req->AbortCcRequest(CcErrorCode::NG_TERM_CHANGED);
+            }
+        }
+    }
+    // Returns this request to its pool or destroys it.
+    ccs.RemoveFetchRecordRequest(this);
+}
+
+void FetchRecordCc::AbortCcRequest(CcErrorCode err_code)
+{
+    assert(err_code != CcErrorCode::NO_ERROR);
+    CcShard &ccs = *ccs_;
+
+    if (!ValidTermCheck() || !ccs.IsRecordLoadActive(this))
+    {
+        EndAfterTermChange(ccs);
+        return;
+    }
+    if (lock_->GetCcEntry() != nullptr)
     {
         assert(lock_->GetCcMap() != nullptr);
         assert(lock_->GetCcEntry() == cce_);
@@ -1318,7 +1353,7 @@ void FetchRecordCc::AbortCcRequest(CcErrorCode err_code)
 
     // Removing the active owner returns this request to its pool or destroys
     // it; nothing may touch it afterwards.
-    ccs.RemoveFetchRecordRequest(cce_);
+    ccs.RemoveFetchRecordRequest(this);
 }
 
 bool RecoverDeadTxCc::Execute(CcShard &ccs)
@@ -1606,7 +1641,8 @@ bool UpdateCceCkptTsCc::Execute(CcShard &ccs)
         return false;
     }
 
-    int64_t ng_leader_term = Sharder::Instance().LeaderTerm(node_group_id_);
+    int64_t ng_leader_term =
+        Sharder::Instance().LeaderOrCandidateTerm(node_group_id_);
     int64_t standby_node_term = Sharder::Instance().StandbyNodeTerm();
     int64_t current_term = std::max(ng_leader_term, standby_node_term);
 
@@ -1913,6 +1949,9 @@ void RestoreCcMapCc::DecodedDataItem(
  *               every page.
  *
  * One execution takes these steps in order:
+ *   0. While a recheck of the parked requests is under way
+ *      (CcShard::RecheckParkedRequests()), look at the next few, release those
+ *      that can finish without memory, and end the execution re-enqueued.
  *   1. Evict one batch (CcShard::Clean(): 10 pages or 30 us), if the pass
  *      has not reached the tail and any of these holds:
  *      - the heap is above the target;
@@ -1952,7 +1991,9 @@ void RestoreCcMapCc::DecodedDataItem(
  *                  (not log replay, not a write forwarded to a standby)
  *                  parked across FLAGS_shard_memory_wait_ckpt_cycles
  *                  concluded checkpoint cycles
- *                  (CcShard::AbortRequestsAfterMemoryFree()).
+ *                  (CcShard::AbortRequestsAfterMemoryFree()). Log replay of
+ *                  an object table parked that long goes on above the hard
+ *                  limit (MemoryWait::kOverLimit).
  *                - Ask for a checkpoint if the pass reached the tail with
  *                  requests still parked, however much it reclaimed, or if it
  *                  reclaimed less than FLAGS_shard_clean_release_kb over the
@@ -1986,6 +2027,14 @@ bool ShardCleanCc::Execute(CcShard &ccs)
         // run and finish.
         ccs.DequeueWaitListAfterMemoryFree(/*deque_all=*/true);
         return true;
+    }
+
+    // Step 0: release the parked requests that can finish without memory,
+    // after an event that may have turned some into such.
+    if (ccs.ReleaseParkedNeedingNoMemory())
+    {
+        ccs.Enqueue(ccs.core_id_, this);
+        return false;
     }
 
     // Full() and the eviction target count reserved bytes as used; the

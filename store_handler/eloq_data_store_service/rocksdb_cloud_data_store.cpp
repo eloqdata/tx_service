@@ -661,7 +661,7 @@ bool RocksDBCloudDataStore::OpenCloudDB(
 
     // set ttl compaction filter
     options.compaction_filter_factory =
-        std::make_shared<EloqDS::TTLCompactionFilterFactory>();
+        std::make_shared<EloqDS::TTLCompactionFilterFactory>(expiry_clock_);
 
     // Disable auto compactions before blocking purger
     options.disable_auto_compactions = true;

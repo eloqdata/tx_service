@@ -64,6 +64,18 @@ public:
 
     virtual bool SkipWal() const = 0;
 
+    /**
+     * @brief The time by which the store decides what has expired, in place of
+     * the machine's clock.
+     *
+     * An expiry leaves no log record, so a store must not drop a record that
+     * the writer's log can still replay an update on. The writer knows when
+     * that is over; the store does not.
+     * @return The latest expiration time, in milliseconds, of the records that
+     * the store may drop from the time of this write on; 0 if it may drop none.
+     */
+    virtual uint64_t ExpiryClock() const = 0;
+
     virtual void SetFinish(const remote::CommonResult &result) = 0;
 };
 
@@ -162,6 +174,11 @@ public:
         return req_->skip_wal();
     }
 
+    uint64_t ExpiryClock() const override
+    {
+        return req_->expiry_clock();
+    }
+
     void SetFinish(const remote::CommonResult &result) override
     {
         data_store_service_->DecreaseWriteReqCount(GetShardId());
@@ -197,6 +214,7 @@ public:
         ttl_ = nullptr;
         op_types_ = nullptr;
         skip_wal_ = false;
+        expiry_clock_ = 0;
         result_ = nullptr;
         done_ = nullptr;
         parts_cnt_per_key_ = 1;
@@ -213,6 +231,7 @@ public:
                const std::vector<uint64_t> &ttl,
                const std::vector<WriteOpType> &op_types,
                bool skip_wal,
+               uint64_t expiry_clock,
                remote::CommonResult &result,
                google::protobuf::Closure *done,
                const uint16_t parts_cnt_per_key,
@@ -228,6 +247,7 @@ public:
         ttl_ = &ttl;
         op_types_ = &op_types;
         skip_wal_ = skip_wal;
+        expiry_clock_ = expiry_clock;
         result_ = &result;
         done_ = done;
         parts_cnt_per_key_ = parts_cnt_per_key;
@@ -300,6 +320,11 @@ public:
         return skip_wal_;
     }
 
+    uint64_t ExpiryClock() const override
+    {
+        return expiry_clock_;
+    }
+
     void SetFinish(const remote::CommonResult &result) override
     {
         data_store_service_->DecreaseWriteReqCount(shard_id_);
@@ -320,6 +345,8 @@ private:
     const std::vector<uint64_t> *ttl_{nullptr};
     const std::vector<WriteOpType> *op_types_{nullptr};
     bool skip_wal_{false};
+    /** See ExpiryClock(). */
+    uint64_t expiry_clock_{0};
     remote::CommonResult *result_{nullptr};
     google::protobuf::Closure *done_{nullptr};
     uint16_t parts_cnt_per_key_{1};

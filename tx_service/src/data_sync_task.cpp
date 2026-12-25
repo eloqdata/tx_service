@@ -154,11 +154,15 @@ std::vector<CkptTsUpdateGroup> CollectCkptTsUpdateGroups(
 DataSyncStatus::DataSyncStatus(NodeGroupId node_group_id,
                                int64_t node_group_term,
                                bool need_truncate_log,
-                               Origin origin)
+                               Origin origin,
+                               bool during_recovery)
     : node_group_id_(node_group_id),
       node_group_term_(node_group_term),
       origin_(origin),
-      need_truncate_log_(need_truncate_log)
+      during_recovery_(during_recovery),
+      need_truncate_log_(need_truncate_log && !during_recovery),
+      no_truncate_reason_(during_recovery ? NoTruncateReason::DuringRecovery
+                                          : NoTruncateReason::None)
 {
     Sharder::Instance().GetCheckpointer()->IncrementOngoingDataSyncCnt();
 }
@@ -244,7 +248,8 @@ DataSyncStatus::TryFinalizeCheckpointLocked()
                 : checkpoint_failure_reason_};
     }
     if (no_truncate_reason_ == NoTruncateReason::Deduplicated ||
-        no_truncate_reason_ == NoTruncateReason::EntriesSkipped)
+        no_truncate_reason_ == NoTruncateReason::EntriesSkipped ||
+        no_truncate_reason_ == NoTruncateReason::DuringRecovery)
     {
         return CheckpointResult{CheckpointOutcome::Neutral,
                                 CheckpointFailureReason::None};
@@ -383,43 +388,13 @@ void DataSyncTask::SetFinish()
                           << status_->truncate_log_ts_;
                 if (status_->truncate_log_ts_ != UINT64_MAX)
                 {
-                    bool advanced = Sharder::Instance().UpdateNodeGroupCkptTs(
-                        node_group_id_, status_->truncate_log_ts_);
-                    if (advanced &&
-                        status_->origin_ == DataSyncStatus::Origin::Checkpoint)
-                    {
-                        Sharder::Instance()
-                            .GetCheckpointer()
-                            ->RecordCheckpointAdvance(node_group_id_,
-                                                      node_group_term_);
-                    }
-
-                    if (!txservice_skip_wal)
-                    {
-                        if (!is_standby_node_ckpt_)
-                        {
-                            Sharder::Instance()
-                                .GetLogAgent()
-                                ->UpdateCheckpointTs(node_group_id_,
-                                                     node_group_term_,
-                                                     status_->truncate_log_ts_);
-                        }
-                    }
-
-#ifndef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-                    if (!is_standby_node_ckpt_ && Sharder::Instance()
-                                                      .GetDataStoreHandler()
-                                                      ->IsSharedStorage())
-                    {
-#else
-                    if (!is_standby_node_ckpt_)
-                    {
-#endif
-                        BrocastPrimaryCkptTs(node_group_id_,
-                                             node_group_term_,
-                                             status_->truncate_log_ts_,
-                                             status_->HasDataStoreWrite());
-                    }
+                    Sharder::Instance().GetCheckpointer()->FinishCheckpoint(
+                        node_group_id_,
+                        node_group_term_,
+                        status_->truncate_log_ts_,
+                        !is_standby_node_ckpt_,
+                        status_->HasDataStoreWrite(),
+                        status_->origin_ == DataSyncStatus::Origin::Checkpoint);
                 }
             }
             else

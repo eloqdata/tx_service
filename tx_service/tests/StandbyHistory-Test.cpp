@@ -23,30 +23,70 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <numeric>
+#include <set>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "cc/cc_shard.h"
 #include "cc/local_cc_shards.h"
+#include "remote/cc_message_pool.h"
+#include "remote/cc_stream_sender.h"
 #include "standby.h"
+#include "standby_forward_batch.h"
 
 namespace txservice
 {
-// Inspect the actual owning queue, its lookup index, and its accounting
-// together; serialized byte counts alone cannot establish entry reclamation.
+// Inspects the retained batches and their accounting together, and replaces the
+// sender of the shard.
 class StandbyHistoryTestPeer
 {
 public:
+    /** @return The sequence ids of the retained writes. */
     static std::vector<uint64_t> Sequences(const CcShard &shard)
     {
         std::vector<uint64_t> sequences;
-        for (const auto &entry : shard.history_standby_msg_)
+        for (const RetainedStandbyBatch &batch :
+             shard.retained_standby_batches_)
         {
-            sequences.push_back(entry->SequenceId());
+            for (const remote::CcMessage &msg : Writes(batch.data_))
+            {
+                sequences.push_back(
+                    msg.key_obj_standby_forward_req().forward_seq_id());
+            }
         }
         return sequences;
+    }
+
+    /** @return The writes of a message that carries a batch. */
+    static std::vector<remote::CcMessage> Writes(const butil::IOBuf &message)
+    {
+        StandbyForwardBatch::Header header;
+        REQUIRE(StandbyForwardBatch::ReadHeader(message, &header));
+        std::vector<remote::CcMessage> writes;
+        const std::string data = message.to_string();
+        StandbyForwardBatch::ForEachWrite(
+            data,
+            [&writes](std::string_view write)
+            {
+                REQUIRE(writes.emplace_back().ParseFromArray(
+                    write.data(), static_cast<int>(write.size())));
+            });
+        REQUIRE(writes.size() == header.write_cnt_);
+        for (const remote::CcMessage &msg : writes)
+        {
+            REQUIRE(msg.key_obj_standby_forward_req().forward_seq_grp() ==
+                    header.seq_grp_);
+        }
+        return writes;
+    }
+
+    static size_t RetainedBatches(const CcShard &shard)
+    {
+        return shard.retained_standby_batches_.size();
     }
 
     static uint64_t MemoryUsage(const CcShard &shard)
@@ -54,29 +94,37 @@ public:
         return shard.total_standby_buffer_memory_usage_;
     }
 
-    static const remote::CcMessage &Message(const CcShard &shard,
-                                            uint64_t sequence)
+    static remote::CcMessage Message(const CcShard &shard, uint64_t sequence)
     {
-        return shard.seq_id_to_entry_map_.at(sequence)->Message();
+        for (const RetainedStandbyBatch &batch :
+             shard.retained_standby_batches_)
+        {
+            if (batch.first_seq_id_ <= sequence &&
+                sequence <= batch.last_seq_id_)
+            {
+                return Writes(batch.data_).at(sequence - batch.first_seq_id_);
+            }
+        }
+        return {};
     }
 
+    /** @return Whether the batches are in order, and their memory is counted.
+     */
     static bool Consistent(const CcShard &shard)
     {
-        if (shard.history_standby_msg_.size() !=
-            shard.seq_id_to_entry_map_.size())
-        {
-            return false;
-        }
         uint64_t memory_usage = 0;
-        for (const auto &entry : shard.history_standby_msg_)
+        uint64_t last_seq_id = 0;
+        for (const RetainedStandbyBatch &batch :
+             shard.retained_standby_batches_)
         {
-            auto it = shard.seq_id_to_entry_map_.find(entry->SequenceId());
-            if (it == shard.seq_id_to_entry_map_.end() ||
-                it->second != entry.get())
+            const std::vector<remote::CcMessage> writes = Writes(batch.data_);
+            if (batch.first_seq_id_ <= last_seq_id ||
+                batch.last_seq_id_ - batch.first_seq_id_ + 1 != writes.size())
             {
                 return false;
             }
-            memory_usage += entry->MemorySize();
+            last_seq_id = batch.last_seq_id_;
+            memory_usage += batch.MemorySize();
         }
         return memory_usage == MemoryUsage(shard);
     }
@@ -90,6 +138,17 @@ public:
                                                    uint32_t node_id)
     {
         return shard.subscribed_standby_nodes_.at(node_id);
+    }
+
+    static void SetSender(CcShard &shard, remote::CcStreamSender *sender)
+    {
+        shard.stream_sender_ = sender;
+    }
+
+    /** @return Whether the shard is to run ResendFailedForwardMessages(). */
+    static bool ResendScheduled(const CcShard &shard)
+    {
+        return shard.retry_fwd_msg_cc_->InUse();
     }
 };
 
@@ -118,11 +177,13 @@ struct HistoryFixture
 
     void Forward(size_t count, size_t bytes = 1024 * 1024)
     {
-        // There are no subscribers during capture, so this executes the real
-        // candidate buffering/cap path without starting any RPC services.
+        // A write of the default size is a full batch, so it is sent and
+        // retained at once.
         for (size_t i = 0; i < count; ++i)
         {
-            auto entry = std::make_unique<StandbyForwardEntry>();
+            std::unique_ptr<StandbyForwardEntry> entry =
+                Shard().NewStandbyForwardEntry();
+            REQUIRE(entry->Request().cmd_list_size() == 0);
             entry->Request().set_key("key");
             entry->Request().add_cmd_list(std::string(bytes, 'x'));
             Shard().ForwardStandbyMessage(entry.release());
@@ -148,8 +209,9 @@ void RequireHistory(CcShard &shard, const std::vector<uint64_t> &expected)
     REQUIRE(StandbyHistoryTestPeer::Consistent(shard));
     for (uint64_t sequence : expected)
     {
-        const auto &request = StandbyHistoryTestPeer::Message(shard, sequence)
-                                  .key_obj_standby_forward_req();
+        const remote::CcMessage message =
+            StandbyHistoryTestPeer::Message(shard, sequence);
+        const auto &request = message.key_obj_standby_forward_req();
         REQUIRE(request.forward_seq_id() == sequence);
         REQUIRE(request.forward_seq_grp() == shard.core_id_);
         REQUIRE(request.cmd_list_size() == 1);
@@ -160,6 +222,71 @@ void RequireHistory(CcShard &shard, const std::vector<uint64_t> &expected)
         REQUIRE(StandbyHistoryTestPeer::MemoryUsage(shard) == 0);
     }
 }
+
+/** @brief A sender that records the batches instead of sending them. */
+class RecordingSender : public remote::CcStreamSender
+{
+public:
+    using CcStreamSender::CcStreamSender;
+
+    bool SendStandbyBatchToNode(uint32_t dest_node_id,
+                                const butil::IOBuf &batch) override
+    {
+        if (full_streams_.contains(dest_node_id))
+        {
+            ++refused_cnt_;
+            return false;
+        }
+        std::vector<uint64_t> &sequences =
+            sent_.try_emplace(dest_node_id).first->second.emplace_back();
+        for (const remote::CcMessage &msg :
+             StandbyHistoryTestPeer::Writes(batch))
+        {
+            sequences.push_back(
+                msg.key_obj_standby_forward_req().forward_seq_id());
+        }
+        return true;
+    }
+
+    /**
+     * @brief Returns and forgets the messages a node was sent.
+     * @return The sequence ids in each message.
+     */
+    std::vector<std::vector<uint64_t>> Take(uint32_t node_id)
+    {
+        return std::exchange(sent_.try_emplace(node_id).first->second, {});
+    }
+
+    std::set<uint32_t> full_streams_;  ///< Nodes whose stream takes nothing.
+    size_t refused_cnt_{0};            ///< Batches such streams refused.
+
+private:
+    /** The sequence ids of each message, by node. */
+    std::map<uint32_t, std::vector<std::vector<uint64_t>>> sent_;
+};
+
+/** @brief A shard that sends its batches to a RecordingSender. */
+struct SendingFixture : public HistoryFixture
+{
+    SendingFixture()
+    {
+        StandbyHistoryTestPeer::SetSender(Shard(), &sender_);
+    }
+
+    remote::CcMessagePool msg_pool_;     ///< For the sender.
+    RecordingSender sender_{msg_pool_};  ///< Records what the shard sends.
+};
+
+/** @return The numbers from first to last. */
+std::vector<uint64_t> Range(uint64_t first, uint64_t last)
+{
+    std::vector<uint64_t> numbers(last - first + 1);
+    std::iota(numbers.begin(), numbers.end(), first);
+    return numbers;
+}
+
+using Messages = std::vector<std::vector<uint64_t>>;
+constexpr size_t kSmall = 16;  ///< The size of a small write in bytes.
 }  // namespace
 
 TEST_CASE("Cancelling the final standby candidate releases its history",
@@ -262,5 +389,212 @@ TEST_CASE("History cap eviction retains a later candidate's messages",
     RequireHistory(shard, {3});
     shard.RemoveCandidateStandby(2);
     RequireHistory(shard, {});
+}
+
+TEST_CASE("A batch is told from other messages and frees large memory",
+          "[standby-batch][memory]")
+{
+    StandbyForwardBatch batch;
+    REQUIRE(batch.Empty());
+
+    StandbyForwardEntry entry;
+    entry.Request().set_key("key");
+    butil::IOBuf message;
+    StandbyForwardBatch::Header header;
+    REQUIRE_FALSE(StandbyForwardBatch::ReadHeader(message, &header));
+    message.append(entry.Message().SerializeAsString());
+    message.append(std::string(64, '\0'));
+    REQUIRE_FALSE(StandbyForwardBatch::ReadHeader(message, &header));
+
+    entry.Request().set_forward_seq_grp(7);
+    for (uint64_t seq_id : {41, 42})
+    {
+        entry.Request().set_forward_seq_id(seq_id);
+        batch.Append(entry.Message());
+    }
+    REQUIRE(batch.FirstSequenceId() == 41);
+    REQUIRE(batch.LastSequenceId() == 42);
+    REQUIRE_FALSE(batch.Full());
+    message.clear();
+    message.append(batch.Data());
+    REQUIRE(StandbyForwardBatch::ReadHeader(message, &header));
+    REQUIRE(header.seq_grp_ == 7);
+    REQUIRE(StandbyHistoryTestPeer::Writes(message).size() == 2);
+
+    entry.Request().set_forward_seq_id(43);
+    entry.Request().add_cmd_list(std::string(1024 * 1024, 'x'));
+    batch.Append(entry.Message());
+    REQUIRE(batch.Full());
+    batch.Clear();
+    REQUIRE(batch.Empty());
+    REQUIRE(batch.Data().capacity() < 1024);
+}
+
+TEST_CASE("The writes of a round are sent as one message", "[standby-batch]")
+{
+    SendingFixture fixture;
+    auto &shard = fixture.Shard();
+    shard.AddSubscribedStandby(1, 1, 5);
+    fixture.Forward(3, kSmall);
+    REQUIRE(fixture.sender_.Take(1).empty());
+    shard.FlushStandbyMessages();
+    REQUIRE(fixture.sender_.Take(1) == Messages{{1, 2, 3}});
+    shard.FlushStandbyMessages();
+    REQUIRE(fixture.sender_.Take(1).empty());
+
+    // A full batch does not wait for the end of the round.
+    const uint64_t max_writes = StandbyForwardBatch::kMaxWrites;
+    fixture.Forward(max_writes + 1, kSmall);
+    REQUIRE(fixture.sender_.Take(1) == Messages{Range(4, 3 + max_writes)});
+    shard.FlushStandbyMessages();
+    REQUIRE(fixture.sender_.Take(1) == Messages{{4 + max_writes}});
+    RequireHistory(shard, {});
+    REQUIRE_FALSE(StandbyHistoryTestPeer::ResendScheduled(shard));
+}
+
+TEST_CASE("The backlog of a full stream is resent in order, in large batches",
+          "[standby-batch]")
+{
+    SendingFixture fixture;
+    auto &shard = fixture.Shard();
+    shard.AddSubscribedStandby(1, 1, 5);
+    fixture.sender_.full_streams_.insert(1);
+    for (size_t round = 0; round < 150; ++round)
+    {
+        fixture.Forward(2, kSmall);
+        shard.FlushStandbyMessages();
+    }
+    REQUIRE(StandbyHistoryTestPeer::ResendScheduled(shard));
+    REQUIRE(StandbyHistoryTestPeer::RetainedBatches(shard) == 2);
+    REQUIRE(StandbyHistoryTestPeer::Consistent(shard));
+    REQUIRE_FALSE(shard.ResendFailedForwardMessages());
+    REQUIRE(StandbyHistoryTestPeer::Subscriber(shard, 1).first == 0);
+    // Once a batch is retained, the ones after it are not tried any more.
+    const size_t refused_cnt = fixture.sender_.refused_cnt_;
+    fixture.Forward(1, kSmall);
+    shard.FlushStandbyMessages();
+    REQUIRE(fixture.sender_.refused_cnt_ == refused_cnt);
+
+    fixture.sender_.full_streams_.clear();
+    REQUIRE(shard.ResendFailedForwardMessages());
+    REQUIRE(fixture.sender_.Take(1) ==
+            Messages{Range(1, 128), Range(129, 256), Range(257, 301)});
+    RequireHistory(shard, {});
+}
+
+TEST_CASE("A long backlog is resent in several steps", "[standby-batch]")
+{
+    SendingFixture fixture;
+    auto &shard = fixture.Shard();
+    shard.AddSubscribedStandby(1, 1, 5);
+    fixture.sender_.full_streams_.insert(1);
+    fixture.Forward(3000, kSmall);
+    fixture.sender_.full_streams_.clear();
+
+    size_t steps = 1;
+    while (!shard.ResendFailedForwardMessages())
+    {
+        ++steps;
+        fixture.Forward(1, kSmall);  // New writes meanwhile.
+    }
+    REQUIRE(steps == 3);
+    std::vector<uint64_t> received;
+    for (const std::vector<uint64_t> &message : fixture.sender_.Take(1))
+    {
+        received.insert(received.end(), message.begin(), message.end());
+    }
+    REQUIRE(received == Range(1, 3002));
+    RequireHistory(shard, {});
+}
+
+TEST_CASE("A standby that is behind does not hold up another",
+          "[standby-batch]")
+{
+    SendingFixture fixture;
+    auto &shard = fixture.Shard();
+    shard.AddSubscribedStandby(1, 1, 5);
+    shard.AddSubscribedStandby(2, 1, 6);
+    fixture.sender_.full_streams_.insert(1);
+    for (size_t round = 0; round < 3; ++round)
+    {
+        fixture.Forward(2, kSmall);
+        shard.FlushStandbyMessages();
+    }
+    REQUIRE(fixture.sender_.Take(2) == Messages{{1, 2}, {3, 4}, {5, 6}});
+    REQUIRE(StandbyHistoryTestPeer::Sequences(shard) == Range(1, 6));
+
+    fixture.sender_.full_streams_.clear();
+    REQUIRE(shard.ResendFailedForwardMessages());
+    REQUIRE(fixture.sender_.Take(1) == Messages{{1, 2}, {3, 4}, {5, 6}});
+    REQUIRE(fixture.sender_.Take(2).empty());
+    RequireHistory(shard, {});
+}
+
+TEST_CASE("A promoted candidate gets the writes since its start sequence",
+          "[standby-batch]")
+{
+    SendingFixture fixture;
+    auto &shard = fixture.Shard();
+    shard.AddSubscribedStandby(1, 1, 5);
+    fixture.Forward(2, kSmall);
+    // The candidate starts in the middle of the batch being collected.
+    shard.AddCandidateStandby(2, shard.GetNextForwardSequnceId());
+    fixture.Forward(1, kSmall);
+    shard.FlushStandbyMessages();
+    REQUIRE(StandbyHistoryTestPeer::Sequences(shard) == Range(1, 3));
+    REQUIRE_FALSE(StandbyHistoryTestPeer::ResendScheduled(shard));
+
+    // It gets them without waiting for another write.
+    shard.PromoteCandidateStandby(2, 3, 6);
+    REQUIRE(StandbyHistoryTestPeer::ResendScheduled(shard));
+    REQUIRE(shard.ResendFailedForwardMessages());
+    REQUIRE(fixture.sender_.Take(2) == Messages{{1, 2, 3}});
+    REQUIRE(fixture.sender_.Take(1) == Messages{{1, 2, 3}});
+    RequireHistory(shard, {});
+
+    // A standby that subscribes after the collected writes does not get them.
+    fixture.Forward(1, kSmall);
+    shard.AddSubscribedStandby(3, 5, 7);
+    fixture.Forward(1, kSmall);
+    shard.FlushStandbyMessages();
+    REQUIRE(fixture.sender_.Take(1) == Messages{{4, 5}});
+    REQUIRE(fixture.sender_.Take(2) == Messages{{4, 5}});
+    // The batch holds an earlier write, which the standby discards.
+    REQUIRE(fixture.sender_.Take(3) == Messages{{4, 5}});
+}
+
+TEST_CASE("Resetting the sequence drops what was not sent", "[standby-batch]")
+{
+    SendingFixture fixture;
+    auto &shard = fixture.Shard();
+    shard.AddSubscribedStandby(1, 1, 5);
+    fixture.sender_.full_streams_.insert(1);
+    fixture.Forward(200, kSmall);
+    fixture.sender_.full_streams_.clear();
+
+    shard.ResetStandbySequence();
+    REQUIRE_FALSE(shard.HasSubscribedStandby());
+    RequireHistory(shard, {});
+    shard.AddSubscribedStandby(1, 1, 6);
+    REQUIRE(shard.ResendFailedForwardMessages());
+    fixture.Forward(1, kSmall);
+    shard.FlushStandbyMessages();
+    REQUIRE(fixture.sender_.Take(1) == Messages{{1}});
+}
+
+TEST_CASE("An out-of-sync standby is sent nothing and holds no memory",
+          "[standby-batch][memory]")
+{
+    SendingFixture fixture;
+    auto &shard = fixture.Shard();
+    shard.AddSubscribedStandby(1, 1, 5);
+    // What NotifyStandbyOutOfSync() leaves behind.
+    shard.AddSubscribedStandby(1, 0, 6);
+    REQUIRE(StandbyHistoryTestPeer::Subscriber(shard, 1).first == UINT64_MAX);
+    fixture.Forward(200, kSmall);
+    shard.FlushStandbyMessages();
+    REQUIRE(fixture.sender_.Take(1).empty());
+    RequireHistory(shard, {});
+    REQUIRE(shard.ResendFailedForwardMessages());
 }
 }  // namespace txservice

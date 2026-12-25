@@ -31,12 +31,17 @@ public:
             log_group_id, cntl, &log_record, &log_response, &done);
     }
 
-    void UpdateCheckpointTs(uint32_t cc_node_group_id,
+    bool UpdateCheckpointTs(uint32_t cc_node_group_id,
                             int64_t term,
                             uint64_t checkpoint_timestamp) override
     {
-        log_agent_.UpdateCheckpointTs(
+        return log_agent_.UpdateCheckpointTs(
             cc_node_group_id, term, checkpoint_timestamp);
+    }
+
+    void RemoveCcNodeGroup(uint32_t cc_node_group_id, int64_t term) override
+    {
+        log_agent_.RemoveCcNodeGroup(cc_node_group_id, term);
     }
 
     bool ReplayLog(uint32_t cc_node_group_id,
@@ -52,6 +57,23 @@ public:
                                         source_port,
                                         log_group_id,
                                         start_ts);
+    }
+
+    bool RegisterTerm(uint32_t cc_node_group_id,
+                      int64_t term,
+                      const std::string &source_ip,
+                      uint16_t source_port,
+                      uint32_t log_group_id,
+                      uint64_t &last_ckpt_ts,
+                      uint64_t &last_multi_stage_op_ts) override
+    {
+        return log_agent_.RegisterTermOnce(cc_node_group_id,
+                                           term,
+                                           source_ip,
+                                           source_port,
+                                           log_group_id,
+                                           last_ckpt_ts,
+                                           last_multi_stage_op_ts);
     }
 
     txservice::RecoverTxStatus RecoverTx(uint64_t tx_number,
@@ -113,6 +135,11 @@ public:
     void RefreshLeader(uint32_t log_group_id) override
     {
         log_agent_.RefreshLeader(log_group_id);
+    }
+
+    void RequestRefreshLeader(uint32_t log_group_id) override
+    {
+        log_agent_.RequestRefreshLeader(log_group_id);
     }
 
     /**

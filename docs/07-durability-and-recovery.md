@@ -99,12 +99,16 @@ entries' checkpoint state or substitute for successful flush completion.
 
 ## Leader recovery
 
-A newly elected node starts as a candidate leader. It establishes the storage
-backend's leader lifecycle, initializes required metadata, and requests replay
-from all log groups. If it was a fully synchronized standby, it may preserve
-the warm cache and start replay after its last consistent timestamp; otherwise
+A newly elected node starts as a candidate leader. It registers its term with
+all log groups, which from then on refuse an older leader's checkpoints,
+establishes the storage backend's leader lifecycle, initializes required
+metadata, and requests replay from all log groups, which starts after the last
+checkpoint that each has recorded. If it was a fully synchronized standby whose
+cache holds every write up to that checkpoint, it may keep the cache
+([standby_replication_protocol.md](standby_replication_protocol.md)); otherwise
 it reconstructs state from the durable store plus the complete applicable log
-history.
+history. If each node has a data store of its own, a node that never received a
+complete copy does not lead.
 
 The node asks each log group for replay once, at its leader start, with one
 bounded attempt, and asks again only a group that has neither finished the
@@ -141,6 +145,71 @@ wherever the gate transaction still holds it.
 The node publishes its serving leader term only after every log group reports
 replay complete. A broken replay stream is retried; partial progress never
 authorizes normal traffic.
+
+### Checkpoints during replay
+
+An NG's log may hold more data than the node has memory. So the checkpointer
+also visits an NG that the node is still recovering, under its candidate term,
+and what it flushes can be evicted while the replay goes on. It starts once
+every log group has replayed its schema and range-split records
+(`RecoveryService::DdlReplayed()`), because the flush reads the catalog entries
+that this replay installs and locks. It covers object tables only; the replay
+of other tables waits for memory without limit.
+
+Such a flush (`DataSyncStatus::during_recovery_`) covers only what the replay
+has reached so far. It therefore never truncates the log and records no
+checkpoint timestamp for the NG or a partition: if the node fails, the next
+leader replays from the same timestamp over what was flushed.
+
+A log group does not ship a key's records in commit order, so a record may
+arrive after a newer one of its key was flushed and evicted. Two rules keep it
+from bringing the older value back:
+
+- Once a map has evicted an entry, replay loads a key that is not in memory
+  before it applies any command to it, also one that overwrites the object. The
+  loaded commit timestamp tells which records to skip.
+- The flush stores a deleted object as an empty value with the delete's commit
+  timestamp instead of removing the key. A load reports it as deleted at that
+  timestamp. The value expires at the delete's commit time
+  (`RecoveryDeleteExpireTs`), so the first checkpoint after the recovery that
+  covers it lets the store drop it. A store that cannot keep such a value
+  (`DataStoreHandler::KeepsRecoveryDeletes()`) gets no flush during replay.
+
+A replay request that has waited for memory for
+`shard_memory_wait_ckpt_cycles` checkpoint cycles lets the replay of its shard
+exceed the memory limit by a tenth, and by another tenth after as many cycles
+again (`CcShard::LetReplayExceedMemoryLimit()`). This ends waits that no flush
+can end: commands that need an earlier record another log group has yet to ship
+stay in memory, and so does a table whose catalog entry a recovered schema
+operation holds write-locked.
+
+### Expired objects in the data store
+
+A delete has a log record; the expiry of a key's TTL has none. If the data store
+dropped an expired object by the machine's clock, a replay of older records
+could bring back a value from before the TTL was set, and records that were
+applied on the dropped version would wait for it forever. So the data store
+decides what has expired by the time that the last checkpoint covers, not by the
+machine's clock, and drops an object only once no replay can need it:
+
+- A flush writes an expired object like any other, with its TTL.
+- Every write request to the store carries the NG's expiry clock
+  (`CcNode::ExpiryClock()`): the time of the last finished checkpoint that every
+  log group has recorded, which is where a replay starts. The store may drop
+  what expired up to then. If a log group does not record a checkpoint, the
+  clock stays where it was until a later one is recorded.
+- While the node recovers the NG the clock is 0 and nothing expires.
+- A standby that writes its own data store uses the earlier of the primary's
+  recorded checkpoint, which `UpdateStandbyCkptTs` brings along
+  (`log_ckpt_ts`), and its own last checkpoint.
+
+Clients do not see the difference: the tx service checks an object's TTL
+whenever it uses the object. The price is space. An expired object stays in the
+store until a checkpoint covers its expiry and the store cleans up after that.
+
+Commands whose object has expired by now, through its earlier TTL or one they
+set themselves, need no previous version when they are replayed: they amount to
+a delete (`TxnCmd::valid_scope_`).
 
 ## Orphaned transaction locks
 
@@ -181,12 +250,19 @@ garbage-collection model rather than only an observability feature.
 
 ## Snapshots and standby bootstrap
 
-`SnapshotManager` coordinates storage snapshots for standby bootstrap and
-backup. A standby snapshot is taken only after checkpoint progress passes the
-subscription barrier, then the standby applies the overlapping incremental
-stream with version checks. The detailed ordering and out-of-sync contract is
-defined in
+`SnapshotManager` coordinates storage snapshots for backup, and standby
+bootstrap. A standby opens the data store only after checkpoint progress passes
+the subscription barrier, then it applies the overlapping incremental stream
+with version checks. The detailed ordering and out-of-sync contract is defined
+in
 [standby_replication_protocol.md](standby_replication_protocol.md).
+
+If each node keeps the data on its own disks, a checkpoint has one more step
+between the flush and its record in the log: the primary pushes it to its
+backups (`Checkpointer::FinishCheckpoint`, `BackupPusher`), and tries again for
+as long as one of them does not have it; the log keeps the records meanwhile. A
+round concludes without waiting for that. Only the last checkpoint before a
+shutdown waits, for up to 10 s.
 
 Snapshot creation does not replace WAL replay for leader recovery. It provides
 a durable base image; replay supplies all effects after that base and resolves
@@ -223,9 +299,10 @@ as the `checkpoint_cycles_concluded_total` metric.
 - A checkpoint timestamp never passes an active write whose outcome is not
   represented durably, and no transaction commits at or below it afterwards.
 - Log truncation advances only after every included store write and required
-  persistence barrier succeeds.
-- A candidate term fences replay; a serving leader term is published only after
-  all log groups finish.
+  persistence barrier succeeds, and never from a flush begun during replay. With
+  a data store on each node's disks it also waits for every backup.
+- A candidate term fences replay and the flushes during it; a serving leader
+  term is published only after all log groups finish.
 - Replay is version-aware and idempotent so reconnecting a stream cannot apply
   a committed effect twice.
 - Unknown commit status retains write locks until coordinator or WAL evidence
@@ -247,9 +324,12 @@ as the `checkpoint_cycles_concluded_total` metric.
 | Dirty entries flow through data-sync tasks and the store durability barrier | `tx_service/include/data_sync_task.h`; `tx_service/src/data_sync_task.cpp`; `tx_service/src/cc/local_cc_shards.cpp`; `tx_service/include/store/data_store_handler.h` |
 | Range data-sync scan references are released on their source shard after consumption | `tx_service/include/cc/cc_request.h`; `tx_service/include/cc/local_cc_shards.h`; `tx_service/src/cc/local_cc_shards.cpp` |
 | Leader recovery replays all log groups under a candidate term before service | `tx_service/include/fault/cc_node.h`; `tx_service/src/fault/cc_node.cpp`; `tx_service/include/fault/log_replay_service.h`; `tx_service/src/fault/log_replay_service.cpp` |
+| A recovering NG's object tables are flushed and evicted without truncating the log, and older records do not replace newer flushed versions | `tx_service/src/checkpointer.cpp` (`Ckpt`); `tx_service/include/data_sync_task.h`; `tx_service/include/cc/object_cc_map.h` (`Execute(ReplayLogCc)`, `BackFill`); `store_handler/data_store_service_client.cpp` (`PrepareObjectData`); `store_handler/rocksdb_handler.cpp` (`AddFlushRecord`); `tx_service/tests/RecoveryReplay-Test.cpp`; `tx_service/tests/CheckpointFlush-Test.cpp`; `tx_service/tests/RealDataStore-Test.cpp` |
+| The data store drops expired objects by the last checkpoint that every log group has recorded, and none during recovery | `tx_service/src/fault/cc_node.cpp` (`ExpiryClock`); `tx_service/src/checkpointer.cpp` (`NotifyLogOfCkptTs`); `store_handler/data_store_service_client.cpp` (`BatchWriteRecordsInternal`); `store_handler/rocksdb_handler.cpp` (`PutAll`); `tx_service/tests/ExpiryClock-Test.cpp`; `tx_service/tests/LogAgentConfig-Test.cpp`; `tx_service/tests/TTLCompactionFilter-Test.cpp`; `tx_service/tests/RealDataStore-Test.cpp` |
+| Object log replay exceeds the memory limit after waiting out the checkpoint cycles | `tx_service/include/cc/cc_req_base.h` (`MemoryWait`); `tx_service/src/cc/cc_shard.cpp`; `tx_service/tests/PayloadReservation-Test.cpp` |
 | Replay restores metadata dependencies and resumes incomplete durable operations | `tx_service/include/cc/catalog_cc_map.h`; `tx_service/include/cc/range_cc_map.h`; `tx_service/include/cc/cluster_config_cc_map.h`; `tx_service/include/cc/range_bucket_cc_map.h` |
 | MVCC versions are archived, fetched, and reclaimed against active snapshots | `tx_service/include/cc/cc_entry.h`; `tx_service/include/tx_start_ts_collector.h`; `tx_service/include/store/data_store_handler.h` |
-| Standby and backup snapshots are coordinated above the storage interface | `tx_service/include/store/snapshot_manager.h`; `tx_service/src/store/snapshot_manager.cpp`; `tx_service/include/store/data_store_handler.h` |
+| Standby bootstrap and backup snapshots are coordinated above the storage interface | `tx_service/include/store/snapshot_manager.h`; `tx_service/src/store/snapshot_manager.cpp`; `tx_service/include/store/data_store_handler.h` |
 | The checkpoint counts each transaction's latest data or catalog write-lock grant | `tx_service/include/cc/cc_shard.h`; `tx_service/src/cc/cc_shard.cpp`; `tx_service/tests/CkptLockRegistry-Test.cpp` |
 | Forwarded keys are logged to every NG they are written to | `tx_service/src/tx_execution.cpp` |
 | Replay is requested once per log group and again only for a silent group | `tx_service/src/sharder.cpp`; `tx_service/src/fault/log_replay_service.cpp`; `tx_service/tx-log-protos/log_agent.cpp` |

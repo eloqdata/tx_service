@@ -80,6 +80,39 @@ static inline TransactionExecution *NewTxInit(
     return txm;
 }
 
+/**
+ * @brief Starts the transaction of a flush that a node runs while it still
+ * replays a node group's log. The flush holds its catalog read lock with it.
+ *
+ * Its number is pinned to log group 0. The replay restores locks of the
+ * node group's earlier transactions, whose numbers this node cannot yet tell
+ * from new ones: the counters move past them only when the replay ends. A
+ * pinned number can match only an earlier pinned transaction, and none of
+ * those locks a table's catalog.
+ *
+ * @param tx_service The transaction service.
+ * @param tx_owner The node group being recovered.
+ * @return The transaction, or nullptr if this node is no longer the node
+ * group's leader or candidate leader.
+ */
+static inline TransactionExecution *NewRecoveryCkptTx(
+    txservice::TxService *tx_service, NodeGroupId tx_owner)
+{
+    assert(tx_service != nullptr);
+    TransactionExecution *txm = tx_service->NewTx();
+    InitTxRequest init_req(IsolationLevel::RepeatableRead,
+                           CcProtocol::Locking,
+                           nullptr,
+                           nullptr,
+                           txm,
+                           tx_owner,
+                           0);
+    init_req.allow_during_recovery_ = true;
+    txm->Execute(&init_req);
+    init_req.Wait();
+    return init_req.IsError() ? nullptr : txm;
+}
+
 static inline TxErrorCode TxReadCatalog(TransactionExecution *txm,
                                         ReadTxRequest &read_tx_req,
                                         bool &exists)

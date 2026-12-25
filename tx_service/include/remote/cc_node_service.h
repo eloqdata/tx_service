@@ -216,6 +216,16 @@ public:
         ::txservice::remote::RequestSyncSnapshotResponse *response,
         ::google::protobuf::Closure *done) override;
 
+    /**
+     * @brief On a backup node, takes over what the primary has pushed to its
+     * data store, or only tells whether it still follows the primary.
+     */
+    void InstallCheckpoint(
+        ::google::protobuf::RpcController *controller,
+        const ::txservice::remote::InstallCheckpointRequest *request,
+        ::txservice::remote::InstallCheckpointResponse *response,
+        ::google::protobuf::Closure *done) override;
+
     void FetchNodeInfo(::google::protobuf::RpcController *controller,
                        const ::txservice::remote::FetchNodeInfoRequest *request,
                        ::txservice::remote::FetchNodeInfoResponse *response,

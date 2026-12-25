@@ -302,6 +302,37 @@ private:
     std::atomic<CcErrorCode> abort_error_{CcErrorCode::NO_ERROR};
 };
 
+/** A parked stub that holds memory, like a write forwarded to a standby. */
+class HoldingStub : public StubRequest
+{
+public:
+    /**
+     * @param bytes What it reports to hold (CcRequestBase::ParkedBytes()).
+     * @param needs_memory Whether it still needs memory to finish
+     * (CcRequestBase::FinishesWithoutMemory()).
+     */
+    HoldingStub(size_t bytes, bool needs_memory)
+        : StubRequest(0, MemoryWait::kUnbounded),
+          bytes_(bytes),
+          needs_memory_(needs_memory)
+    {
+    }
+
+    size_t ParkedBytes() const override
+    {
+        return bytes_;
+    }
+
+    bool FinishesWithoutMemory() override
+    {
+        return !needs_memory_;
+    }
+
+private:
+    const size_t bytes_;       ///< See ParkedBytes().
+    const bool needs_memory_;  ///< See FinishesWithoutMemory().
+};
+
 /** Puts the K flag back when a scope ends. */
 struct RestoreWaitCycles
 {
@@ -1009,6 +1040,48 @@ TEST_CASE("payload reservation before write-lock acquisition",
             });
     }
 
+    // --- Object log replay goes over the limit instead of being rejected ---
+    {
+        RestoreWaitCycles restore;
+        FLAGS_shard_memory_wait_ckpt_cycles = 2;
+        StubRequest replay(/*txn=*/0, MemoryWait::kOverLimit);
+        RunOnShard(
+            [&](CcShard &s)
+            {
+                const size_t fill =
+                    limit - static_cast<size_t>(heap->PhysicalAllocated());
+                REQUIRE(heap->TryReserve(fill));
+                REQUIRE(heap->Full());
+                REQUIRE_FALSE(s.ReplayMayExceedMemoryLimit());
+
+                replay.Use();
+                s.EnqueueWaitListIfMemoryFull(&replay);
+                BumpCycles(1);
+                s.AbortRequestsAfterMemoryFree(/*reject_fail_fast=*/true);
+                REQUIRE(s.WaitListSizeForMemory() == 1);
+                REQUIRE_FALSE(s.ReplayMayExceedMemoryLimit());
+
+                // It has waited out the cycles: it runs again, with room above
+                // the limit, and a new wait would start from zero.
+                BumpCycles(1);
+                s.AbortRequestsAfterMemoryFree(/*reject_fail_fast=*/false);
+                REQUIRE(s.WaitListSizeForMemory() == 0);
+                REQUIRE(replay.AbortError() == CcErrorCode::NO_ERROR);
+                REQUIRE(replay.MemoryParkStamp() == 0);
+                REQUIRE(s.ReplayMayExceedMemoryLimit());
+
+                // The room ends once the shard is below its limit again.
+                heap->ReleaseReservation(fill);
+                REQUIRE_FALSE(heap->Full());
+                REQUIRE_FALSE(s.ReplayMayExceedMemoryLimit());
+                REQUIRE(heap->TryReserve(
+                    limit - static_cast<size_t>(heap->PhysicalAllocated())));
+                REQUIRE_FALSE(s.ReplayMayExceedMemoryLimit());
+                heap->ReleaseReservation(heap->ReservedBytes());
+            });
+        RunOnShard([&](CcShard &) { REQUIRE(replay.Executed() == 1); });
+    }
+
     // --- A checkpoint cycle concludes once every node group's flush has -----
     {
         const int64_t term = Sharder::Instance().LeaderTerm(kNodeGroup);
@@ -1061,6 +1134,30 @@ TEST_CASE("payload reservation before write-lock acquisition",
             REQUIRE(outcome.has_value());
             REQUIRE(outcome->outcome_ ==
                     DataSyncStatus::CheckpointOutcome::Failure);
+            REQUIRE(
+                Sharder::Instance().GetCheckpointer()->ConcludedCkptCycles() ==
+                before + 1);
+        }
+
+        // A flush during recovery concludes the cycle, but never lets the log
+        // be truncated.
+        {
+            const uint64_t before =
+                Sharder::Instance().GetCheckpointer()->ConcludedCkptCycles();
+            auto cycle = std::make_shared<CkptCycle>();
+            auto recovering = std::make_shared<DataSyncStatus>(
+                kNodeGroup,
+                term,
+                /*need_truncate_log=*/true,
+                DataSyncStatus::Origin::Checkpoint,
+                /*during_recovery=*/true);
+            REQUIRE_FALSE(recovering->need_truncate_log_);
+            recovering->JoinCkptCycle(cycle);
+            REQUIRE_FALSE(cycle->ReleaseCheckpointerHold());
+            auto outcome = finalize(*recovering);
+            REQUIRE(outcome.has_value());
+            REQUIRE(outcome->outcome_ ==
+                    DataSyncStatus::CheckpointOutcome::Neutral);
             REQUIRE(
                 Sharder::Instance().GetCheckpointer()->ConcludedCkptCycles() ==
                 before + 1);
@@ -1889,6 +1986,71 @@ TEST_CASE("payload reservation before write-lock acquisition",
             });
 
         RunOnShard([&](CcShard &) { REQUIRE(heap->ReservedBytes() == 0); });
+    }
+
+    // --- Parked requests that need no memory any more ----------------------
+    {
+        // More than one ReleaseParkedNeedingNoMemory() call looks at.
+        constexpr size_t kStubs = 300;
+        constexpr size_t kBytes = 1000;
+        std::vector<std::unique_ptr<HoldingStub>> stubs;
+        for (size_t i = 0; i < kStubs; ++i)
+        {
+            // Every third one still needs memory.
+            stubs.push_back(std::make_unique<HoldingStub>(kBytes, i % 3 == 0));
+        }
+        HoldingStub late(kBytes, /*needs_memory=*/false);
+        RunOnShard(
+            [&](CcShard &s)
+            {
+                const size_t fill =
+                    limit - static_cast<size_t>(heap->PhysicalAllocated());
+                REQUIRE(heap->TryReserve(fill));
+                REQUIRE(heap->Full());
+                REQUIRE(s.ParkedBytes() == 0);
+                for (auto &stub : stubs)
+                {
+                    s.EnqueueWaitListIfMemoryFull(stub.get());
+                }
+                REQUIRE(s.ParkedBytes() == kStubs * kBytes);
+
+                // The recheck covers the requests parked so far, a bounded
+                // number per call, and leaves alone those that need memory.
+                s.RecheckParkedRequests();
+                s.EnqueueWaitListIfMemoryFull(&late);
+                size_t calls = 1;
+                while (s.ReleaseParkedNeedingNoMemory())
+                {
+                    ++calls;
+                }
+                REQUIRE(calls > 1);
+                REQUIRE(s.cc_wait_list_for_memory_.Size() == kStubs / 3 + 1);
+                REQUIRE(s.ParkedBytes() == (kStubs / 3 + 1) * kBytes);
+                REQUIRE(heap->Full());
+
+                // The ones that stay keep their order.
+                REQUIRE(s.cc_wait_list_for_memory_.Front() == &late);
+                s.UnlinkParkedRequest(&late);
+                for (size_t i = 0; i < kStubs; i += 3)
+                {
+                    CcRequestBase *front = s.cc_wait_list_for_memory_.Front();
+                    REQUIRE(front == stubs[i].get());
+                    s.UnlinkParkedRequest(front);
+                }
+                REQUIRE(s.ParkedBytes() == 0);
+                REQUIRE(s.cc_wait_list_for_memory_.Empty());
+                heap->ReleaseReservation(fill);
+            });
+        // The released ones ran, once each.
+        RunOnShard(
+            [&](CcShard &)
+            {
+                for (size_t i = 0; i < kStubs; ++i)
+                {
+                    REQUIRE(stubs[i]->Executed() == (i % 3 == 0 ? 0 : 1));
+                }
+                REQUIRE(late.Executed() == 0);
+            });
     }
 
     // --- Real transactions: the ledger is empty at every quiescent point ---

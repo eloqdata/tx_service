@@ -326,6 +326,12 @@ public:
     // no LRU kickout happens on this ccm. In future, we should make it at range
     // level: the kv access unit is range.
     bool ccm_has_full_entries_{false};
+    /**
+     * Whether an entry was ever removed from this cc map, a deleted key's
+     * included. A key that is not in memory may then have a version in the
+     * data store newer than a log record being replayed.
+     */
+    bool entries_removed_{false};
     // The largest commit ts of dirty cc entries in this cc map. This value
     // might be larger than the actual max commit ts of cc entries. Currently
     // used to decide if this cc map has dirty data after a given ts.

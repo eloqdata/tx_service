@@ -154,6 +154,7 @@ void Put(ServiceFixture &fx,
                                    ttls,
                                    ops,
                                    /*skip_wal=*/true,
+                                   /*expiry_clock=*/0,
                                    result,
                                    &done,
                                    /*parts_cnt_per_key=*/1,
@@ -185,6 +186,7 @@ void DeleteKey(ServiceFixture &fx,
                                    ttls,
                                    ops,
                                    /*skip_wal=*/true,
+                                   /*expiry_clock=*/0,
                                    result,
                                    &done,
                                    /*parts_cnt_per_key=*/1,
@@ -248,6 +250,60 @@ void Scan(ServiceFixture &fx,
                           &done);
 }
 }  // namespace
+
+TEST_CASE("A write brings the store its expiry clock", "[mem-data-store]")
+{
+    ServiceFixture fx;
+    const std::string table = "clock_table";
+
+    SECTION("from another node")
+    {
+        remote::BatchWriteRecordsRequest request;
+        request.set_kv_table_name(table);
+        request.set_partition_id(0);
+        request.set_shard_id(ServiceFixture::kShardId);
+        request.set_skip_wal(true);
+        request.set_expiry_clock(4711);
+        auto *item = request.add_items();
+        item->set_key("k");
+        item->set_value("v");
+        item->set_op_type(remote::WriteOpType::Put);
+        item->set_ts(1);
+        remote::BatchWriteRecordsResponse response;
+        NoopClosure done;
+        fx.service().BatchWriteRecords(
+            /*controller=*/nullptr, &request, &response, &done);
+        REQUIRE(response.result().error_code() ==
+                static_cast<int>(remote::DataStoreError::NO_ERROR));
+        REQUIRE(MemDataStore::last_expiry_clock_ == 4711);
+    }
+
+    SECTION("from this node")
+    {
+        std::vector<std::string_view> key_parts{"k"};
+        std::vector<std::string_view> rec_parts{"v"};
+        std::vector<uint64_t> tss{1};
+        std::vector<uint64_t> ttls{0};
+        std::vector<WriteOpType> ops{WriteOpType::PUT};
+        remote::CommonResult result;
+        NoopClosure done;
+        fx.service().BatchWriteRecords(table,
+                                       /*partition_id=*/0,
+                                       ServiceFixture::kShardId,
+                                       key_parts,
+                                       rec_parts,
+                                       tss,
+                                       ttls,
+                                       ops,
+                                       /*skip_wal=*/true,
+                                       /*expiry_clock=*/4712,
+                                       result,
+                                       &done,
+                                       /*parts_cnt_per_key=*/1,
+                                       /*parts_cnt_per_record=*/1);
+        REQUIRE(MemDataStore::last_expiry_clock_ == 4712);
+    }
+}
 
 TEST_CASE("MemDataStore write then read round-trip", "[mem-data-store]")
 {
@@ -584,6 +640,7 @@ TEST_CASE("MemDataStore rejects writes when read-only", "[mem-data-store]")
               ttls,
               ops,
               /*skip_wal=*/true,
+              /*expiry_clock=*/0,
               result,
               &done,
               /*parts_cnt_per_key=*/1,

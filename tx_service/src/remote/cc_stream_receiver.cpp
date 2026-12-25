@@ -27,7 +27,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 #include "cc/local_cc_shards.h"
 #include "cc_req_pool.h"
@@ -37,6 +40,7 @@
 #include "remote/apply_response_util.h"
 #include "remote/remote_type.h"
 #include "sharder.h"
+#include "standby_forward_batch.h"
 #include "store/snapshot_manager.h"
 #include "tx_execution.h"
 #include "tx_number.h"
@@ -110,6 +114,7 @@ thread_local CcRequestPool<RemoteDbSizeCc> dbsize_pool_;
 thread_local CcRequestPool<KeyObjectStandbyForwardCc>
     key_obj_standby_forward_pool_;
 thread_local CcRequestPool<ParseCcMsgCc> parse_standby_forward_pool_;
+thread_local CcRequestPool<StandbyForwardBatchCc> standby_batch_pool_;
 
 void ApplyAcquireBlockCheckStatus(AcquireKeyResult &slot,
                                   CcHandlerResultBase &hd_res,
@@ -368,6 +373,44 @@ void CcStreamReceiver::Connect(::google::protobuf::RpcController *controller,
     }
 }
 
+namespace
+{
+/**
+ * @brief Counts requests of the primary as inflight, waiting until the counter
+ * has room for them.
+ * @param cnt The number of requests.
+ */
+void WaitToIncrInflightStandbyReqCount(uint64_t cnt)
+{
+    while (!Sharder::Instance().IncrInflightStandbyReqCount(cnt))
+    {
+        bthread_usleep(100);
+    }
+}
+}  // namespace
+
+void CcStreamReceiver::ApplyStandbyBatch(CcShard &ccs,
+                                         const butil::IOBuf &batch)
+{
+    // One piece of memory, which protobuf parses faster than the many blocks of
+    // the received message.
+    const std::string data = batch.to_string();
+    StandbyForwardBatch::ForEachWrite(
+        data,
+        [this, &ccs](std::string_view write)
+        {
+            std::unique_ptr<CcMessage> msg = GetCcMsg();
+            msg->ParseFromArray(write.data(), static_cast<int>(write.size()));
+            KeyObjectStandbyForwardCc *cc =
+                key_obj_standby_forward_pool_.NextRequest();
+            cc->Reset(std::move(msg));
+            if (cc->Execute(ccs))
+            {
+                cc->Free();
+            }
+        });
+}
+
 int CcStreamReceiver::on_received_messages(brpc::StreamId stream_id,
                                            butil::IOBuf *const messages[],
                                            size_t size)
@@ -398,22 +441,41 @@ int CcStreamReceiver::on_received_messages(brpc::StreamId stream_id,
     else
     {
         assert(!long_msg);
-        if (Sharder::Instance().PrimaryNodeTerm() > 0 &&
-            Sharder::Instance().StandbyBecomingLeaderNodeTerm() == -1)
-        {
-            bool success =
-                Sharder::Instance().IncrInflightStandbyReqCount(size);
-            while (!success)
-            {
-                bthread_usleep(100);
-                success = Sharder::Instance().IncrInflightStandbyReqCount(size);
-            }
+        const bool is_standby =
+            Sharder::Instance().PrimaryNodeTerm() > 0 &&
+            Sharder::Instance().StandbyBecomingLeaderNodeTerm() == -1;
 
-            // For standby node, all msgs are redirected from one stream
-            // by primary node. To maximize throughput, offload parsing
-            // to tx processor.
+        // Batches of forwarded writes go to the shards that own them, and are
+        // parsed there. A node that is not a standby discards them.
+        std::vector<butil::IOBuf *> other_messages;
+        other_messages.reserve(size);
+        for (size_t i = 0; i < size; ++i)
+        {
+            StandbyForwardBatch::Header header;
+            if (!StandbyForwardBatch::ReadHeader(*messages[i], &header))
+            {
+                other_messages.push_back(messages[i]);
+            }
+            else if (is_standby)
+            {
+                WaitToIncrInflightStandbyReqCount(header.write_cnt_);
+                StandbyForwardBatchCc *cc = standby_batch_pool_.NextRequest();
+                cc->Reset(messages[i]->movable(), this);
+                local_shards_.EnqueueCcRequest(header.seq_grp_, cc);
+            }
+        }
+        if (other_messages.empty())
+        {
+            return 0;
+        }
+
+        if (is_standby)
+        {
+            WaitToIncrInflightStandbyReqCount(other_messages.size());
+
+            // To keep the stream going, offload parsing to a tx processor.
             ParseCcMsgCc *cc = parse_standby_forward_pool_.NextRequest();
-            cc->Reset(true, messages, size, this);
+            cc->Reset(true, other_messages.data(), other_messages.size(), this);
             uint16_t first_core = next_core_;
             // Do not send this task to overloaded core.
             while (local_shards_.GetCcShard(next_core_)->QueueSize() > 1000)
@@ -438,10 +500,10 @@ int CcStreamReceiver::on_received_messages(brpc::StreamId stream_id,
         {
             // For primary node, on received msg is usually not the bottleneck.
             // Parse the msg immediately to minimize latency.
-            for (size_t i = 0; i < size; ++i)
+            for (butil::IOBuf *message : other_messages)
             {
                 std::unique_ptr<CcMessage> cc_msg = GetCcMsg();
-                butil::IOBufAsZeroCopyInputStream wrapper(*messages[i]);
+                butil::IOBufAsZeroCopyInputStream wrapper(*message);
                 cc_msg->ParseFromZeroCopyStream(&wrapper);
 
                 if (cc_msg->type() ==

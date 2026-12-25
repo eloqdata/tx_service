@@ -1968,6 +1968,18 @@ public:
 
     void FlushCurrentFlushBuffer();
 
+    /**
+     * @brief For the coordinator of a data sync operation that also waits for
+     * it: signals that all tasks are enqueued and returns once every task has
+     * ended.
+     *
+     * When all scans have finished before the signal, no task is left to
+     * flush the buffer their data are in, so this call flushes it.
+     * @param status The data sync operation. The caller does not hold its
+     * mutex.
+     */
+    void EndEnqueuingAndWait(DataSyncStatus &status);
+
     void SetupPolicyLRU()
     {
         cache_evict_policy_ = CacheEvictPolicy::LRU;

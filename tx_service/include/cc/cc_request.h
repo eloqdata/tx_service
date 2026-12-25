@@ -1378,7 +1378,9 @@ public:
 
     bool ValidTermCheck() override
     {
-        int64_t cc_ng_term = Sharder::Instance().LeaderTerm(node_group_id_);
+        // A flush during recovery holds its read lock at the candidate term.
+        int64_t cc_ng_term =
+            Sharder::Instance().LeaderOrCandidateTerm(node_group_id_);
         int64_t standby_node_term = Sharder::Instance().StandbyNodeTerm();
         cc_ng_term = std::max(cc_ng_term, standby_node_term);
 
@@ -3923,7 +3925,9 @@ public:
 
     bool ValidTermCheck()
     {
-        int64_t cc_ng_term = Sharder::Instance().LeaderTerm(node_group_id_);
+        // A recovering node flushes too (DataSyncStatus::during_recovery_).
+        int64_t cc_ng_term =
+            Sharder::Instance().LeaderOrCandidateTerm(node_group_id_);
         int64_t standby_node_term = Sharder::Instance().StandbyNodeTerm();
         int64_t current_term = std::max(cc_ng_term, standby_node_term);
 
@@ -4949,6 +4953,8 @@ public:
             IsolationLevel::ReadCommitted,
             ng_term);
         log_blob_sv_ = blob;
+        // A previous use that waited for memory leaves its position here.
+        offset_ = 0;
         commit_ts_ = commit_ts;
         result_.Reset();
         external_mux_ = &mux;
@@ -5131,14 +5137,20 @@ public:
      * Rejecting one marks the replay errored, which closes the node group's
      * replay streams for the term, and the log groups that had not finished
      * replay again: the same records are applied again under the same memory
-     * pressure. Recovery's own checkpoints flush what the replay installs.
+     * pressure. Recovery's own checkpoints flush what the replay installs in
+     * object tables, so that it can be evicted. Where that frees nothing for
+     * several cycles, the records of an object table are applied above the
+     * memory limit.
      * A released replay request checks its node group term first (Execute())
      * and finishes without applying anything if the term changed.
-     * @return MemoryWait::kUnbounded.
+     * @return MemoryWait::kOverLimit for the log replay of an object table,
+     * else MemoryWait::kUnbounded.
      */
     MemoryWait MemoryWaitPolicy() const override
     {
-        return MemoryWait::kUnbounded;
+        return table_name_ != nullptr && table_name_->IsObjectTable()
+                   ? MemoryWait::kOverLimit
+                   : MemoryWait::kUnbounded;
     }
 
     const std::string_view LogContentView() const
@@ -7531,11 +7543,71 @@ public:
      * reject it at the end of every pass once it had waited out the
      * checkpoint-cycle bound, and each time it would run again, park again
      * and wake the cleaner again, with no pause between rounds.
+     *
+     * The wait ends in one of three ways: memory is freed, the write no
+     * longer needs any (FinishesWithoutMemory()), or the shard's parked
+     * writes reach their limit and the standby subscribes again
+     * (CcShard::EnqueueWaitListIfMemoryFull()).
      * @return MemoryWait::kUnbounded.
      */
     MemoryWait MemoryWaitPolicy() const override
     {
         return MemoryWait::kUnbounded;
+    }
+
+    /**
+     * @brief The memory held by this request and by the message it carries.
+     * @return Bytes.
+     */
+    size_t ParkedBytes() const override
+    {
+        return sizeof(*this) +
+               (input_msg_ == nullptr ? 0 : input_msg_->SpaceUsedLong());
+    }
+
+    /**
+     * @brief Whether the data store this standby reads already holds the
+     * write.
+     *
+     * True once the primary has checkpointed past the write and this node's
+     * data store shows that checkpoint. The write then need not be applied to
+     * a key that is not in memory: a later access loads the key from the
+     * store.
+     * @return true if the write is covered; always false on a node that is
+     * not yet a full standby, or without a data store.
+     */
+    bool CoveredByCheckpoint() const
+    {
+        return !txservice_skip_kv &&
+               Sharder::Instance().StandbyNodeTerm() >= 0 &&
+               Sharder::Instance().GetDataStoreHandler()->IsSharedStorage() &&
+               commit_ts_ < Sharder::Instance().NativeNodeGroupCkptTs();
+    }
+
+    /**
+     * @brief Whether the write must run now instead of waiting for memory.
+     *
+     * A covered write frees memory rather than takes it
+     * (CoveredByCheckpoint()). A standby that is becoming the leader waits
+     * for its received writes to finish, and could not free memory for them
+     * first: only a checkpoint makes its entries evictable. Applying a write
+     * takes about as much memory as its message gives back.
+     * @return true if the write must not be parked.
+     */
+    bool MustNotWaitForMemory() const
+    {
+        return CoveredByCheckpoint() ||
+               Sharder::Instance().StandbyBecomingLeaderNodeTerm() >= 0;
+    }
+
+    /**
+     * @brief Whether a parked write can finish without shard memory: it must
+     * not wait for any (MustNotWaitForMemory()), or its subscription ended and
+     * Execute() will discard it.
+     */
+    bool FinishesWithoutMemory() override
+    {
+        return !ValidTermCheck() || MustNotWaitForMemory();
     }
 
     bool Execute(CcShard &ccs) override
@@ -7601,8 +7673,19 @@ public:
                 // after FetchCatalog() completes fetching the catalog
                 // from the data store. In the latter cases, the request
                 // is marked as errored.
+                if (init_res.error ==
+                    CcErrorCode::REQUESTED_TABLE_SCHEMA_MISMATCH)
+                {
+                    if (init_res.schema_ts > schema_version_)
+                    {
+                        // The table was truncated after the write.
+                        return SetFinish(ccs);
+                    }
+                    return WaitForSchema(ccs);
+                }
                 if (init_res.error != CcErrorCode::NO_ERROR)
                 {
+                    ccs.OnStandbyWriteDropped(commit_ts_);
                     return SetFinish(ccs);
                 }
                 // The req will be re-enqueued.
@@ -7615,6 +7698,28 @@ public:
         assert(ccm != nullptr);
         assert(ccs.core_id_ == ccm->shard_->core_id_);
         return ccm->Execute(*this);
+    }
+
+    /**
+     * @brief Parks a write whose table schema this node has yet to receive,
+     * until the schema change is applied. The caller has made sure that the
+     * node's schema is older.
+     *
+     * A standby that is becoming the leader finishes the write unapplied: the
+     * primary that would forward the change is gone. Its memory is then not
+     * consistent from the write on.
+     * @param ccs The shard the write runs on.
+     * @return What Execute() returns.
+     */
+    bool WaitForSchema(CcShard &ccs)
+    {
+        if (Sharder::Instance().StandbyBecomingLeaderNodeTerm() >= 0)
+        {
+            ccs.OnStandbyWriteDropped(commit_ts_);
+            return SetFinish(ccs);
+        }
+        ccs.EnqueueWaitListIfSchemaMismatch(this);
+        return false;
     }
 
     void Reset(std::unique_ptr<remote::CcMessage> msg)
@@ -7877,6 +7982,35 @@ struct ParseCcMsgCc : public CcRequestBase
     remote::CcStreamReceiver *receiver_;
     remote::CcStreamSender *sender_;
     std::vector<butil::IOBuf> messages_;
+};
+
+/**
+ * @brief On a standby, applies a batch of writes that the primary forwarded
+ * (StandbyForwardBatch), on the shard that owns their sequence group.
+ */
+struct StandbyForwardBatchCc : public CcRequestBase
+{
+    /**
+     * @brief Prepares the request for a batch.
+     * @param batch The message as received.
+     * @param receiver The receiver it came in on.
+     */
+    void Reset(butil::IOBuf &&batch, remote::CcStreamReceiver *receiver)
+    {
+        batch_ = std::move(batch);
+        receiver_ = receiver;
+    }
+
+    bool Execute(CcShard &ccs) override
+    {
+        receiver_->ApplyStandbyBatch(ccs, batch_);
+        batch_.clear();
+        return true;
+    }
+
+private:
+    butil::IOBuf batch_;                           ///< The message.
+    remote::CcStreamReceiver *receiver_{nullptr};  ///< Applies the batch.
 };
 
 struct RequestAborterCc : public CcRequestBase
@@ -8929,10 +9063,19 @@ protected:
     std::vector<TableName> *table_names_{nullptr};
 };
 
+/**
+ * @brief Turns the memory a standby keeps when it becomes the leader into the
+ * leader's: decides, entry by entry, what the leader has yet to flush.
+ */
 struct EscalateStandbyCcmCc : CcRequestBase
 {
     EscalateStandbyCcmCc() = delete;
 
+    /**
+     * @param core_cnt The number of shards; the request runs on each.
+     * @param last_ckpt_ts The latest checkpoint the data store is known to
+     * hold. Not used with the log off.
+     */
     EscalateStandbyCcmCc(uint16_t core_cnt, uint64_t last_ckpt_ts)
         : primary_ckpt_ts_(last_ckpt_ts), unfinished_cnt_(core_cnt)
     {
@@ -9232,7 +9375,9 @@ struct ScanDeltaSizeCcForHashPartition : public CcRequestBase
 
     bool ValidTermCheck()
     {
-        int64_t cc_ng_term = Sharder::Instance().LeaderTerm(node_group_id_);
+        // A recovering node flushes too (DataSyncStatus::during_recovery_).
+        int64_t cc_ng_term =
+            Sharder::Instance().LeaderOrCandidateTerm(node_group_id_);
         int64_t standby_node_term = Sharder::Instance().StandbyNodeTerm();
         int64_t current_term = std::max(cc_ng_term, standby_node_term);
 

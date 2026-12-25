@@ -450,6 +450,40 @@ void RecoveryService::ReplayLog(uint32_t cc_ng_id,
     queue_cv_.notify_one();
 }
 
+bool RecoveryService::RegisterTerm(uint32_t cc_ng_id,
+                                   int64_t cc_ng_term,
+                                   const std::function<bool()> &give_up,
+                                   uint64_t &last_ckpt_ts,
+                                   uint64_t &last_multi_stage_op_ts)
+{
+    constexpr uint64_t kRetryIntervalUs = 200000;
+    uint64_t max_ckpt_ts = 0;
+    uint64_t max_op_ts = 0;
+    for (uint32_t lg_id = 0; lg_id < log_agent_->LogGroupCount(); ++lg_id)
+    {
+        uint64_t ckpt_ts = 0;
+        uint64_t op_ts = 0;
+        while (true)
+        {
+            if (give_up())
+            {
+                return false;
+            }
+            if (log_agent_->RegisterTerm(
+                    cc_ng_id, cc_ng_term, ip_, port_, lg_id, ckpt_ts, op_ts))
+            {
+                break;
+            }
+            bthread_usleep(kRetryIntervalUs);
+        }
+        max_ckpt_ts = std::max(max_ckpt_ts, ckpt_ts);
+        max_op_ts = std::max(max_op_ts, op_ts);
+    }
+    last_ckpt_ts = max_ckpt_ts;
+    last_multi_stage_op_ts = max_op_ts;
+    return true;
+}
+
 void RecoveryService::RecoverTx(uint64_t tx_number,
                                 int64_t tx_term,
                                 uint64_t write_lock_ts,
@@ -1286,6 +1320,23 @@ RecoveryService::GetReplayBarrier(uint32_t cc_ng_id)
         barrier = std::make_shared<NodeGroupReplayBarrier>();
     }
     return barrier;
+}
+
+bool RecoveryService::DdlReplayed(uint32_t cc_ng_id, int64_t cc_ng_term)
+{
+    std::shared_ptr<NodeGroupReplayBarrier> barrier;
+    {
+        std::unique_lock<bthread::Mutex> inbound_lk(inbound_mux_);
+        auto barrier_it = replay_barriers_.find(cc_ng_id);
+        if (barrier_it == replay_barriers_.end())
+        {
+            return false;
+        }
+        barrier = barrier_it->second;
+    }
+    std::unique_lock<bthread::Mutex> barrier_lk(barrier->mux_);
+    return barrier->current_term_ == cc_ng_term &&
+           barrier->phase_ == ReplayPhase::ReplayDataLog;
 }
 
 void RecoveryService::CleanupReplayBarrier(uint32_t cc_ng_id)

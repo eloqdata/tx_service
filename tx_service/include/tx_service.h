@@ -421,6 +421,9 @@ public:
             local_cc_shards_.ProcessLowPriorityRequests(thd_id_);
         req_cnt += low_priority_req_cnt;
         req_cnt += local_cc_shards_.ProcessLazyFreeQueue(thd_id_);
+        // Send the standbys what this round, and the transactions forwarded
+        // since the last one (ForwardTx()), have committed.
+        local_cc_shards_.GetCcShard(thd_id_)->FlushStandbyMessages();
         active_cnt =
             on_fly_txs_.Size() + new_tx_cnt_.load(std::memory_order_relaxed);
 
@@ -712,6 +715,13 @@ public:
         if (txm_status == TxmStatus::Finished)
         {
             RemoveExternActiveTxm(txm);
+        }
+        if (bthread::tls_task_group == nullptr)
+        {
+            // A worker of the shard runs RunOneRound() before it sleeps, which
+            // sends the standbys what the tx has committed. This thread is
+            // none.
+            shard->FlushStandbyMessages();
         }
         mi_heap_set_default(coordi_->ext_tx_proc_heap_);
         mi_restore_default_thread_id();

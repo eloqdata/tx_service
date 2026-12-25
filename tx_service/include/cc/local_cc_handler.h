@@ -301,7 +301,8 @@ public:
     void NewTxn(CcHandlerResult<InitTxResult> &hres,
                 IsolationLevel iso_level,
                 NodeGroupId tx_ng_id,
-                uint32_t log_group_id) override;
+                uint32_t log_group_id,
+                bool allow_during_recovery) override;
 
     /// <summary>
     /// Sets the commit timestamp of the input tx.

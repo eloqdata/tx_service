@@ -1952,6 +1952,7 @@ public:
         record_ttl_.clear();
         op_types_.clear();
         skip_wal_ = false;
+        expiry_clock_ = 0;
 
         callback_data_ = nullptr;
         callback_ = nullptr;
@@ -2126,6 +2127,7 @@ public:
         request_.set_partition_id(partition_id_);
         request_.set_shard_id(shard_id_);
         request_.set_skip_wal(skip_wal_);
+        request_.set_expiry_clock(expiry_clock_);
         assert(record_ts_.size() * parts_cnt_per_key_ == key_parts_.size());
         assert(record_ts_.size() * parts_cnt_per_record_ ==
                record_parts_.size());
@@ -2225,6 +2227,11 @@ private:
     std::vector<WriteOpType> op_types_;
 
     bool skip_wal_{false};
+    /**
+     * The latest expiration time, in milliseconds, of the records that the
+     * store may drop (Sharder::NodeGroupExpiryClock). Set for each attempt.
+     */
+    uint64_t expiry_clock_{0};
     remote::CommonResult result_;
 
     // TODO(lzx): check if "onflying_req_count_" is needed?

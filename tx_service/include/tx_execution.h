@@ -271,12 +271,13 @@ public:
 
     /**
      * @brief Check if current node is still leader of the transaction owner
-     * node group.
+     * node group, or, for a transaction that a recovering node started to
+     * flush, its candidate leader (InitTxRequest::allow_during_recovery_).
      */
     bool CheckLeaderTerm() const
     {
         NodeGroupId ng_id = TxCcNodeId();
-        if (Sharder::Instance().CheckLeaderTerm(ng_id, TxTerm()) ||
+        if (Sharder::Instance().CheckLeaderOrCandidateTerm(ng_id, TxTerm()) ||
             (TxStatus() == TxnStatus::Recovering &&
              Sharder::Instance().CandidateLeaderTerm(ng_id) >= 0))
         {

@@ -745,6 +745,7 @@ void TransactionExecution::ProcessTxRequest(InitTxRequest &init_txn_req)
                               : init_txn_req.tx_ng_id_;
 
     init_txn_.log_group_id_ = init_txn_req.log_group_id_;
+    init_txn_.allow_during_recovery_ = init_txn_req.allow_during_recovery_;
     PushOperation(&init_txn_);
     Process(init_txn_);
 }
@@ -1771,7 +1772,8 @@ void TransactionExecution::Process(InitTxnOperation &init_txn)
     cc_handler_->NewTxn(init_txn.hd_result_,
                         iso_level_,
                         init_txn.tx_ng_id_,
-                        init_txn.log_group_id_);
+                        init_txn.log_group_id_,
+                        init_txn.allow_during_recovery_);
 }
 
 void TransactionExecution::PostProcess(InitTxnOperation &init_txn)

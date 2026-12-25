@@ -26,6 +26,8 @@
 #include <bthread/mutex.h>
 #include <gflags/gflags.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
@@ -802,15 +804,14 @@ void CcNodeService::FlushDataAll(::google::protobuf::RpcController *controller,
                                                      false,
                                                      status);
 
-            std::unique_lock<std::mutex> lk(status->mux_);
-            if (status->EndEnqueuingLocked())
-            {
-                status->FinishLocked(nullptr);
-            }
-            status->cv_.wait(
-                lk, [&status] { return status->unfinished_tasks_ == 0; });
-
+            local_shards.EndEnqueuingAndWait(*status);
             error_code = status->err_code_;
+            store::DataStoreHandler *store_hd = local_shards.store_hd_;
+            if (error_code == CcErrorCode::NO_ERROR && store_hd != nullptr &&
+                !store_hd->StoreOnBackups())
+            {
+                error_code = CcErrorCode::DATA_STORE_ERR;
+            }
 
             std::unique_lock b_thd_lk(b_thd_mu);
             finished = true;
@@ -1814,33 +1815,6 @@ void CcNodeService::StandbyStartFollowing(
 
     auto subscribe_id = Sharder::Instance().GetNextSubscribeId();
     response->set_subscribe_id(subscribe_id);
-#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    auto *store_hd = local_shards_.store_hd_;
-    if (store_hd != nullptr)
-    {
-        std::string leader_ip;
-        uint16_t leader_port = 0;
-        Sharder::Instance().GetNodeAddress(
-            Sharder::Instance().NodeId(), leader_ip, leader_port);
-        (void) leader_port;
-        const char *user = std::getenv("USER");
-        std::string snapshot_path;
-        if (user != nullptr && user[0] != '\0')
-        {
-            snapshot_path = std::string(user) + "@" + leader_ip + ":" +
-                            store_hd->SnapshotSyncDestPath();
-        }
-        else
-        {
-            snapshot_path = leader_ip + ":" + store_hd->SnapshotSyncDestPath();
-        }
-        response->set_snapshot_path(snapshot_path);
-        DLOG(INFO) << "StandbyStartFollowing set snapshot_path, ng_id="
-                   << request->node_group_id()
-                   << ", node_id=" << request->node_id()
-                   << ", snapshot_path=" << snapshot_path;
-    }
-#endif
     response->set_error(false);
 }
 
@@ -1851,6 +1825,9 @@ void CcNodeService::UpdateStandbyCkptTs(
     ::google::protobuf::Closure *done)
 {
     brpc::ClosureGuard done_guard(done);
+
+    Sharder::Instance().UpdateNodeGroupLogCkptTs(request->node_group_id(),
+                                                 request->log_ckpt_ts());
 
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
     DLOG(INFO) << "Receive UpdateStandbyCkptTs req, req ckpt ts:"
@@ -2090,12 +2067,13 @@ void CcNodeService::RequestSyncSnapshot(
     const uint32_t ng_id = request->ng_id();
     const int64_t standby_term = request->standby_node_term();
     const uint64_t snapshot_ts = request->snapshot_ts();
+    const uint64_t ckpt_ts = request->ckpt_ts();
     EnqueueStandbyTask(
         {StandbyTaskType::RequestSyncSnapshot,
          ng_id,
          standby_term,
          snapshot_ts,
-         [store_hd, ng_id, standby_term, term, snapshot_ts]()
+         [store_hd, ng_id, standby_term, term, snapshot_ts, ckpt_ts]()
          {
              const uint64_t current_ckpt_ts =
                  Sharder::Instance().NativeNodeGroupCkptTs();
@@ -2113,6 +2091,12 @@ void CcNodeService::RequestSyncSnapshot(
                  const bool promoted =
                      Sharder::Instance().PromoteStandbyTermIfCandidate(
                          ng_id, standby_term);
+                 if (promoted && ckpt_ts != 0)
+                 {
+                     // Lets this node evict what the data store holds now,
+                     // rather than after the primary's next checkpoint.
+                     Sharder::Instance().UpdateNodeGroupCkptTs(ng_id, ckpt_ts);
+                 }
                  if (promoted && !txservice::txservice_skip_kv &&
                      !txservice::txservice_enable_cache_replacement)
                  {
@@ -2157,6 +2141,47 @@ void CcNodeService::RequestSyncSnapshot(
     response->set_error(false);
     response->set_current_ckpt_ts(Sharder::Instance().NativeNodeGroupCkptTs());
 #endif
+}
+
+void CcNodeService::InstallCheckpoint(
+    ::google::protobuf::RpcController *controller,
+    const ::txservice::remote::InstallCheckpointRequest *request,
+    ::txservice::remote::InstallCheckpointResponse *response,
+    ::google::protobuf::Closure *done)
+{
+    (void) controller;
+    if (request->only_ask())
+    {
+        brpc::ClosureGuard done_guard(done);
+        const int64_t standby_term = request->standby_node_term();
+        response->set_error(false);
+        response->set_not_following(
+            Sharder::Instance().StandbyNodeTerm() != standby_term &&
+            Sharder::Instance().CandidateStandbyNodeTerm() != standby_term);
+        return;
+    }
+
+    // On a worker thread: it waits for the disk.
+    Sharder::Instance().GetTxWorkerPool()->SubmitWork(
+        [this, request, response, done](size_t)
+        {
+            brpc::ClosureGuard done_guard(done);
+            store::DataStoreHandler *store_hd = local_shards_.store_hd_;
+            // First, to keep the leader start waiting for less.
+            const bool synced =
+                store_hd != nullptr &&
+                (request->pushed().empty() || store_hd->SyncLocalFiles());
+            bool following = true;
+            const bool installed =
+                synced && Sharder::Instance().InstallCheckpoint(
+                              request->ng_id(),
+                              request->standby_node_term(),
+                              request->copy_name(),
+                              request->pushed(),
+                              following);
+            response->set_error(!installed);
+            response->set_not_following(!following);
+        });
 }
 
 void CcNodeService::FetchNodeInfo(
@@ -2271,11 +2296,24 @@ void CcNodeService::ResetStandbySequenceId(
             local_shards_.EnqueueCcRequest(core_id, &active_tx_max_ts_cc);
         }
         active_tx_max_ts_cc.Wait();
-        uint64_t global_active_tx_max_ts =
-            active_tx_max_ts_cc.GetActiveTxMaxTs();
+        uint64_t barrier_ts = active_tx_max_ts_cc.GetActiveTxMaxTs();
+        const store::DataStoreHandler *store_hd = local_shards_.store_hd_;
+        if (store_hd != nullptr && store_hd->PushesToBackups())
+        {
+            // The standby has not been sent the writes that were committed
+            // before the shards began to forward to it. A copy of the data
+            // store lacks them too, as nothing is flushed for it. So the
+            // standby needs a checkpoint later than all of them.
+            const uint64_t clock_ts =
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::system_clock::now().time_since_epoch())
+                    .count();
+            barrier_ts =
+                std::max({barrier_ts, local_shards_.TsBase(), clock_ts});
+        }
 
         store::SnapshotManager::Instance().RegisterSubscriptionBarrier(
-            node_id, standby_node_term, global_active_tx_max_ts);
+            node_id, standby_node_term, barrier_ts);
     }
 
     response->set_error(false);

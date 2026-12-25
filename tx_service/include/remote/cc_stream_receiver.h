@@ -127,6 +127,19 @@ public:
     void RecycleScanSliceResp(std::unique_ptr<ScanSliceResponse> scan_resp);
 
     void OnReceiveCcMsg(std::unique_ptr<CcMessage> msg);
+
+    /**
+     * @brief On a standby, applies the writes of a batch in their order.
+     *
+     * A write that has to wait, for memory for example, does so on its own;
+     * the others go on.
+     * @param ccs The shard that owns the batch's sequence group, and on which
+     * this runs.
+     * @param batch The message (StandbyForwardBatch). Its writes count as
+     * inflight standby requests, each until it is applied or discarded.
+     */
+    void ApplyStandbyBatch(CcShard &ccs, const butil::IOBuf &batch);
+
     void PreProcessScanResp(std::unique_ptr<ScanSliceResponse> msg);
 
 private:

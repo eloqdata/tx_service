@@ -107,7 +107,8 @@ void WaitForStackCcRequestFree(const CcRequestBase &req)
  * Validates a data-sync task against the term for the role that started it.
  * Standby checkpoint work is valid only for the native NG's active standby
  * term; treating a matching leader term as equivalent could let stale work
- * advance checkpoint state after a role transition.
+ * advance checkpoint state after a role transition. A leader's work is valid
+ * from the start of its recovery on.
  */
 bool IsCurrentDataSyncTerm(const DataSyncTask &task)
 {
@@ -117,7 +118,8 @@ bool IsCurrentDataSyncTerm(const DataSyncTask &task)
         return task.node_group_id_ == sharder.NativeNodeGroup() &&
                sharder.StandbyNodeTerm() == task.node_group_term_;
     }
-    return sharder.CheckLeaderTerm(task.node_group_id_, task.node_group_term_);
+    return sharder.CheckLeaderOrCandidateTerm(task.node_group_id_,
+                                              task.node_group_term_);
 }
 }  // namespace
 
@@ -1801,10 +1803,10 @@ uint64_t LocalCcShards::CountSlices(const TableName &table_name,
 void LocalCcShards::SetTxIdent(uint32_t latest_committed_tx_no)
 {
     // Each cc_shard's `next_tx_ident_` is written here by the log replay
-    // thread, once the native cc node has the replay of every log group, and
-    // read by the tx_processor thread in CcShard::NewTx(). The native cc
-    // node's `leader_term_` becomes positive only after this write, so no
-    // lock is needed.
+    // thread, once the native cc node has the replay of every log group. The
+    // tx_processor thread takes identities in CcShard::NewTx() meanwhile, for
+    // the flushes that run during recovery. New transactions of clients start
+    // only once the native cc node's `leader_term_` is set, after this write.
     // Wraps to 0 after 4294967295.
     const uint32_t next_tx_ident = latest_committed_tx_no + 1;
     for (const auto &cc_shard : cc_shards_)
@@ -1813,9 +1815,12 @@ void LocalCcShards::SetTxIdent(uint32_t latest_committed_tx_no)
         // shard's tx_vec_ keep the identities it gave out, and LocateTx()
         // matches a transaction number by identity alone, so going back would
         // let a new transaction be mistaken for a finished one.
-        if (!TxIdentityNotBefore(cc_shard->next_tx_ident_, next_tx_ident))
+        uint32_t ident =
+            cc_shard->next_tx_ident_.load(std::memory_order_relaxed);
+        while (!TxIdentityNotBefore(ident, next_tx_ident) &&
+               !cc_shard->next_tx_ident_.compare_exchange_weak(
+                   ident, next_tx_ident, std::memory_order_relaxed))
         {
-            cc_shard->next_tx_ident_ = next_tx_ident;
         }
     }
 }
@@ -4683,7 +4688,8 @@ void LocalCcShards::PostProcessHashPartitionDataSyncTask(
         if (task_ckpt_err == DataSyncTask::CkptErrorCode::NO_ERROR)
         {
             CcErrorCode err_code = CcErrorCode::NO_ERROR;
-            if (task->data_sync_ts_ != UINT64_MAX && !task->filter_lambda_)
+            if (task->data_sync_ts_ != UINT64_MAX && !task->filter_lambda_ &&
+                !task->status_->during_recovery_)
             {
                 std::shared_lock<std::shared_mutex> meta_data_lk(
                     meta_data_mux_);
@@ -4899,20 +4905,11 @@ void LocalCcShards::DataSyncForHashPartition(
     else
     {
         assert(!data_sync_task->is_standby_node_ckpt_);
-        int64_t ng_candidate_leader_term =
-            Sharder::Instance().CandidateLeaderTerm(ng_id);
-        int64_t ng_leader_term = Sharder::Instance().LeaderTerm(ng_id);
-        ng_term = std::max(ng_candidate_leader_term, ng_leader_term);
-
-        if (ng_term >= 0 && ng_leader_term < 0)
-        {
-            // node is still candidate leader of node group. Log replay is not
-            // finished yet. In this case we can flush data and kickout cce, but
-            // we cannot truncate redo log based on this data sync ts since we
-            // might miss the data that has not been recovered yet.
-            data_sync_task->SetErrorCode(
-                CcErrorCode::REQUESTED_NODE_NOT_LEADER);
-        }
+        // Only a flush that began during recovery may run before the node has
+        // replayed the node group's log (DataSyncStatus::during_recovery_).
+        ng_term = data_sync_task->status_->during_recovery_
+                      ? Sharder::Instance().LeaderOrCandidateTerm(ng_id)
+                      : Sharder::Instance().LeaderTerm(ng_id);
     }
 
     if (ng_term < 0 || ng_term != expected_ng_term)
@@ -4933,11 +4930,13 @@ void LocalCcShards::DataSyncForHashPartition(
 
     // Process this task.
     // 1. Get a new txm and init
+    const bool during_recovery = data_sync_task->status_->during_recovery_;
     TransactionExecution *data_sync_txm =
-        txservice::NewTxInit(tx_service_,
-                             IsolationLevel::RepeatableRead,
-                             CcProtocol::Locking,
-                             ng_id);
+        during_recovery ? txservice::NewRecoveryCkptTx(tx_service_, ng_id)
+                        : txservice::NewTxInit(tx_service_,
+                                               IsolationLevel::RepeatableRead,
+                                               CcProtocol::Locking,
+                                               ng_id);
 
     if (data_sync_txm == nullptr)
     {
@@ -4963,8 +4962,16 @@ void LocalCcShards::DataSyncForHashPartition(
     CatalogRecord catalog_rec;
 
     ReadTxRequest read_req;
-    read_req.Set(
-        &catalog_ccm_name, 0, &tbl_tx_key, &catalog_rec, false, false, true);
+    read_req.Set(&catalog_ccm_name,
+                 0,
+                 &tbl_tx_key,
+                 &catalog_rec,
+                 false,
+                 false,
+                 true,
+                 0,
+                 false,
+                 during_recovery);
     data_sync_txm->Execute(&read_req);
     read_req.Wait();
 
@@ -6162,6 +6169,22 @@ void LocalCcShards::FlushCurrentFlushBuffer()
     }
 }
 
+void LocalCcShards::EndEnqueuingAndWait(DataSyncStatus &status)
+{
+    std::unique_lock<std::mutex> lk(status.mux_);
+    if (status.EndEnqueuingLocked())
+    {
+        status.FinishLocked(nullptr);
+    }
+    else if (status.WaitsForFlushBufferLocked())
+    {
+        lk.unlock();
+        FlushCurrentFlushBuffer();
+        lk.lock();
+    }
+    status.cv_.wait(lk, [&status] { return status.unfinished_tasks_ == 0; });
+}
+
 bool LocalCcShards::ShouldYieldFlushData(size_t worker_idx)
 {
     std::lock_guard<std::mutex> lk(flush_data_worker_ctx_.mux_);
@@ -6457,7 +6480,13 @@ void LocalCcShards::FlushDataWorker(size_t worker_idx)
     auto previous_size_update_time = clock::now();
 
     std::unique_lock<std::mutex> flush_worker_lk(flush_data_worker_ctx_.mux_);
-    while (flush_data_worker_ctx_.status_ == WorkerStatus::Active)
+    // Flushes that have started and not finished. One of them is in
+    // resume_queue, or in no queue while it waits for the data store or a cc
+    // shard to call its resume_fn.
+    size_t unfinished_flushes = 0;
+    // Starts the next flush or continues a resumed one, until it suspends or
+    // finishes. False if there is none.
+    auto run_flush = [&]() -> bool
     {
         if (!pending_flush_work.empty())
         {
@@ -6517,9 +6546,10 @@ void LocalCcShards::FlushDataWorker(size_t worker_idx)
                                   ctx->resume_fn);
                     return std::move(sink);
                 });
+            unfinished_flushes += ctx->coro_ ? 1 : 0;
 
             flush_worker_lk.lock();
-            continue;
+            return true;
         }
 
         if (!resume_queue.empty())
@@ -6529,8 +6559,19 @@ void LocalCcShards::FlushDataWorker(size_t worker_idx)
             flush_worker_lk.unlock();
 
             ctx->coro_ = ctx->coro_.resume();
+            unfinished_flushes -= ctx->coro_ ? 0 : 1;
 
             flush_worker_lk.lock();
+            return true;
+        }
+
+        return false;
+    };
+
+    while (flush_data_worker_ctx_.status_ == WorkerStatus::Active)
+    {
+        if (run_flush())
+        {
             continue;
         }
 
@@ -6597,74 +6638,18 @@ void LocalCcShards::FlushDataWorker(size_t worker_idx)
         continue;
     }
 
-    while (!resume_queue.empty() || !pending_flush_work.empty())
+    // This thread must also finish the suspended flushes: only it resumes them,
+    // and they use objects of its thread-local pools, whose destructors wait
+    // until the objects are free.
+    while (unfinished_flushes > 0 || !pending_flush_work.empty())
     {
-        if (!pending_flush_work.empty())
+        if (!run_flush())
         {
-            std::unique_ptr<FlushDataTask> cur_work =
-                std::move(pending_flush_work.front());
-            pending_flush_work.pop_front();
-            flush_data_worker_ctx_.cv_.notify_all();
-            flush_worker_lk.unlock();
-
-            auto ctx = std::make_shared<CoroCtx>();
-            ctx->task_ = std::move(cur_work);
-            ctx->coro_ = boost::context::callcc(
-                std::allocator_arg,
-                flush_coro_stack_allocator_,
-                [this, ctx, worker_idx](continuation &&sink)
-                {
-                    ctx->yield_fn = [&sink]() { sink = sink.resume(); };
-                    ctx->sync_yield_func =
-                        [&sink,
-                         weak_ctx = std::weak_ptr<CoroCtx>(ctx),
-                         this,
-                         worker_idx]()
-                    {
-                        if (auto c = weak_ctx.lock())
-                        {
-                            {
-                                std::lock_guard<std::mutex> lk(
-                                    flush_data_worker_ctx_.mux_);
-                                resume_queue_[worker_idx].push_back(
-                                    std::move(c));
-                                flush_data_worker_ctx_.cv_.notify_all();
-                            }
-                            sink = sink.resume();
-                        }
-                    };
-                    ctx->resume_fn = [this,
-                                      worker_idx,
-                                      weak_ctx = std::weak_ptr<CoroCtx>(ctx)]()
-                    {
-                        if (auto c = weak_ctx.lock())
-                        {
-                            std::lock_guard<std::mutex> lk(
-                                flush_data_worker_ctx_.mux_);
-                            resume_queue_[worker_idx].push_back(std::move(c));
-                            flush_data_worker_ctx_.cv_.notify_all();
-                        }
-                    };
-                    FlushDataImpl(ctx->task_.get(),
-                                  worker_idx,
-                                  ctx->sync_yield_func,
-                                  ctx->yield_fn,
-                                  ctx->resume_fn);
-                    return std::move(sink);
+            flush_data_worker_ctx_.cv_.wait(
+                flush_worker_lk,
+                [&pending_flush_work, &resume_queue] {
+                    return !pending_flush_work.empty() || !resume_queue.empty();
                 });
-
-            flush_worker_lk.lock();
-            continue;
-        }
-
-        if (!resume_queue.empty())
-        {
-            std::shared_ptr<CoroCtx> ctx = std::move(resume_queue.front());
-            resume_queue.pop_front();
-            flush_worker_lk.unlock();
-            ctx->coro_ = ctx->coro_.resume();
-            flush_worker_lk.lock();
-            continue;
         }
     }
 }

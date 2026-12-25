@@ -26,6 +26,7 @@
 #include <ifaddrs.h>
 #include <netdb.h>  // getaddrinfo
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <mutex>
@@ -37,10 +38,37 @@
 #include "tx_execution.h"
 #include "tx_trace.h"
 
+namespace brpc
+{
+/** brpc fails writes to a socket that has this many unwritten bytes. */
+DECLARE_int64(socket_max_unwritten_bytes);
+}  // namespace brpc
+
 namespace txservice
 {
 namespace remote
 {
+namespace
+{
+/**
+ * @brief How many bytes a regular CC stream may have under way, i.e. written
+ * but not yet consumed by the receiver.
+ *
+ * All shards forward their writes to a standby on the same stream, so brpc's
+ * default of 2 MB fills up within milliseconds under a high write load. The
+ * limit stays well below brpc's limit of unwritten bytes: a full stream takes
+ * writes again later, while one that reaches brpc's limit counts as broken and
+ * is reconnected, which loses what is under way.
+ * @return Bytes.
+ */
+int CcStreamWindowBytes()
+{
+    constexpr int64_t max_window = 32 * 1024 * 1024;
+    return static_cast<int>(std::min<int64_t>(
+        max_window, brpc::FLAGS_socket_max_unwritten_bytes / 2));
+}
+}  // namespace
+
 CcStreamSender::~CcStreamSender()
 {
     terminate_.store(true, std::memory_order_release);
@@ -457,15 +485,15 @@ SendMessageResult CcStreamSender::SendScanRespToNode(
     return SendMessageResult::Sent();
 }
 
-bool CcStreamSender::SendStandbyMessageToNode(uint32_t dest_node_id,
-                                              const CcMessage &msg)
+bool CcStreamSender::SendStandbyBatchToNode(uint32_t dest_node_id,
+                                            const butil::IOBuf &batch)
 {
     std::shared_lock<std::shared_mutex> outbound_lk(outbound_mux_);
     auto stream_it = outbound_streams_.find(dest_node_id);
     if (stream_it == outbound_streams_.end())
     {
         LOG_EVERY_SECOND(ERROR)
-            << "SendStandbyMessageToNode: unknown node " << dest_node_id;
+            << "SendStandbyBatchToNode: unknown node " << dest_node_id;
         return false;
     }
 
@@ -483,15 +511,11 @@ bool CcStreamSender::SendStandbyMessageToNode(uint32_t dest_node_id,
     brpc::StreamId stream_id = std::get<0>(stream_it->second);
     outbound_lk.unlock();
 
-    butil::IOBuf iobuf;
-    butil::IOBufAsZeroCopyOutputStream wrapper(&iobuf);
-    msg.SerializeToZeroCopyStream(&wrapper);
-
     int error_code =
-        brpc::StreamWrite(stream_id, iobuf, &stream_write_options_);
+        brpc::StreamWrite(stream_id, batch, &stream_write_options_);
     if (error_code != 0)
     {
-        DLOG(INFO) << "SendStandbyMessageToNode failed, node: " << dest_node_id
+        DLOG(INFO) << "SendStandbyBatchToNode failed, node: " << dest_node_id
                    << ", err: " << error_code;
         // For non-EAGAIN errors, trigger stream reconnection
         if (error_code != EAGAIN)
@@ -981,7 +1005,9 @@ int CcStreamSender::ConnectStream(uint32_t node_id, int64_t version)
 
     txservice::remote::CcStreamService_Stub stub(&channel);
     brpc::Controller cntl;
-    err = brpc::StreamCreate(&stream_id, cntl, nullptr);
+    brpc::StreamOptions stream_options;
+    stream_options.max_buf_size = CcStreamWindowBytes();
+    err = brpc::StreamCreate(&stream_id, cntl, &stream_options);
     if (err != 0)
     {
         LOG(ERROR) << "Failed to create cc stream to node " << node_id

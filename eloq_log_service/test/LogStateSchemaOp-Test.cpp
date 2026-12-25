@@ -613,3 +613,36 @@ TEST_CASE("The CDC DDL history survives a snapshot", "[log-state][cdc-ddl]")
     CHECK(Reduced(History(loaded)).size() == 3);
     std::filesystem::remove(file);
 }
+
+TEST_CASE("The newest multi-stage operation on record")
+{
+    TestLogState state;
+    CHECK(state.LastMultiStageOpTs() == 0);
+
+    // Unfinished until its clean log.
+    state.UpsertSchemaOp(
+        1, 100, CreateTableOp(SchemaOpMessage_Stage_PrepareSchema));
+    CHECK(state.LastMultiStageOpTs() == UINT64_MAX);
+    state.UpsertSchemaOp(
+        1, 110, CreateTableOp(SchemaOpMessage_Stage_CommitSchema));
+    CHECK(state.LastMultiStageOpTs() == UINT64_MAX);
+    state.UpsertSchemaOp(
+        1, 110, CreateTableOp(SchemaOpMessage_Stage_CleanSchema));
+    CHECK(state.LastMultiStageOpTs() == 110);
+
+    SplitRangeOpMessage split;
+    split.set_stage(SplitRangeOpMessage_Stage_PrepareSplit);
+    state.UpdateSplitRangeOp(2, 105, split);
+    CHECK(state.LastMultiStageOpTs() == UINT64_MAX);
+    split.set_stage(SplitRangeOpMessage_Stage_CleanSplit);
+    state.UpdateSplitRangeOp(2, 105, split);
+    CHECK(state.LastMultiStageOpTs() == 110);
+
+    ClusterScaleOpMessage scale;
+    scale.set_stage(ClusterScaleStage::PrepareScale);
+    state.UpdateClusterScaleOp(3, 120, scale);
+    CHECK(state.LastMultiStageOpTs() == UINT64_MAX);
+    scale.set_stage(ClusterScaleStage::CleanScale);
+    state.UpdateClusterScaleOp(3, 130, scale);
+    CHECK(state.LastMultiStageOpTs() == 130);
+}

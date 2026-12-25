@@ -96,8 +96,13 @@ Checkpointer::Checkpointer(LocalCcShards &shards,
         ccs->ckpter_ = this;
     }
 
+    backup_pusher_ = std::make_unique<store::BackupPusher>(
+        store::MakeBackupPusherIo(store_hd_));
     if (store_hd_)
     {
+        store_hd_->SetFinishOnBackups(
+            [this](uint32_t ng_id, std::function<void(bool)> finish)
+            { backup_pusher_->RunOnceOnBackups(ng_id, std::move(finish)); });
         thd_ = std::thread([this] { Run(); });
         pthread_setname_np(thd_.native_handle(), "checkpointer");
     }
@@ -177,8 +182,7 @@ bool Checkpointer::IsCurrentCheckpointTerm(NodeGroupId node_group_id,
     }
 
     Sharder &sharder = Sharder::Instance();
-    if (sharder.LeaderTerm(node_group_id) == term ||
-        sharder.CandidateLeaderTerm(node_group_id) == term)
+    if (sharder.CheckLeaderOrCandidateTerm(node_group_id, term))
     {
         return true;
     }
@@ -426,7 +430,6 @@ void Checkpointer::Ckpt(bool is_last_ckpt)
             snapshot_req.set_standby_node_term(candidate_standby_node_term);
             snapshot_req.set_standby_node_id(Sharder::Instance().NodeId());
 
-#ifndef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
             std::array<char, 200> buffer;
             std::string username;
             FILE *output_stream = popen("echo $USER", "r");
@@ -445,7 +448,6 @@ void Checkpointer::Ckpt(bool is_last_ckpt)
             snapshot_req.set_user(username);
             const std::string dest_path = store_hd_->SnapshotSyncDestPath();
             snapshot_req.set_dest_path(dest_path);
-#endif
             DLOG(INFO) << "Checkpointer send RequestStorageSnapshotSync, ng_id="
                        << snapshot_req.ng_id()
                        << ", standby_node_id=" << snapshot_req.standby_node_id()
@@ -501,16 +503,31 @@ void Checkpointer::Ckpt(bool is_last_ckpt)
     for (uint32_t node_group : node_groups)
     {
         int64_t leader_term = -1;
+        // A node group still replaying its log is checkpointed to make its
+        // entries evictable, so a log larger than memory can be replayed. The
+        // replay may still owe older records, so the checkpoint proves nothing
+        // about the log (DataSyncStatus::during_recovery_).
+        bool during_recovery = false;
         if (!is_standby_node)
         {
-            int64_t ng_candidate_leader_term =
-                Sharder::Instance().CandidateLeaderTerm(node_group);
-            int64_t ng_leader_term = Sharder::Instance().LeaderTerm(node_group);
-            leader_term = std::max(ng_candidate_leader_term, ng_leader_term);
+            leader_term = Sharder::Instance().LeaderOrCandidateTerm(node_group);
+            during_recovery =
+                !Sharder::Instance().CheckLeaderTerm(node_group, leader_term);
         }
 
         if (!is_standby_node && leader_term < 0)
         {
+            continue;
+        }
+        if (during_recovery &&
+            (!Sharder::Instance().DdlReplayed(node_group, leader_term) ||
+             !Sharder::Instance()
+                  .GetDataStoreHandler()
+                  ->KeepsRecoveryDeletes()))
+        {
+            // A flush reads the catalog. The replay of a schema record expects
+            // that no one has done so before it: it skips a table whose
+            // catalog entry exists, and takes locks that must be free.
             continue;
         }
 
@@ -550,7 +567,8 @@ void Checkpointer::Ckpt(bool is_last_ckpt)
                 node_group,
                 is_standby_node ? standby_node_term : leader_term,
                 true,
-                DataSyncStatus::Origin::Checkpoint);
+                DataSyncStatus::Origin::Checkpoint,
+                during_recovery);
         status->JoinCkptCycle(ckpt_cycle);
         // Test hook: holds the checkpointer here, after this node group's
         // data sync operation joined the cycle and before any leader term
@@ -578,13 +596,20 @@ void Checkpointer::Ckpt(bool is_last_ckpt)
         {
             // Check leader term for leader node
             if (!is_standby_node &&
-                Sharder::Instance().LeaderTerm(node_group) != leader_term)
+                !Sharder::Instance().CheckLeaderOrCandidateTerm(node_group,
+                                                                leader_term))
             {
                 break;
             }
 
             const TableName &table_name = it->first;
             bool is_dirty = it->second;
+            if (during_recovery && !table_name.IsObjectTable())
+            {
+                // Only the replay of EloqKV objects copes with an entry that
+                // was evicted before an older record of its key arrives.
+                continue;
+            }
             // This should correspond to CcShard::ActiveTxMinTs.
             if (!table_name.IsMeta())
             {
@@ -632,8 +657,8 @@ void Checkpointer::Ckpt(bool is_last_ckpt)
         }
 
         // Check leadter term for leader node
-        if (!is_standby_node &&
-            Sharder::Instance().LeaderTerm(node_group) != leader_term)
+        if (!is_standby_node && !Sharder::Instance().CheckLeaderOrCandidateTerm(
+                                    node_group, leader_term))
         {
             // The data sync operation is never finalized on this path: the
             // checkpointer does not signal that all tasks are enqueued, so its
@@ -644,30 +669,22 @@ void Checkpointer::Ckpt(bool is_last_ckpt)
             continue;
         }
 
-        if (last_succ_ckpt_ts != UINT64_MAX && last_succ_ckpt_ts > last_ckpt_ts)
+        if (!during_recovery && last_succ_ckpt_ts != UINT64_MAX &&
+            last_succ_ckpt_ts > last_ckpt_ts)
         {
             assert(last_succ_ckpt_ts != 0);
             LOG_IF(INFO, FLAGS_report_ckpt)
                 << "Checkpoint of node group #" << node_group
                 << " succeeded with timestamp: " << last_succ_ckpt_ts;
 
-            bool advanced = Sharder::Instance().UpdateNodeGroupCkptTs(
-                node_group, last_succ_ckpt_ts);
-            if (advanced)
-            {
-                RecordCheckpointAdvance(node_group, checkpoint_term);
-            }
-
-            if (!is_standby_node)
-            {
-                assert(standby_node_term < 0 && leader_term >= 0);
-                NotifyLogOfCkptTs(node_group, leader_term, last_succ_ckpt_ts);
-
-                BrocastPrimaryCkptTs(node_group,
-                                     leader_term,
-                                     last_succ_ckpt_ts,
-                                     status->HasDataStoreWrite());
-            }
+            assert(is_standby_node ||
+                   (standby_node_term < 0 && leader_term >= 0));
+            FinishCheckpoint(node_group,
+                             checkpoint_term,
+                             last_succ_ckpt_ts,
+                             !is_standby_node,
+                             status->HasDataStoreWrite(),
+                             true);
         }
 
         std::optional<DataSyncStatus::CheckpointResult> checkpoint_result;
@@ -729,27 +746,14 @@ void Checkpointer::Ckpt(bool is_last_ckpt)
                         status->truncate_log_ts_ > last_ckpt_ts)
                     {
                         assert(status->truncate_log_ts_ >= ckpt_ts);
-                        bool advanced =
-                            Sharder::Instance().UpdateNodeGroupCkptTs(
-                                node_group, status->truncate_log_ts_);
-                        if (advanced)
-                        {
-                            RecordCheckpointAdvance(node_group,
-                                                    checkpoint_term);
-                        }
-
-                        if (!is_standby_node)
-                        {
-                            assert(standby_node_term < 0 && leader_term >= 0);
-                            NotifyLogOfCkptTs(node_group,
-                                              leader_term,
-                                              status->truncate_log_ts_);
-
-                            BrocastPrimaryCkptTs(node_group,
-                                                 leader_term,
-                                                 status->truncate_log_ts_,
-                                                 status->HasDataStoreWrite());
-                        }
+                        assert(is_standby_node ||
+                               (standby_node_term < 0 && leader_term >= 0));
+                        FinishCheckpoint(node_group,
+                                         checkpoint_term,
+                                         status->truncate_log_ts_,
+                                         !is_standby_node,
+                                         status->HasDataStoreWrite(),
+                                         true);
                     }
                 }
             }
@@ -766,6 +770,49 @@ void Checkpointer::Ckpt(bool is_last_ckpt)
                                     checkpoint_result->failure_reason_);
         }
     }
+
+    // The backups are to have the last checkpoint too, if they can get it soon.
+    constexpr std::chrono::seconds kLastPushTimeout{10};
+    if (is_last_ckpt && !backup_pusher_->WaitUntilDeclared(kLastPushTimeout))
+    {
+        LOG(WARNING) << "The last checkpoint is not on every backup node, so "
+                     << "the log keeps the writes that led to it";
+    }
+}
+
+void Checkpointer::FinishCheckpoint(NodeGroupId node_group_id,
+                                    int64_t term,
+                                    uint64_t ckpt_ts,
+                                    bool is_primary,
+                                    bool has_data_store_write,
+                                    bool record_advance)
+{
+    // Entries become evictable now: this node's data store has them.
+    if (Sharder::Instance().UpdateNodeGroupCkptTs(node_group_id, ckpt_ts) &&
+        record_advance)
+    {
+        RecordCheckpointAdvance(node_group_id, term);
+    }
+    if (!is_primary)
+    {
+        // A standby with a data store of its own: the log is the primary's.
+        return;
+    }
+    if (store_hd_ != nullptr && store_hd_->PushesToBackups())
+    {
+        backup_pusher_->OnFlushed({node_group_id, term, ckpt_ts});
+        return;
+    }
+    DeclareCheckpoint(node_group_id, term, ckpt_ts, has_data_store_write);
+}
+
+void Checkpointer::DeclareCheckpoint(NodeGroupId node_group_id,
+                                     int64_t term,
+                                     uint64_t ckpt_ts,
+                                     bool has_data_store_write)
+{
+    NotifyLogOfCkptTs(node_group_id, term, ckpt_ts);
+    BrocastPrimaryCkptTs(node_group_id, term, ckpt_ts, has_data_store_write);
 }
 
 void Checkpointer::Run()
@@ -897,16 +944,28 @@ void Checkpointer::Join()
     {
         thd_.join();
     }
+    // After the last checkpoint. The requests that wait for the backups end
+    // now, and later ones at once.
+    backup_pusher_->Shutdown();
+    if (store_hd_ != nullptr)
+    {
+        store_hd_->SetFinishOnBackups(nullptr);
+    }
 }
 
 void Checkpointer::NotifyLogOfCkptTs(uint32_t node_group,
                                      int64_t term,
                                      uint64_t ckpt_ts)
 {
+    bool recorded = true;
     if (!txservice_skip_wal)
     {
         assert(log_agent_ != nullptr);
-        log_agent_->UpdateCheckpointTs(node_group, term, ckpt_ts);
+        recorded = log_agent_->UpdateCheckpointTs(node_group, term, ckpt_ts);
+    }
+    if (recorded)
+    {
+        Sharder::Instance().UpdateNodeGroupLogCkptTs(node_group, ckpt_ts);
     }
 }
 

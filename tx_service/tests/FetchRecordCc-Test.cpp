@@ -731,12 +731,18 @@ TEST_CASE("FetchRecordCc term-change completion releases its active owner",
     REQUIRE(emplaced);
     auto *cce = static_cast<TestCcEntry *>(it->second);
     REQUIRE(cce != nullptr);
+    cce->GetOrCreateKeyLock(&fixture.shard, &cc_map, it.GetPage());
+    KeyGapLockAndExtraData *lock = cce->GetKeyGapLockAndExtraData();
+    // One pin of the load, one of the waiting request.
+    lock->AddPin();
+    lock->AddPin();
 
     FetchRecordCc *fetch = fixture.shard.fetch_record_cc_pool_.NextRequest();
     fetch->ccs_ = &fixture.shard;
     fetch->cc_ng_id_ = 0;
     fetch->cc_ng_term_ = CurrentTerm() + 1;
     fetch->cce_ = cce;
+    fetch->lock_ = lock;
 
     AbortTrackingRequester requester;
     requester.Use();
@@ -751,6 +757,98 @@ TEST_CASE("FetchRecordCc term-change completion releases its active owner",
     REQUIRE_FALSE(requester.InUse());
     REQUIRE_FALSE(fixture.shard.fetch_record_reqs_.contains(cce));
     REQUIRE_FALSE(fetch->InUse());
+    // Nothing holds the entry any more.
+    REQUIRE(cce->GetKeyGapLockAndExtraData() == nullptr);
+}
+
+TEST_CASE("A record load that was given up leaves the entries alone",
+          "[fetch-record][pool]")
+{
+    const bool keep_entries = GENERATE(false, true);
+    CAPTURE(keep_entries);
+    FetchRecordFixture fixture;
+    const TableName table{std::string_view("fetch_record_given_up"),
+                          TableType::Primary,
+                          TableEngine::EloqSql};
+    TestCcMap cc_map(&fixture.shard, 0, table, 1, nullptr, true);
+
+    TestKey key = std::make_tuple(std::string("key"), 1);
+    bool emplaced = false;
+    auto it = cc_map.FindEmplace(key, &emplaced, false, false);
+    auto *cce = static_cast<TestCcEntry *>(it->second);
+    REQUIRE(cce != nullptr);
+    cce->GetOrCreateKeyLock(&fixture.shard, &cc_map, it.GetPage());
+    KeyGapLockAndExtraData *lock = cce->GetKeyGapLockAndExtraData();
+
+    // Starts a load of the entry with one waiting request, as at the current
+    // term.
+    const auto start_load = [&](AbortTrackingRequester &requester)
+    {
+        lock->AddPin();
+        lock->AddPin();
+        FetchRecordCc *fetch =
+            fixture.shard.fetch_record_cc_pool_.NextRequest();
+        fetch->ccs_ = &fixture.shard;
+        fetch->cc_ng_id_ = 0;
+        fetch->cc_ng_term_ = CurrentTerm();
+        fetch->cce_ = cce;
+        fetch->lock_ = lock;
+        fetch->rec_ts_ = 2;
+        fetch->rec_status_ = RecordStatus::Deleted;
+        fetch->error_code_ = 0;
+        fetch->only_fetch_archives_ = false;
+        requester.Use();
+        fetch->AddRequester(&requester);
+        REQUIRE(fixture.shard.fetch_record_reqs_
+                    .try_emplace(cce,
+                                 FetchRecordCc::uptr(
+                                     fetch, FetchRecordCc::Deleter{true}))
+                    .second);
+        return fetch;
+    };
+    AbortTrackingRequester old_requester;
+    FetchRecordCc *old_load = start_load(old_requester);
+
+    // Loads of other node groups go on.
+    fixture.shard.GiveUpRecordLoads(1, keep_entries);
+    REQUIRE(fixture.shard.IsRecordLoadActive(old_load));
+
+    fixture.shard.GiveUpRecordLoads(0, keep_entries);
+    REQUIRE_FALSE(fixture.shard.IsRecordLoadActive(old_load));
+    // The data store may still write to it.
+    REQUIRE(old_load->InUse());
+    if (keep_entries)
+    {
+        REQUIRE(old_requester.abort_error_ == CcErrorCode::NG_TERM_CHANGED);
+        REQUIRE(cce->GetKeyGapLockAndExtraData() == nullptr);
+        cce->GetOrCreateKeyLock(&fixture.shard, &cc_map, it.GetPage());
+        lock = cce->GetKeyGapLockAndExtraData();
+    }
+    else
+    {
+        // Clearing the entries drops their pins; the test keeps this one, as
+        // if a new entry had come to its address.
+        REQUIRE(old_requester.abort_error_ == CcErrorCode::NO_ERROR);
+        lock->ReleasePin();
+        lock->ReleasePin();
+    }
+
+    // A new load of the entry does not join the old one, whose answer changes
+    // nothing.
+    AbortTrackingRequester new_requester;
+    FetchRecordCc *new_load = start_load(new_requester);
+    fixture.shard.Enqueue(old_load);
+    REQUIRE(fixture.shard.ProcessRequests() == 1);
+    REQUIRE_FALSE(old_load->InUse());
+    REQUIRE(old_requester.abort_error_ == CcErrorCode::NG_TERM_CHANGED);
+    REQUIRE(cce->PayloadStatus() == RecordStatus::Unknown);
+    REQUIRE(new_requester.abort_error_ == CcErrorCode::NO_ERROR);
+    REQUIRE(fixture.shard.IsRecordLoadActive(new_load));
+
+    fixture.shard.GiveUpRecordLoads(0, /*keep_entries=*/true);
+    fixture.shard.Enqueue(new_load);
+    REQUIRE(fixture.shard.ProcessRequests() == 1);
+    REQUIRE(fixture.shard.given_up_record_loads_.empty());
 }
 
 TEST_CASE("FetchRecordCc abandoned before enqueue is freed explicitly",

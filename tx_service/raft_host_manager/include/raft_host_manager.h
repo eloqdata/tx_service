@@ -146,9 +146,18 @@ class RaftNode : public braft::StateMachine
 {
 public:
     RaftNode() = delete;
+    /**
+     * @param ng_id The node group.
+     * @param ng_config The node group's members.
+     * @param host_manager The host manager that owns this raft node.
+     * @param data_term The largest leader term in the node group's existing
+     * data; Start() keeps the raft group's terms above it. 0 if this node does
+     * not know of any.
+     */
     RaftNode(uint32_t ng_id,
              const std::vector<NodeConfig> &ng_config,
-             RaftHostManager &host_manager);
+             RaftHostManager &host_manager,
+             int64_t data_term = 0);
     ~RaftNode()
     {
         if (node_)
@@ -213,6 +222,18 @@ private:
     void on_configuration_committed(const braft::Configuration &conf) override
     {
     }
+
+    /**
+     * @brief Raises the raft node's stored term to data_term_, so that the
+     * next leader is elected in a larger one. Called before the raft node
+     * starts. Never lowers the term.
+     *
+     * @param raft_meta_uri Where the raft node keeps its term and vote.
+     * @param group_id The raft group.
+     * @return Whether the stored term is at least data_term_.
+     */
+    bool RaiseStoredTerm(const std::string &raft_meta_uri,
+                         const std::string &group_id) const;
 
     void on_snapshot_save(braft::SnapshotWriter *writer,
                           braft::Closure *done) override;
@@ -303,6 +324,9 @@ private:
     std::vector<NodeConfig> ng_config_;
     RaftHostManager &host_manager_;
     braft::Node *volatile node_;
+    /** The largest leader term in the node group's data when this node
+     * started; 0 if unknown. */
+    const int64_t data_term_;
     // background thread to request leader transfer if not node group leader of
     // preferred node group.
     std::thread request_leader_transfer_thd_;
@@ -345,12 +369,26 @@ public:
 
     void ClearResources();
 
+    /**
+     * @brief Takes the tx node that started this process or was started with
+     * it, and joins the raft group of each node group it belongs to.
+     *
+     * @param node_id The tx node.
+     * @param node_conf Its address.
+     * @param cluster_config The members of every node group.
+     * @param config_version The version of @p cluster_config.
+     * @param txservice_pid The tx node's process.
+     * @param data_terms By node group: the largest leader term in its existing
+     * data. Its raft group's terms start above it.
+     * @return Whether the tx node is connected and its raft nodes run.
+     */
     bool ConnectToTxNode(
         uint32_t node_id,
         const NodeConfig &node_conf,
         std::unordered_map<uint32_t, std::vector<NodeConfig>> &&cluster_config,
         uint64_t config_version,
-        int32_t txservice_pid);
+        int32_t txservice_pid,
+        const std::unordered_map<uint32_t, int64_t> &data_terms);
     void InitLogAgent(std::vector<std::string> &ip_list,
                       std::vector<uint16_t> &port_list,
                       uint32_t log_group_replica_num);

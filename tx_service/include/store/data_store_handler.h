@@ -25,6 +25,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -39,6 +40,7 @@
 #include "error_messages.h"
 #include "range_slice.h"  // SplitRangeInfo
 #include "sharder.h"      // NodeConfig
+#include "store/backup_node.h"
 #include "store/data_store_scanner.h"
 #include "tx_key.h"
 #include "tx_record.h"
@@ -433,6 +435,224 @@ public:
         return true;
     }
 
+    /**
+     * @brief Whether this node can open the node group's last checkpoint
+     * without help from the primary that wrote it.
+     *
+     * True when checkpoints go to storage that outlives the primary and every
+     * node can read. False when a standby gets them from the primary: one that
+     * has not caught up yet then misses data and must not become the leader.
+     * That does not hold if PushesToBackups(): the log then keeps what a
+     * standby's data store misses.
+     * @return Whether the last checkpoint is readable on its own.
+     */
+    virtual bool OpensWithoutPrimary() const
+    {
+        return IsSharedStorage();
+    }
+
+    /**
+     * @brief Whether this node's data is on its own disks only, and it copies
+     * each checkpoint to the backup nodes (PushToBackup()).
+     * @return Whether it is.
+     */
+    virtual bool PushesToBackups() const
+    {
+        return false;
+    }
+
+    /**
+     * @brief Waits until the backup nodes have everything that the data store
+     * holds now, if the primary has to copy it to them (PushesToBackups()).
+     *
+     * For data that a range split or an index build has flushed: the log does
+     * not repeat it once the operation has ended. Takes until a backup node
+     * that is down is back.
+     * @return false if this node stopped leading first, so that they may lack
+     * it.
+     */
+    bool StoreOnBackups()
+    {
+        return !PushesToBackups() || PersistKV({});
+    }
+
+    /**
+     * @brief Copies to a backup node what was written to a node group's data
+     * before the call and the backup does not have. Blocks until the backup
+     * has the files; it uses them after InstallPushed().
+     * @param ng_id The node group, which this node leads.
+     * @param backup The backup.
+     * @param copy_name Not empty to send a copy of all data, for which the
+     * backup has called PrepareCopy() with this name. The first push must do
+     * so. Empty to send what changed since the last push that the backup
+     * installed.
+     * @param keep_going Asked several times a second; the push gives up when
+     * it returns false.
+     * @param[out] pushed For the backup's InstallPushed(); empty if it lacked
+     * nothing.
+     * @return Whether the backup has the files.
+     */
+    virtual bool PushToBackup(uint32_t ng_id,
+                              const BackupNode &backup,
+                              const std::string &copy_name,
+                              const std::function<bool()> &keep_going,
+                              std::string &pushed)
+    {
+        (void) ng_id;
+        (void) backup;
+        (void) copy_name;
+        (void) keep_going;
+        pushed.clear();
+        return false;
+    }
+
+    /**
+     * @brief Tells that a backup node has installed the last push to it, which
+     * the next one builds on.
+     * @param ng_id The node group.
+     * @param backup_node_id The backup.
+     */
+    virtual void OnBackupInstalled(uint32_t ng_id, uint32_t backup_node_id)
+    {
+        (void) ng_id;
+        (void) backup_node_id;
+    }
+
+    /**
+     * @brief Sets what happens to a request that must not be lost once it has
+     * ended, such as a write to the catalog or a dropped table, when this
+     * node's data store has carried it out: the function is given the node
+     * group and a second function, which ends the request and must be called
+     * once: with true when the backups have the change too, with false, which
+     * fails the request, if that is unknown.
+     * @param finish_on_backups The function; null to end requests at once.
+     */
+    virtual void SetFinishOnBackups(
+        std::function<void(uint32_t, std::function<void(bool)>)>
+            finish_on_backups)
+    {
+        (void) finish_on_backups;
+    }
+
+    /**
+     * @brief On a backup node, writes the files that the primary is copying to
+     * disk. Makes a following InstallPushed() short.
+     * @return Whether it did.
+     */
+    virtual bool SyncLocalFiles()
+    {
+        return true;
+    }
+
+    /**
+     * @brief On a backup node, makes room for a copy of all data, and deletes
+     * copies that were never installed. What the node has stays as it is.
+     * @param copy_name The copy's name, not like that of an earlier one; empty
+     * to only delete.
+     * @return Whether it did.
+     */
+    virtual bool PrepareCopy(const std::string &copy_name)
+    {
+        (void) copy_name;
+        return true;
+    }
+
+    /**
+     * @brief On a backup node, replaces a node group's data by what the
+     * primary pushed, durably. A copy of all data makes the node's data
+     * complete (ReadHasFullCopy()).
+     * @param ng_id The node group.
+     * @param pushed The result of the primary's PushToBackup().
+     * @return Whether it did.
+     */
+    virtual bool InstallPushed(uint32_t ng_id, const std::string &pushed)
+    {
+        (void) ng_id;
+        (void) pushed;
+        return false;
+    }
+
+    /**
+     * @brief Reads whether this node's own copy of a node group's data is
+     * complete: with the log it gives everything.
+     *
+     * Once complete, it stays so. The log keeps what a node that is away
+     * lacks, and pushes replace each part of the data in one step.
+     * @param ng_id The node group.
+     * @param[out] has_full_copy Whether it is; unset if there is no record.
+     * @return Whether the record could be read.
+     */
+    virtual bool ReadHasFullCopy(uint32_t ng_id,
+                                 std::optional<bool> &has_full_copy)
+    {
+        (void) ng_id;
+        has_full_copy.reset();
+        return true;
+    }
+
+    /**
+     * @brief Records whether this node's own copy of a node group's data is
+     * complete.
+     * @param ng_id The node group.
+     * @param has_full_copy Whether it is.
+     * @return Whether the record is on disk.
+     */
+    virtual bool WriteHasFullCopy(uint32_t ng_id, bool has_full_copy)
+    {
+        (void) ng_id;
+        (void) has_full_copy;
+        return true;
+    }
+
+    /**
+     * @brief Whether this node's own copy of a node group's data has anything
+     * in it.
+     * @param ng_id The node group.
+     * @return Whether it has; true if it cannot tell.
+     */
+    virtual bool HasStoredData(uint32_t ng_id)
+    {
+        (void) ng_id;
+        return true;
+    }
+
+    /**
+     * @brief Whether a key deleted by a flush during recovery stays readable
+     * as deleted, with the delete's commit timestamp, and an expired object
+     * stays readable too, until a checkpoint covers them
+     * (Sharder::NodeGroupExpiryClock).
+     *
+     * A node replaying its log flushes and evicts only if this holds.
+     * Otherwise an older write of the key, replayed after its delete was
+     * evicted, would bring the key back.
+     * @return Whether PutAll() keeps both and FetchRecord() returns them.
+     */
+    virtual bool KeepsRecoveryDeletes() const
+    {
+        return false;
+    }
+
+    /**
+     * @brief Finds the largest leader term that a node group's existing data
+     * was written in.
+     *
+     * The node group's terms must stay above it. Its raft group alone does not
+     * ensure that: a new cluster started over the data of an earlier one
+     * counts its terms from 1.
+     *
+     * @param ng_id The node group.
+     * @param[out] term The term; 0 when there is no data, or when the store
+     * keeps no terms.
+     * @return Whether the term could be read. If not, the node must not take
+     * part in the node group's elections.
+     */
+    virtual bool LargestDataTerm(uint32_t ng_id, int64_t &term)
+    {
+        (void) ng_id;
+        term = 0;
+        return true;
+    }
+
     virtual bool CreateSnapshotForStandby(
         uint32_t ng_id,
         std::vector<std::string> &snapshot_files,
@@ -486,6 +706,14 @@ public:
         return false;
     }
 
+    /**
+     * @brief On a standby, opens the data store, or reloads it if it is open,
+     * once the primary has flushed what the standby's cache lacks.
+     * @param ng_id The node group.
+     * @param ng_term The primary's term.
+     * @param snapshot_ts When the data store had it.
+     * @return Whether the data store is open on the newest data.
+     */
     virtual bool RequestSyncSnapshot(uint32_t ng_id,
                                      int64_t ng_term,
                                      uint64_t snapshot_ts)
@@ -497,12 +725,12 @@ public:
         return false;
     }
 
-    virtual void DeleteStandbySnapshot(uint32_t ng_id, uint64_t snapshot_ts)
-    {
-        (void) ng_id;
-        (void) snapshot_ts;
-    }
-
+    /**
+     * @brief Deletes the snapshots that pushes to backup nodes
+     * (PushToBackup()) have made of a node group's data and left behind.
+     * @param ng_id The node group, which this node leads.
+     * @param snapshot_ts Snapshots from this time on stay.
+     */
     virtual void DeleteStandbySnapshotsBefore(uint32_t ng_id,
                                               uint64_t snapshot_ts)
     {
@@ -514,13 +742,6 @@ public:
     {
         (void) ng_id;
         return 0;
-    }
-
-    virtual void SetStandbySnapshotPayload(uint32_t ng_id,
-                                           const std::string &snapshot_path)
-    {
-        (void) ng_id;
-        (void) snapshot_path;
     }
 
     virtual void OnStartFollowing(uint32_t ng_id,

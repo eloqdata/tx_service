@@ -36,6 +36,7 @@
 #include "checkpoint_metrics_state.h"
 #include "metrics.h"
 #include "sharder.h"
+#include "store/backup_pusher.h"
 #include "txlog.h"
 #include "util.h"
 
@@ -126,6 +127,59 @@ public:
 
     /** Records a successful local durable checkpoint-ts advance. */
     void RecordCheckpointAdvance(NodeGroupId node_group_id, int64_t term);
+
+    /**
+     * @brief Tells the log groups that a checkpoint of a node group has
+     * finished, so that they truncate the log before it.
+     *
+     * Once all have recorded it, or if the log is off, the data store may
+     * expire objects up to it (Sharder::NodeGroupExpiryClock).
+     * @param node_group The node group, which this node leads.
+     * @param term The leader term of the checkpoint.
+     * @param ckpt_ts The timestamp of the checkpoint.
+     */
+    void NotifyLogOfCkptTs(uint32_t node_group, int64_t term, uint64_t ckpt_ts);
+
+    /**
+     * @brief A checkpoint of a node group is in this node's data store.
+     *
+     * Its entries become evictable. On the primary the checkpoint is then
+     * declared (DeclareCheckpoint()): at once, or, if each node has a data
+     * store of its own, when the backups have it too (store::BackupPusher).
+     * @param node_group_id The node group.
+     * @param term The leader or standby term of the checkpoint.
+     * @param ckpt_ts The timestamp of the checkpoint.
+     * @param is_primary Whether this node leads the node group.
+     * @param has_data_store_write Whether the checkpoint wrote anything.
+     * @param record_advance Whether to count it in the checkpoint metrics.
+     */
+    void FinishCheckpoint(NodeGroupId node_group_id,
+                          int64_t term,
+                          uint64_t ckpt_ts,
+                          bool is_primary,
+                          bool has_data_store_write,
+                          bool record_advance);
+
+    /**
+     * @brief Tells the log and the backups that a checkpoint is done.
+     * @param node_group_id The node group, which this node leads.
+     * @param term The leader term of the checkpoint.
+     * @param ckpt_ts The timestamp of the checkpoint.
+     * @param has_data_store_write Whether the checkpoint wrote anything.
+     */
+    void DeclareCheckpoint(NodeGroupId node_group_id,
+                           int64_t term,
+                           uint64_t ckpt_ts,
+                           bool has_data_store_write);
+
+    /**
+     * @brief The object that copies this node's data store to the backups.
+     * @return The object; it does nothing with shared storage.
+     */
+    store::BackupPusher &GetBackupPusher()
+    {
+        return *backup_pusher_;
+    }
 
     /** Applies one terminal checkpoint outcome to per-NG failure state. */
     void ReportCheckpointOutcome(
@@ -226,6 +280,8 @@ private:
     std::atomic<uint64_t> concluded_ckpt_cycles_{0};
     TxService *tx_service_;
     TxLog *log_agent_;
+    /** See GetBackupPusher(). */
+    std::unique_ptr<store::BackupPusher> backup_pusher_;
 
     // Checkpoint callbacks and raft leadership callbacks run on different
     // threads. The term is revalidated while holding this mutex so a callback
@@ -247,8 +303,6 @@ private:
     // Node group id -> stall state. Only accessed from the checkpointer
     // thread.
     std::unordered_map<uint32_t, CkptStallState> ckpt_stall_states_;
-
-    void NotifyLogOfCkptTs(uint32_t node_group, int64_t term, uint64_t ckpt_ts);
 
     /**
      * @brief Tracks consecutive rounds in which @p node_group's checkpoint ts

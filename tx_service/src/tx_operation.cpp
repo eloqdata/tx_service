@@ -3131,6 +3131,7 @@ SplitFlushRangeOp::SplitFlushRangeOp(
       install_new_range_op_(txm),
       unlock_cluster_config_op_(txm),
       data_sync_op_(txm),
+      store_on_backups_op_(txm),
       commit_acquire_all_write_op_(txm),
       update_key_cache_op_(txm),
       commit_log_op_(txm),
@@ -3190,6 +3191,7 @@ SplitFlushRangeOp::SplitFlushRangeOp(
     TX_TRACE_ASSOCIATE(this, &prepare_log_op_, "prepare_log_op_");
     TX_TRACE_ASSOCIATE(this, &install_new_range_op_, "install_new_range_op_");
     TX_TRACE_ASSOCIATE(this, &data_sync_op_, "data_sync_op_");
+    TX_TRACE_ASSOCIATE(this, &store_on_backups_op_, "store_on_backups_op_");
     TX_TRACE_ASSOCIATE(
         this, &commit_acquire_all_write_op_, "commit_acquire_all_op_");
     TX_TRACE_ASSOCIATE(this, &commit_log_op_, "commit_log_op_");
@@ -3249,6 +3251,9 @@ void SplitFlushRangeOp::Reset(
 
     data_sync_op_.Reset();
     data_sync_op_.ResetHandlerTxm(txm);
+
+    store_on_backups_op_.Reset();
+    store_on_backups_op_.ResetHandlerTxm(txm);
 
     commit_acquire_all_write_op_.ResetHandlerTxm(txm);
 
@@ -3322,6 +3327,7 @@ void SplitFlushRangeOp::Reset(
     TX_TRACE_ASSOCIATE(this, &prepare_log_op_, "prepare_log_op_");
     TX_TRACE_ASSOCIATE(this, &install_new_range_op_, "install_new_range_op_");
     TX_TRACE_ASSOCIATE(this, &data_sync_op_, "data_syn_op_");
+    TX_TRACE_ASSOCIATE(this, &store_on_backups_op_, "store_on_backups_op_");
     TX_TRACE_ASSOCIATE(
         this, &commit_acquire_all_write_op_, "commit_acquire_all_op_");
     TX_TRACE_ASSOCIATE(this, &commit_log_op_, "commit_log_op_");
@@ -3609,41 +3615,22 @@ void SplitFlushRangeOp::Forward(TransactionExecution *txm)
         if (commit_log_op_.hd_result_.IsFinished())
         {
             // Delete stale data from old partition
-            ds_clean_old_range_op_.op_func_ =
+            ds_clean_old_range_op_.SetBlockingWork(
                 [partition_id = range_info_->partition_id_,
                  &start_key = new_range_info_.front().first,
-                 &table_name = table_name_,
-                 table_schema = table_schema_.get()](AsyncOp<Void> &async_op)
-            {
-                CcHandlerResult<Void> &hd_res = async_op.hd_result_;
-
-                TxWorkerPool *tx_worker_pool =
-                    Sharder::Instance().GetTxWorkerPool();
-                store::DataStoreHandler *const store_hd =
-                    Sharder::Instance().GetLocalCcShards()->store_hd_;
-#ifdef EXT_TX_PROC_ENABLED
-                hd_res.SetToBlock();
-#endif
-                tx_worker_pool->SubmitWork(
-                    [partition_id,
-                     &start_key,
-                     table_name,
-                     table_schema,
-                     &hd_res,
-                     store_hd](size_t)
-                    {
-                        bool succ = store_hd->DeleteOutOfRangeData(
-                            table_name, partition_id, &start_key, table_schema);
-                        if (succ)
-                        {
-                            hd_res.SetFinished();
-                        }
-                        else
-                        {
-                            hd_res.SetError(CcErrorCode::DATA_STORE_ERR);
-                        }
-                    });
-            };
+                 table_name = table_name_,
+                 table_schema = table_schema_.get()]()
+                {
+                    store::DataStoreHandler *const store_hd =
+                        Sharder::Instance().GetLocalCcShards()->store_hd_;
+                    return store_hd->DeleteOutOfRangeData(table_name,
+                                                          partition_id,
+                                                          &start_key,
+                                                          table_schema) &&
+                                   store_hd->StoreOnBackups()
+                               ? CcErrorCode::NO_ERROR
+                               : CcErrorCode::DATA_STORE_ERR;
+                });
             LOG(INFO) << "Split Flush transaction clean old range data in kv "
                          "store, range id "
                       << range_info_->PartitionId()
@@ -3712,6 +3699,35 @@ void SplitFlushRangeOp::Forward(TransactionExecution *txm)
             LOG(INFO) << "FaultInject term_SplitFlushOp_DataSyncOp_Continue";
             return;
         });
+
+        store_on_backups_op_.SetBlockingWork(
+            []()
+            {
+                return Sharder::Instance()
+                               .GetLocalCcShards()
+                               ->store_hd_->StoreOnBackups()
+                           ? CcErrorCode::NO_ERROR
+                           : CcErrorCode::DATA_STORE_ERR;
+            });
+        ForwardToSubOperation(txm, &store_on_backups_op_);
+    }
+    else if (op_ == &store_on_backups_op_)
+    {
+        if (store_on_backups_op_.hd_result_.IsError())
+        {
+            if (txm->CheckLeaderTerm())
+            {
+                LOG(ERROR) << "Split Flush transaction failed to store the "
+                              "flushed data on the backup nodes, tx number "
+                           << txm->TxNumber();
+                RetrySubOperation(txm, &store_on_backups_op_, false);
+            }
+            else
+            {
+                ForceToFinish(txm);
+            }
+            return;
+        }
 
         LOG(INFO) << "Split Flush transaction lock cluster config, range id "
                   << range_info_->PartitionId() << ", txn: " << txm->TxNumber();
@@ -3913,7 +3929,8 @@ void SplitFlushRangeOp::Forward(TransactionExecution *txm)
                           << range_info.size()
                           << " ranges into the data store, table: "
                           << table_name.StringView();
-                return store_hd->UpsertRanges(table_name, range_info, tx_ts)
+                return store_hd->UpsertRanges(table_name, range_info, tx_ts) &&
+                               store_hd->StoreOnBackups()
                            ? CcErrorCode::NO_ERROR
                            : CcErrorCode::DATA_STORE_ERR;
             });

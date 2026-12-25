@@ -33,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <shared_mutex>
 #include <string>
@@ -52,6 +53,7 @@ namespace EloqDS
 {
 
 class SyncFileCacheLocalRequest;
+class EloqStoreDataStoreFactory;
 
 #if defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB_CLOUD_S3)
 // Must not include "s3_file_downloader.h" in this file, for there is a enum
@@ -275,6 +277,8 @@ public:
      * @param ts Timestamps
      * @param op_types Operation types
      * @param need_flush Need flush
+     * @param expiry_clock The latest expiration time, in milliseconds, of the
+     * records the store may drop (WriteRecordsRequest::ExpiryClock)
      * @param result Result (output)
      * @param done Callback function
      */
@@ -287,6 +291,7 @@ public:
                            const std::vector<uint64_t> &ttl,
                            const std::vector<WriteOpType> &op_types,
                            bool skip_wal,
+                           uint64_t expiry_clock,
                            remote::CommonResult &result,
                            ::google::protobuf::Closure *done,
                            const uint16_t key_parts_count,
@@ -691,19 +696,156 @@ public:
         return data_store_factory_->IsCloudMode();
     }
 
+    /**
+     * @brief The newest term a data shard was opened or reloaded at here.
+     * @param shard_id The data shard.
+     * @return The term; 0 before the first open.
+     */
+    int64_t LatestTerm(uint32_t shard_id) const
+    {
+        return data_shards_.at(shard_id).latest_term_.load(
+            std::memory_order_acquire);
+    }
+
+    /**
+     * @brief Finds the largest term that a data shard's existing data was
+     * written in; see DataStoreFactory::LargestTerm().
+     * @param shard_id The data shard.
+     * @param[out] term The term; 0 when there is none.
+     * @return Whether the term could be read.
+     */
+    bool LargestDataTerm(uint32_t shard_id, int64_t &term)
+    {
+        return data_store_factory_->LargestTerm(shard_id, term);
+    }
+
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
     static constexpr const char *kStandbySnapshotTagPrefix = "snapshot_";
 #endif
 
     void SetEnableLocalStandbyForEloqStore(bool enable);
-    void ClearStandbySnapshotPayloadForEloqStore(uint32_t shard_id);
+
+    /**
+     * @brief Whether this node's data is on its own disks only, so that a
+     * backup node needs a copy, which this node pushes.
+     * @return Whether it is.
+     */
+    bool PushesToBackups() const;
+
+    /**
+     * @brief Sends a backup node what was written to a data shard and the
+     * backup does not have (EloqStoreDataStore::PushToBackup).
+     * @param shard_id The data shard.
+     * @param backup_id The backup's node id.
+     * @param addr "user@host", reached over ssh, or "local" for this host.
+     * @param store_paths The backup's list of store paths, with weights.
+     * @param copy_name Not empty to send all partitions, as the first push
+     * must: the name that the backup's PrepareCopy() got.
+     * @param keep_going Asked several times a second; the push gives up when
+     * it returns false.
+     * @param[out] pushed For the backup's InstallPushed(); empty if it lacked
+     * nothing.
+     * @return Whether the backup has the files.
+     */
+    bool PushToBackup(uint32_t shard_id,
+                      uint32_t backup_id,
+                      const std::string &addr,
+                      const std::string &store_paths,
+                      const std::string &copy_name,
+                      const std::function<bool()> &keep_going,
+                      std::string &pushed);
+
+    /**
+     * @brief Tells that a backup node has installed the last push to it.
+     * @param shard_id The data shard.
+     * @param backup_id The backup's node id.
+     */
+    void OnBackupInstalled(uint32_t shard_id, uint32_t backup_id);
+
+    /**
+     * @brief Sets how a request ends that must not be lost once it has ended
+     * (DataStoreHandler::SetFinishOnBackups()).
+     * @param finish_on_backups Given the data shard and a function that ends
+     * the request; null to end requests at once.
+     */
+    void SetFinishOnBackups(
+        std::function<void(uint32_t, std::function<void(bool)>)>
+            finish_on_backups);
+
+    /**
+     * @brief Ends a request that must not be lost once it has ended, after the
+     * backup nodes have what it wrote.
+     * @param shard_id The data shard.
+     * @param finish Ends the request. Called once, maybe on another thread;
+     * with false if it is unknown whether all backup nodes have it.
+     */
+    void FinishOnBackups(uint32_t shard_id, std::function<void(bool)> finish);
+
+    /**
+     * @brief Writes all files of the data store to disk. Makes a following
+     * InstallPushed() short.
+     * @return Whether it did.
+     */
+    bool SyncLocalFiles();
+
+    /**
+     * @brief On a backup node, makes room for a copy of all partitions, and
+     * deletes copies that were never installed. The data shard's content stays.
+     * @param copy_name The copy's name; empty to only delete.
+     * @return Whether it did.
+     */
+    bool PrepareCopy(const std::string &copy_name);
+
+    /**
+     * @brief On a backup node, makes the files that the primary pushed the
+     * data shard's content, durably. An open store reads them after
+     * ReopenInstalled(); a copy of all partitions closes it.
+     * @param shard_id The data shard.
+     * @param pushed The result of the primary's PushToBackup().
+     * @return Whether it did. If not, each partition has its old content or
+     * the new one.
+     */
+    bool InstallPushed(uint32_t shard_id, const std::string &pushed);
+
+    /**
+     * @brief On a backup node, makes the open store read the installed files.
+     * @param shard_id The data shard.
+     * @param term The primary's term.
+     * @return Whether the store reads the newest ones; false also if it is not
+     * open at this term.
+     */
+    bool ReopenInstalled(uint32_t shard_id, int64_t term);
+
+    /**
+     * @brief Reads whether this node's files of a data shard are complete
+     * (DataStoreHandler::ReadHasFullCopy()).
+     * @param shard_id The data shard.
+     * @param[out] has_full_copy Whether they are; unset if there is no record.
+     * @return Whether the record could be read.
+     */
+    bool ReadHasFullCopy(uint32_t shard_id, std::optional<bool> &has_full_copy);
+
+    /**
+     * @brief Records whether this node's files of a data shard are complete.
+     * @param shard_id The data shard.
+     * @param has_full_copy Whether they are.
+     * @return Whether the record is on disk.
+     */
+    bool WriteHasFullCopy(uint32_t shard_id, bool has_full_copy);
+
+    /**
+     * @brief Whether this node's disks hold any partition of a data shard.
+     * @param shard_id The data shard.
+     * @return Whether they do; true if they cannot be read.
+     */
+    bool HasLocalData(uint32_t shard_id) const;
 
     void CloseDataStore(uint32_t shard_id);
 
     /**
-     * @brief Opens a data shard read-write for the node group bound to it:
-     * the co-located mode's entry point, where data shard g opens on node
-     * group g's leader.
+     * @brief Opens a data shard for the node group bound to it: the co-located
+     * mode's entry point, where data shard g opens on node group g's leader,
+     * and read-only on its standbys.
      *
      * Called in-process by the data store client (DataStoreServiceClient::
      * OnLeaderStart, and RequestSyncSnapshot on a standby). Does nothing if
@@ -712,29 +854,33 @@ public:
      * @param shard_id The data shard, equal to the node group's id.
      * @param bucket_ids The node group's buckets, which the shard's store
      * limits its sweeps of shared storage to (DataStore::SetPartitionBuckets).
-     * @param term The node group's leader term; 0 on a single node.
+     * @param term The node group's leader term. Ignored on a single node,
+     * which has no elections: the shard opens at the largest term of its data.
+     * @param for_standby Whether this node is a standby. It opens the shard
+     * read-only then, so that the leader stays the only one that writes to
+     * shared storage. To open it as the leader, close it first.
      */
     void OpenDataStore(uint32_t shard_id,
                        std::unordered_set<uint16_t> &&bucket_ids,
-                       int64_t term = 0);
+                       int64_t term = 0,
+                       bool for_standby = false);
     // When the standby node receives the snapshot from the primary node (local
     // mode) or primary node flush data to cloud (cloud mode), it will call this
     // function to reload the snapshot or sync from cloud.
     void OnSnapshotReceived(uint32_t shard_id,
                             int64_t term,
                             std::unordered_set<uint16_t> &&bucket_ids);
-    void SetStandbySnapshotPayload(uint32_t shard_id,
-                                   const std::string &snapshot_path);
-    // When primary flush data to cloud, the standby node will call this
-    // function to sync the data from cloud.
-    bool ReloadData(uint32_t shard_id,
-                    int64_t ng_term,
-                    uint64_t snapshot_ts,
-                    bool from_snapshot);
-    bool CreateSnapshotForStandby(uint32_t shard_id,
-                                  uint32_t ng_id,
-                                  uint64_t snapshot_ts);
-    bool DeleteStandbySnapshot(uint32_t shard_id, uint64_t snapshot_ts);
+    /**
+     * @brief On a standby, loads the newest data that the primary has written
+     * to shared storage.
+     * @param shard_id The data shard, open at the primary's term.
+     * @param ng_term The primary's term.
+     * @param snapshot_ts A time whose data the primary has written. The newest
+     * data is loaded, whatever this is.
+     * @return Whether the data was loaded.
+     */
+    bool ReloadData(uint32_t shard_id, int64_t ng_term, uint64_t snapshot_ts);
+    /** See DataStoreHandler::DeleteStandbySnapshotsBefore(). */
     void DeleteStandbySnapshotsBefore(uint32_t shard_id, uint64_t snapshot_ts);
     uint64_t CurrentStandbySnapshotTs(uint32_t shard_id);
     uint64_t LatestDeleteArchiveTs(uint32_t shard_id);
@@ -747,6 +893,14 @@ public:
 
 private:
     struct DataShard;
+
+#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
+    /**
+     * @brief The factory, which holds the store's configuration.
+     * @return The factory.
+     */
+    EloqStoreDataStoreFactory *EloqStoreFactory() const;
+#endif
 
     struct alignas(64) ReadSubmitSlot
     {
@@ -801,6 +955,10 @@ private:
      * the store (DataStore::SetPartitionBuckets) before every start, so that
      * a reopen picks up the current set; nullptr leaves the store's set as
      * it is.
+     * @param for_standby Whether another node owns the shard's data and this
+     * one only reads it (DataStore::StartDB). Such a shard is never switched
+     * to ReadWrite. A migration target, which is opened ReadOnly and switched
+     * later, is not one.
      * @return true if the shard is open in open_mode.
      */
     bool ConnectAndStartDataStore(
@@ -808,7 +966,8 @@ private:
         DSShardStatus open_mode,
         bool create_db_if_missing = false,
         int64_t term = 0,
-        const std::unordered_set<uint16_t> *partition_buckets = nullptr);
+        const std::unordered_set<uint16_t> *partition_buckets = nullptr,
+        bool for_standby = false);
 
     /**
      * @brief Puts a request that found its shard Starting on the shard's
@@ -952,6 +1111,10 @@ private:
     std::atomic<uint32_t> next_read_submit_slot_idx_{0};
 
     std::unique_ptr<DataStoreFactory> data_store_factory_;
+
+    std::mutex finish_on_backups_mux_;  ///< Guards finish_on_backups_.
+    /** See SetFinishOnBackups(). */
+    std::function<void(uint32_t, std::function<void(bool)>)> finish_on_backups_;
 
     // Now, only for update client's config
     std::function<void(DataStoreServiceClusterManager &)>

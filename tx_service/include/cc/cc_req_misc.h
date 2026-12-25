@@ -684,11 +684,19 @@ public:
      * released, every waiting request is rejected, and the fetch is removed
      * from the shard's active fetches, which returns it to its pool or
      * destroys it. If the node group's term changed while the fetch was
-     * parked, the entry is not touched and the waiting requests get
-     * NG_TERM_CHANGED instead. Runs on the owning shard.
+     * parked, the waiting requests get NG_TERM_CHANGED instead
+     * (EndAfterTermChange()). Runs on the owning shard.
      * @param err_code The reason, OUT_OF_MEMORY from the shard cleaner.
      */
     void AbortCcRequest(CcErrorCode err_code) override;
+
+    /**
+     * @brief Lets go of the entry this active fetch loads: releases the
+     * fetch's pin on it and rejects the waiting requests with
+     * NG_TERM_CHANGED. The fetch goes on without the entry.
+     * @param ccs The owning shard.
+     */
+    void ReleaseEntry(CcShard &ccs);
 
     // table_name is a string view, cannot access it outside TxProcessor.
     TableName table_name_{
@@ -758,6 +766,15 @@ private:
      * @param err_code The error the waiting requests are rejected with.
      */
     void AbortRequesters(CcShard &ccs, CcErrorCode err_code);
+
+    /**
+     * @brief Ends a fetch that was given up (CcShard::GiveUpRecordLoads()) or
+     * whose node group's term has changed: rejects the waiting requests with
+     * NG_TERM_CHANGED and removes the fetch from the shard, which recycles or
+     * destroys it. Touches the entry only if the fetch was not given up.
+     * @param ccs The owning shard.
+     */
+    void EndAfterTermChange(CcShard &ccs);
 };
 
 struct FetchBucketDataCc;

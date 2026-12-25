@@ -21,6 +21,8 @@
  */
 #include "standby.h"
 
+#include <algorithm>
+#include <cassert>
 #include <memory>
 
 #include "cc_request.h"
@@ -70,6 +72,115 @@ private:
 };
 }  // namespace
 
+void StandbySequenceGroup::Subscribe(uint64_t initial_seq_id)
+{
+    Unsubscribe();
+    initial_sequnce_id_ = initial_seq_id;
+    next_expecting_standby_sequence_id_ = initial_seq_id;
+    last_consistent_standby_sequence_id_ = initial_seq_id - 1;
+    missing_standby_seqeunce_ids_.clear();
+    pending_standby_consistent_ts_ = {};
+    last_standby_consistent_ts_ = 0;
+    overdue_since_us_ = 0;
+    subscribed_ = true;
+}
+
+void StandbySequenceGroup::Unsubscribe()
+{
+    if (finished_stanbdy_req_count_ > 0)
+    {
+        Sharder::Instance().DecrInflightStandbyReqCount(
+            finished_stanbdy_req_count_);
+        finished_stanbdy_req_count_ = 0;
+    }
+    subscribed_ = false;
+}
+
+void StandbySequenceGroup::OnReceived(uint64_t seq_id, uint64_t now_us)
+{
+    assert(seq_id >= initial_sequnce_id_);
+    if (seq_id >= next_expecting_standby_sequence_id_)
+    {
+        if (seq_id > next_expecting_standby_sequence_id_)
+        {
+            missing_standby_seqeunce_ids_.try_emplace(
+                next_expecting_standby_sequence_id_, seq_id - 1);
+        }
+        next_expecting_standby_sequence_id_ = seq_id + 1;
+    }
+    else
+    {
+        // The last range that starts at or before the number.
+        auto it = missing_standby_seqeunce_ids_.upper_bound(seq_id);
+        if (it == missing_standby_seqeunce_ids_.begin() ||
+            (--it)->second < seq_id)
+        {
+            // Received before.
+            return;
+        }
+        const uint64_t first = it->first;
+        const uint64_t last = it->second;
+        missing_standby_seqeunce_ids_.erase(it);
+        if (first < seq_id)
+        {
+            missing_standby_seqeunce_ids_.try_emplace(first, seq_id - 1);
+        }
+        if (seq_id < last)
+        {
+            missing_standby_seqeunce_ids_.try_emplace(seq_id + 1, last);
+        }
+    }
+    Advance(now_us);
+}
+
+void StandbySequenceGroup::OnConsistentTs(uint64_t seq_id,
+                                          uint64_t consistent_ts,
+                                          uint64_t now_us)
+{
+    pending_standby_consistent_ts_.emplace(seq_id, consistent_ts);
+    Advance(now_us);
+}
+
+void StandbySequenceGroup::Advance(uint64_t now_us)
+{
+    const uint64_t received_up_to =
+        missing_standby_seqeunce_ids_.empty()
+            ? next_expecting_standby_sequence_id_ - 1
+            : missing_standby_seqeunce_ids_.begin()->first - 1;
+    const bool advanced = received_up_to > last_consistent_standby_sequence_id_;
+    last_consistent_standby_sequence_id_ = received_up_to;
+
+    while (!pending_standby_consistent_ts_.empty() &&
+           pending_standby_consistent_ts_.front().first <= received_up_to)
+    {
+        last_standby_consistent_ts_ =
+            std::max(last_standby_consistent_ts_,
+                     pending_standby_consistent_ts_.front().second);
+        pending_standby_consistent_ts_.pop();
+    }
+
+    if (missing_standby_seqeunce_ids_.empty() &&
+        pending_standby_consistent_ts_.empty())
+    {
+        overdue_since_us_ = 0;
+    }
+    else if (advanced || overdue_since_us_ == 0)
+    {
+        overdue_since_us_ = now_us;
+    }
+}
+
+bool StandbySequenceGroup::ReportLostMessage(uint64_t now_us)
+{
+    if (overdue_since_us_ == 0 ||
+        now_us <= overdue_since_us_ + kLostMessageTimeoutUs)
+    {
+        return false;
+    }
+    overdue_since_us_ = now_us;
+    return true;
+}
+
 void StandbyForwardEntry::AddTxCommand(ApplyCc &cc_req)
 {
     auto &req = Request();
@@ -81,9 +192,7 @@ void StandbyForwardEntry::AddTxCommand(ApplyCc &cc_req)
     // local and remote ApplyCc.
     TxCommand *cmd = cc_req.GetCommand();
     assert(cmd != nullptr);
-    std::string cmd_str;
-    cmd->Serialize(cmd_str);
-    req.add_cmd_list(std::move(cmd_str));
+    cmd->Serialize(*req.add_cmd_list());
 
     if (cmd->IsOverwrite())
     {
@@ -97,13 +206,11 @@ void StandbyForwardEntry::AddOverWriteCommand(TxCommand *cmd)
     auto &req = Request();
     req.set_has_overwrite(true);
     // Clear() keeps the replaced strings and their capacities inside protobuf.
-    // They are no longer needed, and ByteSizeLong() would not account for them
-    // if this entry later waits in the standby history buffer.
+    // They are no longer needed, and the entry may live as long as its
+    // transaction.
     google::protobuf::RepeatedPtrField<std::string>{}.Swap(
         req.mutable_cmd_list());
-    std::string cmd_str;
-    cmd->Serialize(cmd_str);
-    req.add_cmd_list(std::move(cmd_str));
+    cmd->Serialize(*req.add_cmd_list());
 }
 
 void BrocastPrimaryCkptTs(NodeGroupId node_group_id,
@@ -134,6 +241,8 @@ void BrocastPrimaryCkptTs(NodeGroupId node_group_id,
         update_standby_ckpt_ts_req.set_primary_succ_ckpt_ts(primary_ckpt_ts);
         update_standby_ckpt_ts_req.set_has_data_store_write(
             has_data_store_write);
+        update_standby_ckpt_ts_req.set_log_ckpt_ts(
+            Sharder::Instance().GetNodeGroupLogCkptTs(node_group_id));
 
         for (uint32_t node_id : subscribe_node_ids)
         {

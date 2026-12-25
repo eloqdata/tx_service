@@ -25,6 +25,7 @@
 #include <bthread/mutex.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <filesystem>
@@ -95,6 +96,35 @@ inline void BuildValue(const WriteRecordsRequest &write_req,
     }
 }
 
+bool EloqStoreDataStoreFactory::LargestTerm(uint32_t shard_id, int64_t &term)
+{
+    term = 0;
+    uint64_t largest_term = 0;
+    ::eloqstore::KvError err = ::eloqstore::KvError::NoError;
+    if (IsCloudMode())
+    {
+        if (!EnsureStoreStarted())
+        {
+            return false;
+        }
+        err = store_->FindLargestTerm(shard_id, largest_term);
+    }
+    else
+    {
+        err = ::eloqstore::EloqStore::FindLargestLocalTerm(
+            eloq_store_configs_.eloqstore_configs_.store_path, largest_term);
+    }
+    if (err != ::eloqstore::KvError::NoError)
+    {
+        LOG(ERROR) << "Failed to read the largest term of the data of shard "
+                   << shard_id
+                   << ", error code: " << static_cast<uint32_t>(err);
+        return false;
+    }
+    term = static_cast<int64_t>(largest_term);
+    return true;
+}
+
 bool EloqStoreDataStoreFactory::EnsureStoreStarted()
 {
     std::lock_guard<std::mutex> lk(store_mux_);
@@ -107,6 +137,23 @@ bool EloqStoreDataStoreFactory::EnsureStoreStarted()
     opts.partition_filter = [this](::eloqstore::DsShardId ds_shard_id,
                                    const ::eloqstore::TableIdent &table_ident)
     { return OwnsPartition(ds_shard_id, table_ident); };
+    if (!IsCloudMode() && !opts.enable_local_standby)
+    {
+        uint64_t local_term = 0;
+        ::eloqstore::KvError err = ::eloqstore::EloqStore::FindLargestLocalTerm(
+            opts.store_path, local_term);
+        if (err != ::eloqstore::KvError::NoError)
+        {
+            LOG(ERROR) << "EloqStore start failed: cannot list the local files";
+            return false;
+        }
+        if (local_term > 0)
+        {
+            LOG(INFO) << "The local files were written in terms up to "
+                      << local_term << ", so EloqStore starts with terms";
+            opts.enable_local_standby = true;
+        }
+    }
     DLOG(INFO) << "Create EloqStore storage with workers: " << opts.num_threads
                << ", store path: " << opts.store_path.front()
                << ", open files limit: " << opts.fd_limit
@@ -314,7 +361,7 @@ void EloqStoreDataStore::BatchWriteRecords(WriteRecordsRequest *write_req)
     // Write to eloqstore async
     EloqStoreOperationData<::eloqstore::BatchWriteRequest> *write_op =
         eloq_store_batch_write_op_pool_.NextObject();
-    write_op->Reset(write_req);
+    write_op->Reset(write_req, this);
 
     PoolableGuard op_guard(write_op);
 
@@ -356,6 +403,7 @@ void EloqStoreDataStore::BatchWriteRecords(WriteRecordsRequest *write_req)
     }
 
     kv_write_req.SetArgs(eloq_store_table_id, std::move(entries));
+    kv_write_req.expiry_clock_ = write_req->ExpiryClock();
     kv_write_req.SetDsShard(shard_id_);
 
     uint64_t user_data = reinterpret_cast<uint64_t>(write_op);
@@ -388,6 +436,8 @@ void EloqStoreDataStore::OnBatchWrite(::eloqstore::KvRequest *req)
 
     WriteRecordsRequest *ds_write_req =
         static_cast<WriteRecordsRequest *>(write_op->DataStoreRequest());
+    // Before the caller learns that its write has ended.
+    write_op->Store()->changes_.Add(req->TableId());
 
     remote::CommonResult result;
     if (write_req->Error() != ::eloqstore::KvError::NoError)
@@ -406,15 +456,44 @@ void EloqStoreDataStore::OnBatchWrite(::eloqstore::KvRequest *req)
 
     result.set_error_code(::EloqDS::remote::DataStoreError::NO_ERROR);
     write_req->Clear();
-    ds_write_req->SetFinish(result);
+    if (ds_write_req->SkipWal())
+    {
+        // Part of a checkpoint, which ends after the backups have it.
+        ds_write_req->SetFinish(result);
+        return;
+    }
+    op_guard.Release();
+    write_op->Store()->FinishOnBackups(write_op, ds_write_req);
+}
+
+template <typename Request>
+void EloqStoreDataStore::FinishOnBackups(Poolable *pooled, Request *request)
+{
+    data_store_service_->FinishOnBackups(
+        shard_id_,
+        [pooled, request](bool on_backups)
+        {
+            PoolableGuard guard(pooled);
+            remote::CommonResult result;
+            if (on_backups)
+            {
+                result.set_error_code(remote::DataStoreError::NO_ERROR);
+            }
+            else
+            {
+                result.set_error_code(remote::DataStoreError::DB_NOT_OPEN);
+                result.set_error_msg(
+                    "This node does not lead any more, so a backup node may "
+                    "lack the change");
+            }
+            request->SetFinish(result);
+        });
 }
 
 void EloqStoreDataStore::FlushData(FlushDataRequest *flush_data_req)
 {
-    PoolableGuard req_guard(flush_data_req);
-    remote::CommonResult result;
-    result.set_error_code(::EloqDS::remote::DataStoreError::NO_ERROR);
-    flush_data_req->SetFinish(result);
+    // Every write is on this node's disk when it ends.
+    FinishOnBackups(flush_data_req, flush_data_req);
 }
 
 void EloqStoreDataStore::DeleteRange(DeleteRangeRequest *delete_range_req)
@@ -438,7 +517,7 @@ void EloqStoreDataStore::DeleteRange(DeleteRangeRequest *delete_range_req)
     // Delete records from eloqstore async
     EloqStoreOperationData<::eloqstore::TruncateRequest> *truncate_op =
         eloq_store_truncate_op_pool_.NextObject();
-    truncate_op->Reset(delete_range_req);
+    truncate_op->Reset(delete_range_req, this);
 
     PoolableGuard op_guard(delete_range_req);
 
@@ -475,6 +554,7 @@ void EloqStoreDataStore::OnDeleteRange(::eloqstore::KvRequest *req)
 
     DeleteRangeRequest *ds_delete_range_req =
         static_cast<DeleteRangeRequest *>(truncate_op->DataStoreRequest());
+    truncate_op->Store()->changes_.Add(req->TableId());
 
     remote::CommonResult result;
     if (req->Error() != ::eloqstore::KvError::NoError &&
@@ -508,7 +588,7 @@ void EloqStoreDataStore::DropTable(DropTableRequest *drop_table_req)
 {
     EloqStoreOperationData<::eloqstore::DropTableRequest> *drop_table_op =
         eloq_store_drop_table_op_pool_.NextObject();
-    drop_table_op->Reset(drop_table_req);
+    drop_table_op->Reset(drop_table_req, this);
 
     PoolableGuard op_guard(drop_table_op);
 
@@ -547,6 +627,11 @@ void EloqStoreDataStore::OnDropTable(eloqstore::KvRequest *req)
 
     DropTableRequest *ds_drop_table_req =
         static_cast<DropTableRequest *>(drop_table_op->DataStoreRequest());
+    for (const std::unique_ptr<::eloqstore::DropRequest> &drop :
+         drop_table_request->Drops())
+    {
+        drop_table_op->Store()->changes_.Add(drop->TableId());
+    }
 
     remote::CommonResult result;
     if (drop_table_request->Error() != ::eloqstore::KvError::NoError)
@@ -562,8 +647,8 @@ void EloqStoreDataStore::OnDropTable(eloqstore::KvRequest *req)
         return;
     }
 
-    result.set_error_code(::EloqDS::remote::DataStoreError::NO_ERROR);
-    ds_drop_table_req->SetFinish(result);
+    op_guard.Release();
+    drop_table_op->Store()->FinishOnBackups(drop_table_op, ds_drop_table_req);
 }
 
 void EloqStoreDataStore::ScanNext(ScanRequest *scan_req)
@@ -773,26 +858,6 @@ void EloqStoreDataStore::CreateSnapshotForBackup(
     }
 }
 
-bool EloqStoreDataStore::CreateSnapshotForStandby(uint32_t ng_id,
-                                                  std::string_view tag)
-{
-    (void) ng_id;
-    ::eloqstore::GlobalArchiveRequest global_archive_req;
-    global_archive_req.SetAction(
-        ::eloqstore::GlobalArchiveRequest::Action::Create);
-    global_archive_req.SetTag(std::string(tag));
-    global_archive_req.SetDsShard(shard_id_);
-    store_->ExecSync(&global_archive_req);
-    if (global_archive_req.Error() != ::eloqstore::KvError::NoError)
-    {
-        LOG(WARNING) << "CreateSnapshotForStandby failed, tag=" << tag
-                     << ", error="
-                     << static_cast<uint32_t>(global_archive_req.Error());
-        return false;
-    }
-    return true;
-}
-
 void EloqStoreDataStore::DeleteStandbySnapshot(uint64_t term,
                                                std::string_view tag)
 {
@@ -847,7 +912,7 @@ void EloqStoreDataStore::ScanDelete(DeleteRangeRequest *delete_range_req)
     // Delete records from eloqstore async
     ScanDeleteOperationData *scan_del_op =
         eloq_store_scan_del_op_pool_.NextObject();
-    scan_del_op->Reset(delete_range_req, store_);
+    scan_del_op->Reset(delete_range_req, this, store_);
 
     PoolableGuard op_guard(scan_del_op);
 
@@ -944,6 +1009,9 @@ void EloqStoreDataStore::OnScanDelete(::eloqstore::KvRequest *req)
 
             kv_write_req.SetArgs(scan_req->TableId(),
                                  std::move(delete_entries));
+            // The caller gives no expiry clock (WriteRecordsRequest): expire
+            // nothing along the way.
+            kv_write_req.expiry_clock_ = 0;
 
             uint64_t user_data = reinterpret_cast<uint64_t>(scan_del_op);
             if (!scan_del_op->EloqStoreService()->ExecAsyn(
@@ -977,6 +1045,7 @@ void EloqStoreDataStore::OnScanDelete(::eloqstore::KvRequest *req)
 
         ::eloqstore::BatchWriteRequest *write_req =
             static_cast<::eloqstore::BatchWriteRequest *>(req);
+        scan_del_op->Store()->changes_.Add(req->TableId());
 
         if (write_req->Error() != ::eloqstore::KvError::NoError)
         {
@@ -1102,13 +1171,9 @@ void EloqStoreDataStore::OnFloor(::eloqstore::KvRequest *req)
     ds_scan_req->SetFinish(::EloqDS::remote::DataStoreError::NO_ERROR);
 }
 
-bool EloqStoreDataStore::ReloadData(int64_t term,
-                                    uint64_t snapshot_ts,
-                                    bool from_snapshot)
+bool EloqStoreDataStore::ReloadData(int64_t term)
 {
-    LOG(INFO) << "EloqStoreDataStore::ReloadData, term: " << term
-              << ", snapshot_ts: " << snapshot_ts
-              << ", from_snapshot: " << from_snapshot;
+    LOG(INFO) << "EloqStoreDataStore::ReloadData, term: " << term;
     if (store_->ShardTerm(shard_id_) != static_cast<uint64_t>(term))
     {
         LOG(ERROR) << "EloqStoreDataStore::ReloadData, term mismatch, "
@@ -1119,60 +1184,175 @@ bool EloqStoreDataStore::ReloadData(int64_t term,
     }
     ::eloqstore::GlobalReopenRequest global_reopen_req;
     global_reopen_req.SetDsShard(shard_id_);
-    if (from_snapshot)
-    {
-        const std::string reopen_tag =
-            "snapshot_" + std::to_string(snapshot_ts);
-        DLOG(INFO) << "EloqStoreDataStore::ReloadData issue reopen, term: "
-                   << term << ", snapshot_ts: " << snapshot_ts
-                   << ", tag: " << reopen_tag;
-        global_reopen_req.SetTag(reopen_tag);
-    }
-    else
-    {
-        DLOG(INFO) << "EloqStoreDataStore::ReloadData issue reopen, term: "
-                   << term << ", snapshot_ts: " << snapshot_ts
-                   << ", tag: <latest>";
-    }
     store_->ExecSync(&global_reopen_req);
 
     if (global_reopen_req.Error() != ::eloqstore::KvError::NoError)
     {
-        LOG(ERROR) << "ReloadData reopen failed, snapshot_ts=" << snapshot_ts
-                   << ", from_snapshot=" << from_snapshot << ", error="
+        LOG(ERROR) << "ReloadData reopen failed, term=" << term << ", error="
                    << static_cast<uint32_t>(global_reopen_req.Error())
                    << ", msg=" << global_reopen_req.ErrMessage();
         return false;
     }
-    DLOG(INFO) << "ReloadData reopen succeeded, snapshot_ts=" << snapshot_ts
-               << ", from_snapshot=" << from_snapshot;
+    DLOG(INFO) << "ReloadData reopen succeeded, term=" << term;
     return true;
 }
 
-void EloqStoreDataStore::UpdateStandbyMasterStorePaths(
-    const std::vector<std::string> &store_paths,
-    const std::vector<uint64_t> &store_path_weights)
+bool EloqStoreDataStore::PushToBackup(
+    uint32_t backup_id,
+    const ::eloqstore::BackupLocation &location,
+    const std::string &copy_name,
+    const std::function<bool()> &keep_going,
+    remote::PushedPartitions &pushed)
 {
-    auto res = store_->UpdateStandbyMasterStorePaths(
-        std::vector<std::string>(store_paths.begin(), store_paths.end()),
-        std::vector<uint64_t>(store_path_weights.begin(),
-                              store_path_weights.end()));
-    if (res != ::eloqstore::KvError::NoError)
+    pushed.Clear();
+    const bool everything = !copy_name.empty();
+    std::shared_ptr<Backup> backup;
     {
-        LOG(WARNING) << "UpdateStandbyMasterStorePaths failed with error: "
-                     << static_cast<uint32_t>(res);
+        std::lock_guard<std::mutex> lk(backups_mux_);
+        if (everything)
+        {
+            backup = std::make_shared<Backup>();
+            backup->pusher_ = std::make_unique<::eloqstore::CheckpointPusher>(
+                store_, shard_id_, location);
+            backups_.insert_or_assign(backup_id, backup);
+        }
+        else if (auto it = backups_.find(backup_id); it != backups_.end())
+        {
+            backup = it->second;
+        }
+    }
+    if (backup == nullptr)
+    {
+        LOG(ERROR) << "Data shard " << shard_id_ << " has pushed nothing to "
+                   << "backup node " << backup_id << " yet, so it cannot send "
+                   << "only the changes";
+        return false;
+    }
+
+    std::vector<::eloqstore::TableIdent> partitions;
+    const uint64_t changes =
+        changes_.Since(backup->installed_changes_, partitions);
+    if (!everything && partitions.empty())
+    {
+        backup->pushed_changes_ = changes;
+        return true;
+    }
+
+    // Unique, also among the pushes to several backups at the same time.
+    static std::atomic<uint64_t> last_tag{0};
+    const uint64_t now =
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    uint64_t last = last_tag.load(std::memory_order_relaxed);
+    uint64_t tag = 0;
+    do
+    {
+        tag = std::max(now, last + 1);
+    } while (!last_tag.compare_exchange_weak(last, tag));
+
+    ::eloqstore::PushedCheckpoint sent;
+    const auto start = std::chrono::steady_clock::now();
+    const ::eloqstore::KvError err = backup->pusher_->Push(
+        DataStoreService::kStandbySnapshotTagPrefix + std::to_string(tag),
+        std::move(partitions),
+        copy_name,
+        keep_going,
+        sent);
+    if (err != ::eloqstore::KvError::NoError)
+    {
+        LOG(WARNING) << "Pushing data shard " << shard_id_ << " to backup node "
+                     << backup_id << " at " << location.addr_
+                     << " failed: " << ::eloqstore::ErrorString(err);
+        return false;
+    }
+    backup->pushed_changes_ = changes;
+
+    pushed.set_tag(sent.tag_);
+    pushed.set_term(sent.term_);
+    pushed.set_copy_name(sent.copy_name_);
+    for (const ::eloqstore::TableIdent &partition : sent.partitions_)
+    {
+        remote::PushedPartitions::Partition *added = pushed.add_partitions();
+        added->set_table_name(partition.tbl_name_);
+        added->set_partition_id(partition.partition_id_);
+    }
+    for (const ::eloqstore::TableIdent &partition : sent.removed_)
+    {
+        remote::PushedPartitions::Partition *added = pushed.add_removed();
+        added->set_table_name(partition.tbl_name_);
+        added->set_partition_id(partition.partition_id_);
+    }
+    LOG(INFO) << "Pushed data shard " << shard_id_ << " to backup node "
+              << backup_id << ": " << sent.partitions_.size()
+              << (everything ? " partitions (all), " : " changed partitions, ")
+              << sent.removed_.size() << " removed, " << sent.files_
+              << " files, in "
+              << std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - start)
+                     .count()
+              << " ms, tag " << sent.tag_;
+    return true;
+}
+
+void EloqStoreDataStore::OnBackupInstalled(uint32_t backup_id)
+{
+    std::shared_ptr<Backup> backup;
+    {
+        std::lock_guard<std::mutex> lk(backups_mux_);
+        if (auto it = backups_.find(backup_id); it != backups_.end())
+        {
+            backup = it->second;
+        }
+    }
+    if (backup != nullptr)
+    {
+        backup->installed_changes_ = backup->pushed_changes_;
+        backup->pusher_->OnInstalled();
     }
 }
 
-void EloqStoreDataStore::UpdateStandbyMasterAddr(
-    const std::string &standby_master_addr)
+void EloqStoreDataStore::AddInstalled(const remote::PushedPartitions &pushed)
 {
-    auto res = store_->UpdateStandbyMasterAddr(standby_master_addr);
-    if (res != ::eloqstore::KvError::NoError)
+    std::lock_guard<std::mutex> lk(installed_mux_);
+    for (const remote::PushedPartitions::Partition &partition :
+         pushed.partitions())
     {
-        LOG(WARNING) << "UpdateStandbyMasterAddr failed with error: "
-                     << static_cast<uint32_t>(res);
+        installed_.emplace(partition.table_name(), partition.partition_id());
     }
+    for (const remote::PushedPartitions::Partition &partition :
+         pushed.removed())
+    {
+        installed_.emplace(partition.table_name(), partition.partition_id());
+    }
+}
+
+bool EloqStoreDataStore::ReopenInstalled()
+{
+    std::unordered_set<::eloqstore::TableIdent> installed;
+    {
+        std::lock_guard<std::mutex> lk(installed_mux_);
+        installed.swap(installed_);
+    }
+    if (installed.empty())
+    {
+        // An empty list would reopen all partitions.
+        return true;
+    }
+    ::eloqstore::GlobalReopenRequest reopen;
+    reopen.SetDsShard(shard_id_);
+    reopen.SetPartitions({installed.begin(), installed.end()});
+    store_->ExecSync(&reopen);
+    if (reopen.Error() == ::eloqstore::KvError::NoError)
+    {
+        return true;
+    }
+    LOG(ERROR) << "Data shard " << shard_id_ << " failed to reopen "
+               << installed.size() << " partitions that the primary pushed: "
+               << reopen.ErrMessage();
+    std::lock_guard<std::mutex> lk(installed_mux_);
+    installed_.merge(installed);
+    return false;
 }
 
 }  // namespace EloqDS

@@ -996,10 +996,11 @@ CheckClusterScaleStatusResponse::Status LogAgent::CheckClusterScaleStatus(
     return response.check_scale_status_response().status();
 }
 
-void LogAgent::UpdateCheckpointTs(uint32_t cc_node_group_id,
+bool LogAgent::UpdateCheckpointTs(uint32_t cc_node_group_id,
                                   int64_t term,
                                   uint64_t checkpoint_timestamp)
 {
+    bool all_recorded = true;
     brpc::Controller cntl;
     // prepare request
     LogRequest req;
@@ -1023,11 +1024,30 @@ void LogAgent::UpdateCheckpointTs(uint32_t cc_node_group_id,
         {
             LOG(ERROR) << "UpdateCheckpointTs: Log channel not found for group "
                        << lg_id;
+            all_recorded = false;
             continue;
         }
+        resp.Clear();
         LogService_Stub stub(channel.get());
         stub.UpdateCheckpointTs(&cntl, &req, &resp, nullptr);
+        if (cntl.Failed() ||
+            resp.response_status() !=
+                LogResponse::ResponseStatus::LogResponse_ResponseStatus_Success)
+        {
+            LOG(WARNING) << "Log group " << lg_id
+                         << " has not recorded the checkpoint timestamp "
+                         << checkpoint_timestamp << " of node group "
+                         << cc_node_group_id << " at term " << term << ": "
+                         << (cntl.Failed()
+                                 ? cntl.ErrorText()
+                                 : "status " + std::to_string(static_cast<int>(
+                                                   resp.response_status())));
+            // The cached leader may be out of date.
+            RequestRefreshLeader(lg_id);
+            all_recorded = false;
+        }
     }
+    return all_recorded;
 }
 
 void LogAgent::ReplayLog(uint32_t cc_node_group_id,
@@ -1130,6 +1150,51 @@ void LogAgent::ReplayLog(uint32_t cc_node_group_id,
     }
 }
 
+bool LogAgent::SendReplayLogRequest(const LogRequest &req, LogResponse &resp)
+{
+    const ReplayLogRequest &replay_log_req = req.replay_log_request();
+    const uint32_t log_group_id = replay_log_req.log_group_id();
+    std::string name(replay_log_req.no_replay() ? "RegisterTerm" : "ReplayLog");
+    name.append(" for ng ")
+        .append(std::to_string(replay_log_req.cc_node_group_id()))
+        .append(" term ")
+        .append(std::to_string(replay_log_req.term()));
+
+    if (RefreshLeader(log_group_id) != 0)
+    {
+        LOG(WARNING) << name << " not sent: log group " << log_group_id
+                     << " has no known leader";
+        return false;
+    }
+    auto channel = GetChannel(log_group_id);
+    if (channel == nullptr)
+    {
+        LOG(WARNING) << name << " not sent: no channel to log group "
+                     << log_group_id << "'s leader";
+        return false;
+    }
+
+    brpc::Controller cntl;
+    cntl.set_timeout_ms(kReplayRequestTimeoutMs);
+    LogService_Stub stub(channel.get());
+    stub.ReplayLog(&cntl, &req, &resp, nullptr);
+    if (cntl.Failed())
+    {
+        LOG(WARNING) << name << " to log group " << log_group_id
+                     << ": no reply (" << cntl.ErrorText() << ")";
+        return false;
+    }
+    if (resp.response_status() !=
+        LogResponse::ResponseStatus::LogResponse_ResponseStatus_Success)
+    {
+        LOG(WARNING) << name << " to log group " << log_group_id
+                     << ": refused, status " << resp.response_status();
+        return false;
+    }
+    LOG(INFO) << name << " accepted by log group " << log_group_id;
+    return true;
+}
+
 bool LogAgent::ReplayLogOnce(uint32_t cc_node_group_id,
                              int64_t term,
                              const std::string &source_ip,
@@ -1137,22 +1202,6 @@ bool LogAgent::ReplayLogOnce(uint32_t cc_node_group_id,
                              uint32_t log_group_id,
                              uint64_t start_ts)
 {
-    if (RefreshLeader(log_group_id) != 0)
-    {
-        LOG(WARNING) << "ReplayLog for ng " << cc_node_group_id << " term "
-                     << term << " not sent: log group " << log_group_id
-                     << " has no known leader";
-        return false;
-    }
-    auto channel = GetChannel(log_group_id);
-    if (channel == nullptr)
-    {
-        LOG(WARNING) << "ReplayLog for ng " << cc_node_group_id << " term "
-                     << term << " not sent: no channel to log group "
-                     << log_group_id << "'s leader";
-        return false;
-    }
-
     LogRequest req;
     ReplayLogRequest *replay_log_req = req.mutable_replay_log_request();
     replay_log_req->set_cc_node_group_id(cc_node_group_id);
@@ -1162,27 +1211,34 @@ bool LogAgent::ReplayLogOnce(uint32_t cc_node_group_id,
     replay_log_req->set_start_ts(start_ts);
     replay_log_req->set_log_group_id(log_group_id);
     LogResponse resp;
-    brpc::Controller cntl;
-    cntl.set_timeout_ms(kReplayRequestTimeoutMs);
-    LogService_Stub stub(channel.get());
-    stub.ReplayLog(&cntl, &req, &resp, nullptr);
-    if (cntl.Failed())
+    return SendReplayLogRequest(req, resp);
+}
+
+bool LogAgent::RegisterTermOnce(uint32_t cc_node_group_id,
+                                int64_t term,
+                                const std::string &source_ip,
+                                uint16_t source_port,
+                                uint32_t log_group_id,
+                                uint64_t &last_ckpt_ts,
+                                uint64_t &last_multi_stage_op_ts)
+{
+    LogRequest req;
+    ReplayLogRequest *replay_log_req = req.mutable_replay_log_request();
+    replay_log_req->set_cc_node_group_id(cc_node_group_id);
+    replay_log_req->set_term(term);
+    replay_log_req->set_source_ip(source_ip);
+    replay_log_req->set_source_port(source_port);
+    replay_log_req->set_log_group_id(log_group_id);
+    replay_log_req->set_no_replay(true);
+    LogResponse resp;
+    if (!SendReplayLogRequest(req, resp) ||
+        !resp.replay_log_response().term_registered())
     {
-        LOG(WARNING) << "ReplayLog for ng " << cc_node_group_id << " term "
-                     << term << " to log group " << log_group_id
-                     << ": no reply (" << cntl.ErrorText() << ")";
         return false;
     }
-    if (resp.response_status() !=
-        LogResponse::ResponseStatus::LogResponse_ResponseStatus_Success)
-    {
-        LOG(WARNING) << "ReplayLog for ng " << cc_node_group_id << " term "
-                     << term << " to log group " << log_group_id
-                     << ": refused, status " << resp.response_status();
-        return false;
-    }
-    LOG(INFO) << "ReplayLog for ng " << cc_node_group_id << " term " << term
-              << " accepted by log group " << log_group_id;
+    last_ckpt_ts = resp.replay_log_response().last_ckpt_ts();
+    last_multi_stage_op_ts =
+        resp.replay_log_response().last_multi_stage_op_ts();
     return true;
 }
 

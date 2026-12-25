@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <iostream>
 #include <iterator>
@@ -61,6 +62,7 @@
 #include "reader_writer_cntl.h"
 #include "sharder.h"
 #include "standby.h"
+#include "standby_forward_batch.h"
 #include "store/data_store_handler.h"
 #include "system_handler.h"
 #include "tentry.h"
@@ -110,6 +112,9 @@ struct InitCcmResult
     bool success{false};
     CcErrorCode error{CcErrorCode::NO_ERROR};
     const TableSchema *schema{nullptr};
+    /** With REQUESTED_TABLE_SCHEMA_MISMATCH, the version of the schema this
+     * node has. */
+    uint64_t schema_ts{0};
 
     static InitCcmResult Success(const TableSchema *schema_ptr)
     {
@@ -577,6 +582,11 @@ public:
      * concluded checkpoint cycle count (CcRequestBase::MemoryParkStamp());
      * the stamp survives release and re-park so the cleaner can tell how many
      * cycles the request has been waiting. Must run on the owning shard.
+     *
+     * On a standby, the writes the primary forwarded hold memory while they
+     * wait. When they come to hold FLAGS_standby_parked_write_limit_percent of
+     * the shard's memory limit, the standby subscribes again
+     * (ResubscribeToPrimary()), which drops them.
      * @param req The pointer to the cc request.
      */
     void EnqueueWaitListIfMemoryFull(CcRequestBase *req);
@@ -601,6 +611,10 @@ public:
      * that are not finishing. A MemoryWait::kUnbounded request (log replay, a
      * write forwarded to a standby) is never rejected. Each rejected request
      * is unlinked before its abort hook runs, since that hook may free it.
+     *
+     * A MemoryWait::kOverLimit request is not rejected either: once one has
+     * waited that many cycles, all of them are released to exceed the limit
+     * (LetReplayExceedMemoryLimit()).
      * Must run on the owning shard.
      * @param reject_fail_fast Whether MemoryWait::kFailFast requests are
      * rejected on this call regardless of how long they have waited.
@@ -622,7 +636,28 @@ public:
      */
     bool MemoryWaitCyclesExhausted(uint64_t stamp) const;
 
+    /**
+     * @brief Whether the log replay of an object table may use memory now
+     * although the shard heap is full.
+     *
+     * Ends the permission once the heap is below its limit again. Must run on
+     * the owning shard.
+     * @return true while the heap is at its limit and the room that
+     * LetReplayExceedMemoryLimit() granted above it is not used up.
+     */
+    bool ReplayMayExceedMemoryLimit();
+
     size_t WaitListSizeForMemory();
+
+    /**
+     * @brief Takes a request off the memory wait list, and what it holds off
+     * ParkedBytes().
+     *
+     * Every request leaves the list through here, before it is re-enqueued,
+     * aborted or freed. Must run on the owning shard.
+     * @param req A request on the list.
+     */
+    void UnlinkParkedRequest(CcRequestBase *req);
 
     /**
      * @brief Schedules the cleaner unless it is already in use.
@@ -714,6 +749,40 @@ public:
      * owning shard.
      */
     void OnDirtyDataFlushed();
+
+    /**
+     * @brief Has the cleaner look at every request parked for memory and
+     * release those that can finish without any
+     * (CcRequestBase::FinishesWithoutMemory()).
+     *
+     * For a change that decides this for many parked requests at once: a
+     * checkpoint that covers forwarded writes, the end of a subscription, or
+     * a standby becoming the leader. The memory such requests hold may be what
+     * keeps the heap full, so they are released whatever its state. Also
+     * wakes the cleaner like OnDirtyDataFlushed(), since the same changes make
+     * entries evictable. Must run on the owning shard.
+     */
+    void RecheckParkedRequests();
+
+    /**
+     * @brief Looks at the next few parked requests of a recheck and releases
+     * those that can finish without memory.
+     *
+     * Called by the cleaner until it returns false. Looking at a bounded
+     * number per call keeps the shard responsive with a long wait list.
+     * @return Whether parked requests are left to look at.
+     */
+    bool ReleaseParkedNeedingNoMemory();
+
+    /**
+     * @brief The memory held by the requests that are parked for memory
+     * (CcRequestBase::ParkedBytes()).
+     * @return Bytes.
+     */
+    size_t ParkedBytes() const
+    {
+        return parked_bytes_;
+    }
 
     /**
      * @brief Deadline of the deferred retry.
@@ -1357,7 +1426,50 @@ public:
      * then return false to prevent the dispatcher from freeing it again.
      * Callers abandoning a fetch may discard the returned owner immediately.
      */
-    FetchRecordCc::uptr RemoveFetchRecordRequest(LruEntry *cce);
+    /**
+     * @brief Ends a record load: forgets it and hands over its ownership.
+     * @param request The load, active or given up (GiveUpRecordLoads()).
+     * @return Its owner. Destroying it recycles or frees the request.
+     */
+    FetchRecordCc::uptr RemoveFetchRecordRequest(FetchRecordCc *request);
+
+    /**
+     * @brief Whether a record load is active: the entry it loads exists, and
+     * the load holds a pin on it.
+     * @param request The load.
+     * @return False once the load was given up.
+     */
+    bool IsRecordLoadActive(const FetchRecordCc *request) const;
+
+    /**
+     * @brief Gives up every active record load of a node group, before its
+     * entries are cleared or change their term.
+     *
+     * The data store may still be working on them, so the requests live on
+     * until it answers; what it answers is dropped. A new load of the same
+     * entry, or of one at the same address, starts afresh.
+     * @param cc_ng_id The node group.
+     * @param keep_entries Whether the entries stay. The loads' pins on them
+     * are then released, and the requests that wait for the loads are rejected
+     * with NG_TERM_CHANGED.
+     */
+    void GiveUpRecordLoads(NodeGroupId cc_ng_id, bool keep_entries);
+
+    /**
+     * @brief Whether this shard holds a table whose writes a primary does not
+     * forward to its standbys: an EloqSQL or EloqDoc one.
+     * @param cc_ng_id The native node group.
+     */
+    bool HoldsUnforwardedData(NodeGroupId cc_ng_id) const;
+
+    /**
+     * @brief Readies this shard's part of the memory of a standby that becomes
+     * the leader and keeps it: gives up the loads started as a standby and
+     * releases the locks of the transactions that read from it. Neither can
+     * finish once the standby term has ended, which must be the case already.
+     * @param cc_ng_id The native node group.
+     */
+    void SettleStandbyMemory(NodeGroupId cc_ng_id);
 
     CcMap *CreateOrUpdatePkCcMap(const TableName &table_name,
                                  const TableSchema *table_schema,
@@ -1505,8 +1617,30 @@ public:
         return meter_.get();
     };
 
-    // Called on primary node
+    /**
+     * @brief Returns an empty entry for a write that is to be forwarded. It
+     * reuses one that ForwardStandbyMessage() is done with, if there is any.
+     */
+    std::unique_ptr<StandbyForwardEntry> NewStandbyForwardEntry();
+
+    /**
+     * @brief On a primary, forwards a committed write to the standbys.
+     *
+     * The write gets the shard's next sequence id and joins the batch that
+     * FlushStandbyMessages() sends. A batch that is full is sent at once.
+     * @param entry The write; the shard takes ownership.
+     */
     void ForwardStandbyMessage(StandbyForwardEntry *entry);
+
+    /**
+     * @brief Sends the writes collected since the last call, as one message.
+     *
+     * Runs at the end of each processing round of the shard, so a write waits
+     * for no longer than its round. While every standby is still behind, i.e.
+     * its stream did not take an earlier batch, the writes stay collected until
+     * the batch is full: a backlog is then sent in few large messages.
+     */
+    void FlushStandbyMessages();
     void AddCandidateStandby(uint32_t node_id, uint64_t start_seq_id);
     void RemoveCandidateStandby(uint32_t node_id);
     // Called on the owning shard. Install the subscriber watermark before
@@ -1533,13 +1667,23 @@ public:
                 CheckAndFreeUnneededEntries();
             }
         }
+        if (start_seq_id < next_forward_sequence_id_)
+        {
+            // Writes were forwarded since the standby got its start sequence.
+            ScheduleStandbyResend();
+        }
     }
     uint64_t NextStandbyMessageSequence() const
     {
         return next_forward_sequence_id_;
     }
 
-    // Try to send previous failed message to standby nodes.
+    /**
+     * @brief Sends what the standbys miss: first the retained batches, then
+     * the one being collected. Stops at a stream that takes no more, and after
+     * a bounded number of writes per standby.
+     * @return true if no subscribed standby is behind.
+     */
     bool ResendFailedForwardMessages();
     void NotifyStandbyOutOfSync(uint32_t node_id);
 
@@ -1551,6 +1695,12 @@ public:
     }
 
     void RemoveSubscribedStandby(uint32_t node_id);
+
+    /** @return Whether any standby is subscribed to this shard's writes. */
+    bool HasSubscribedStandby() const
+    {
+        return !subscribed_standby_nodes_.empty();
+    }
 
     std::vector<uint32_t> GetSubscribedStandbys()
     {
@@ -1591,25 +1741,71 @@ public:
         return it->second.first;
     }
 
-    // called on follower node
+    /**
+     * @brief On a standby, notes that a forwarded message was received, and
+     * subscribes to the primary again if it says, or shows, that this node
+     * misses some.
+     * @param msg The message, of a sequence group this shard owns.
+     * @return Whether the message is to be applied; false if it belongs to a
+     * subscription that has ended.
+     */
     bool UpdateLastReceivedStandbySequenceId(
         const remote::KeyObjectStandbyForwardRequest &msg);
     void SubsribeToPrimaryNode(uint32_t seq_grp, uint64_t seq_id);
 
+    /**
+     * @brief On a standby, notes a consistent timestamp of the primary
+     * (StandbySequenceGroup::OnConsistentTs()), and subscribes to the primary
+     * again if a message was lost.
+     * @param seq_grp The sequence group, one this shard owns.
+     * @param seq_id The number of the last message forwarded when the
+     * timestamp was taken.
+     * @param consistent_ts The timestamp.
+     * @param standby_node_term The term of the subscription.
+     */
     void UpdateStandbyConsistentTs(uint32_t seq_grp,
                                    uint64_t seq_id,
                                    uint64_t consistent_ts,
                                    int64_t standby_node_term);
 
+    /**
+     * @brief Up to which commit timestamp this standby has received, and not
+     * dropped, every write of this shard's sequence groups.
+     *
+     * Also valid after the subscription ended, until the node group's memory
+     * is cleared.
+     * @return The timestamp; 0 if none is known yet; UINT64_MAX if the shard
+     * has no sequence group.
+     */
     uint64_t MinLastStandbyConsistentTs() const;
+
+    /**
+     * @brief Notes that this standby finished a forwarded write without
+     * applying it, although nothing it holds covers the write. Its memory is
+     * then not consistent from the write on, so it subscribes to the primary
+     * again.
+     * @param commit_ts The write's commit timestamp.
+     */
+    void OnStandbyWriteDropped(uint64_t commit_ts);
 
     void EnqueueWaitListIfSchemaMismatch(CcRequestBase *req);
 
+    /** @brief Re-enqueues every request parked for a newer table schema. */
     void DequeueWaitListAfterSchemaUpdated();
 
     void UpdateBufferedCommandCnt(int64_t delta);
 
     void CheckLagAndResubscribe() const;
+
+    /**
+     * @brief Ends this standby's subscription and starts a new one at the
+     * same primary: drops the cache and every write received so far, and
+     * catches up from the primary's next checkpoint.
+     *
+     * Runs in the background; does nothing while a subscription is already
+     * being set up.
+     */
+    void ResubscribeToPrimary() const;
 
     bool EnableDefragment() const;
 
@@ -1671,6 +1867,15 @@ public:
     const bool realtime_sampling_{true};
 
 private:
+    /**
+     * @brief On a standby, subscribes to the primary again if a message of a
+     * sequence group was lost (StandbySequenceGroup::ReportLostMessage()).
+     * @param seq_grp The sequence group.
+     * @param seq_grp_info What was received of it.
+     */
+    void ResubscribeIfMessageLost(uint32_t seq_grp,
+                                  StandbySequenceGroup &seq_grp_info);
+
     void SetTxProcNotifier(std::atomic<TxProcessorStatus> *tx_proc_status,
                            TxProcCoordinator *tx_coordi)
     {
@@ -1739,6 +1944,10 @@ private:
     // recycles a pooled request or deletes a temporary one. Declare the map
     // after the pool so these owners are released before the pool is destroyed.
     absl::flat_hash_map<LruEntry *, FetchRecordCc::uptr> fetch_record_reqs_;
+    /** The loads given up while the data store still works on them
+     * (GiveUpRecordLoads()). */
+    absl::flat_hash_map<const FetchRecordCc *, FetchRecordCc::uptr>
+        given_up_record_loads_;
 
     // For load snapshot from kvstore asynchronously
     CcRequestPool<FetchSnapshotCc> fetch_snapshot_cc_pool_;
@@ -1771,6 +1980,30 @@ private:
     // nothing, which matters because this list grows exactly when the shard
     // heap is exhausted.
     CcRequestList cc_wait_list_for_memory_;
+    /** See ParkedBytes(). */
+    size_t parked_bytes_{0};
+    /**
+     * @brief Grants log replay another tenth of the memory limit above what
+     * the shard uses now, and re-enqueues the parked replay requests
+     * (MemoryWait::kOverLimit).
+     *
+     * For a recovery whose checkpoints free nothing on this shard, e.g.
+     * because an unfinished schema change locks the table until the recovery
+     * ends. Going over the limit is better than a node group without a
+     * leader; the checkpoints after the recovery free the memory.
+     */
+    void LetReplayExceedMemoryLimit();
+    /**
+     * Allocated plus reserved bytes up to which log replay may fill the shard
+     * heap; 0 when the heap's own limit applies. See
+     * LetReplayExceedMemoryLimit().
+     */
+    int64_t replay_memory_limit_{0};
+    /**
+     * Requests at the front of cc_wait_list_for_memory_ that a recheck has yet
+     * to look at. See RecheckParkedRequests().
+     */
+    size_t parked_to_recheck_{0};
 
     // all the transactions started on this ccshard. Some txs are Ongoing while
     // others are Available, new transaction request has to traverse the array
@@ -1779,20 +2012,44 @@ private:
     // pointer to the next slot in tx array.
     uint32_t next_tx_idx_;
 
-    // tx identifier inside a CPU core. It's a uint32 value and will become 0
-    // after wraparound. Global tx_number is 64 bits: higher 32 bits are
-    // global_core_id, while lower 32 bits are tx_ident.
-    uint32_t next_tx_ident_;
+    /**
+     * tx identifier inside a CPU core. It's a uint32 value and will become 0
+     * after wraparound. Global tx_number is 64 bits: higher 32 bits are
+     * global_core_id, while lower 32 bits are tx_ident.
+     *
+     * Atomic because the end of a log replay moves it forward from another
+     * thread (LocalCcShards::SetTxIdent), while a flush during the recovery
+     * may start a transaction on this shard.
+     */
+    std::atomic<uint32_t> next_tx_ident_;
+
+    /**
+     * @brief Makes sure that ResendFailedForwardMessages() runs until no
+     * standby is behind.
+     */
+    void ScheduleStandbyResend();
+
+    /**
+     * @brief Adds a copy of pending_standby_batch_ to
+     * retained_standby_batches_. If they exceed their memory limit, the oldest
+     * ones are dropped, and with them the candidates that need them.
+     */
+    void RetainPendingStandbyBatch();
 
     // Standby forward msg related members used on primary node.
-    // Uses memory-bounded queue instead of fixed-size buffer.
-    // Memory-bounded queue for entries still needed (owns entries)
-    std::deque<std::unique_ptr<StandbyForwardEntry>> history_standby_msg_;
-    // O(1) lookup map: sequence ID -> entry pointer (entries owned by queue)
-    std::unordered_map<uint64_t, StandbyForwardEntry *> seq_id_to_entry_map_;
+    /** The writes that are not sent yet. */
+    StandbyForwardBatch pending_standby_batch_;
+    /**
+     * Batches that a subscribed standby has yet to be sent, or that a
+     * candidate will need, by ascending sequence ids.
+     */
+    std::deque<RetainedStandbyBatch> retained_standby_batches_;
+    /** Entries for NewStandbyForwardEntry() to reuse. */
+    std::vector<std::unique_ptr<StandbyForwardEntry>>
+        free_standby_forward_entries_;
     // Candidate followers: node_id -> start_seq_id
     std::unordered_map<uint32_t, uint64_t> candidate_standby_nodes_;
-    // Total memory usage of all entries in history queue
+    /** The memory of retained_standby_batches_ in bytes. */
     uint64_t total_standby_buffer_memory_usage_{0};
     // Memory limit for standby buffer (10% of node memory limit per shard)
     uint64_t standby_buffer_memory_limit_{0};
@@ -1827,6 +2084,9 @@ private:
     // Standby forward msg related members used on follower node
     CcRequestPool<KeyObjectStandbyForwardCc> key_obj_standby_msg_cc_pool_;
     absl::flat_hash_map<uint32_t, StandbySequenceGroup> standby_sequence_grps_;
+    /** The smallest commit timestamp of a write this standby has dropped since
+     * it subscribed (OnStandbyWriteDropped()); UINT64_MAX if there is none. */
+    uint64_t first_dropped_standby_write_ts_{UINT64_MAX};
     // Cc requests parked until the table schema they saw is updated; intrusive
     // like cc_wait_list_for_memory_, so parking allocates nothing.
     CcRequestList waiting_list_for_schema_;

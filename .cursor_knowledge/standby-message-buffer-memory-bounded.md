@@ -2,6 +2,12 @@
 
 ### Metadata
 - **Last Updated:** 2025-01-13
+- **Superseded in part (2026-12-24):** the buffer now holds serialized batches of writes instead of one
+  `StandbyForwardEntry` per write. `CcShard::retained_standby_batches_` (a deque ordered by sequence id, searched by
+  bisection) replaces `history_standby_msg_` and `seq_id_to_entry_map_`; an entry is reused as soon as its write is
+  serialized into the batch. Memory limit, candidate tracking, immediate freeing and out-of-sync notification work as
+  described here. See `docs/standby_replication_protocol.md` and `tx_service/include/standby_forward_batch.h`.
+
 ### 1. Executive Summary
 
 Replaces the fixed-size count-based standby message buffer (`txservice_max_standby_lag` = 400,000 entries) with a memory-bounded queue that allocates entries on-demand and evicts oldest messages when memory limit is reached. This prevents unbounded memory growth while ensuring messages needed by followers or candidate subscribers are retained until no longer referenced.

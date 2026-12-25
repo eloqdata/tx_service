@@ -327,7 +327,10 @@ message ReplayLogRequest {
   string source_ip = 3;
   uint32 source_port = 4;
   uint32 log_group_id = 5;
-  bool   no_replay = 6;   // only update ccng term to log service, simplifying test client
+  // Only registers the node group's new term; no log is shipped. A node that
+  // takes over as a standby asks this way before it asks for the replay, to
+  // decide whether to keep its memory (ReplayLogResponse).
+  bool   no_replay = 6;
   uint64 start_ts = 7;
 }
 
@@ -338,6 +341,16 @@ message ReplayLogResponse {
   }
   repeated LogPair txn_logs = 1;
   string redirect = 2;
+  // Set by the log group's leader if the request's term is the node group's
+  // latest. The fields below are only set along with it. From then on the log
+  // group refuses the checkpoints of older terms.
+  bool term_registered = 3;
+  // The node group's last checkpoint: the log may miss records up to it, and
+  // the replay starts after it.
+  uint64 last_ckpt_ts = 4;
+  // The commit timestamp of the newest schema change, range split or cluster
+  // scale on record; UINT64_MAX while one is unfinished, 0 if there is none.
+  uint64 last_multi_stage_op_ts = 5;
 }
 
 message UpdateCheckpointTsRequest {

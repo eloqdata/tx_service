@@ -242,7 +242,7 @@ bool RocksDBDataStore::StartDB(int64_t term)
 
     // set ttl compaction filter
     options.compaction_filter_factory =
-        std::make_shared<EloqDS::TTLCompactionFilterFactory>();
+        std::make_shared<EloqDS::TTLCompactionFilterFactory>(expiry_clock_);
 
     auto start = std::chrono::system_clock::now();
     std::unique_lock<std::shared_mutex> db_lk(db_mux_);

@@ -123,6 +123,16 @@ public:
         return false;
     }
 
+    /**
+     * @brief The TTL the object has once this command is applied.
+     * @return The expiration time in milliseconds, if the command itself sets
+     * one; UINT64_MAX otherwise, which leaves open whether the object has one.
+     */
+    virtual uint64_t TTLToSet() const
+    {
+        return UINT64_MAX;
+    }
+
     virtual std::unique_ptr<TxCommandResult> CreateCommandResult() const = 0;
     virtual bool ProceedOnNonExistentObject() const = 0;
     virtual bool ProceedOnExistentObject() const = 0;
@@ -275,9 +285,32 @@ struct TxnCmd
         : obj_version_(obj_ver),
           new_version_(commit_ts),
           ignore_previous_version_(ignore_previous_version),
-          valid_scope_(valid_scope),
+          valid_scope_(std::min(valid_scope, TTLAfter(cmd_list))),
           cmd_list_(std::move(cmd_list))
     {
+    }
+
+    /**
+     * @brief The TTL that commands applied in order leave on their object.
+     *
+     * A command that deletes the object is logged as one that overwrites it.
+     *
+     * @param cmd_list The commands of one transaction on the object.
+     * @return The expiration time in milliseconds if the commands set one;
+     * UINT64_MAX otherwise.
+     */
+    static uint64_t TTLAfter(
+        const std::vector<std::unique_ptr<TxCommand>> &cmd_list)
+    {
+        uint64_t ttl = UINT64_MAX;
+        for (const auto &cmd : cmd_list)
+        {
+            if (cmd->IsOverwrite() || cmd->WillSetTTL())
+            {
+                ttl = cmd->TTLToSet();
+            }
+        }
+        return ttl;
     }
 
     friend std::ostream &operator<<(std::ostream &os, const TxnCmd &txn)
@@ -302,10 +335,12 @@ struct TxnCmd
     uint64_t new_version_{};
     // whether this txn can ignore the previous version of this object
     bool ignore_previous_version_{};
-    // the valid scope of the txn cmd. This is the TTL of this key after
-    // the txn cmd is applied to this key. If we're already beyond the valid
-    // scope when trying to reapply the txn cmd, all txn cmds before this txn
-    // cmd can be discarded.
+    /**
+     * The time, in milliseconds, after which the commands amount to a delete:
+     * the earlier of the TTL of the object they were applied on and the TTL
+     * they leave. The commands then need no previous version, and replace all
+     * earlier ones.
+     */
     uint64_t valid_scope_{};
     // the commands the txn applies to this object
     std::vector<std::unique_ptr<TxCommand>> cmd_list_;
@@ -344,6 +379,17 @@ struct BufferedTxnCmdList
         return os;
     }
 
+    /**
+     * @brief Adds a transaction's commands to the list, in version order.
+     *
+     * Only the first element may ignore the previous version: such commands
+     * replace the older ones in the list, and older ones that arrive later are
+     * dropped.
+     *
+     * @param txn_cmd The commands; moved from if they are added.
+     * @param now_ts The current time in milliseconds, to tell whether the
+     * commands have expired.
+     */
     void EmplaceTxnCmd(TxnCmd &txn_cmd, uint64_t now_ts)
     {
         auto cmp = [](const TxnCmd &lhs, const TxnCmd &rhs) -> bool
@@ -369,6 +415,14 @@ struct BufferedTxnCmdList
             // same txn cmd already exists, discard duplicate cmd
             DLOG(INFO) << "TxnCmd: " << txn_cmd
                        << " emplace into command list again, skip";
+            return;
+        }
+
+        if (!txn_cmd_list.empty() &&
+            txn_cmd_list.front().ignore_previous_version_ &&
+            txn_cmd.new_version_ < txn_cmd_list.front().new_version_)
+        {
+            // The first commands in the list do not need these.
             return;
         }
 

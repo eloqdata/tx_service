@@ -59,12 +59,12 @@ bool TTLCompactionFilter::Filter(int level,
         return false;
     }
 
-    if (header.ttl < current_timestamp_)
+    if (header.ttl <= expiry_clock_)
     {
         DLOG(INFO) << "TTL compaction filter removes expired key, key: "
                    << key.ToString(true)
                    << ", expiration_timestamp: " << header.ttl
-                   << ", compaction_timestamp: " << current_timestamp_;
+                   << ", expiry_clock: " << expiry_clock_;
         return true;
     }
 
@@ -80,13 +80,11 @@ std::unique_ptr<rocksdb::CompactionFilter>
 TTLCompactionFilterFactory::CreateCompactionFilter(
     const rocksdb::CompactionFilter::Context &)
 {
-    const uint64_t current_timestamp =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count();
-    DLOG(INFO) << "Create TTL compaction filter, current_timestamp: "
-               << current_timestamp;
-    return std::make_unique<TTLCompactionFilter>(current_timestamp);
+    const uint64_t expiry_clock =
+        expiry_clock_->load(std::memory_order_relaxed);
+    DLOG(INFO) << "Create TTL compaction filter, expiry_clock: "
+               << expiry_clock;
+    return std::make_unique<TTLCompactionFilter>(expiry_clock);
 }
 
 const char *TTLCompactionFilterFactory::Name() const
@@ -740,6 +738,8 @@ void RocksDBDataStoreCommon::BatchWriteRecords(
                 }
             }
 
+            expiry_clock_->store(batch_write_req->ExpiryClock(),
+                                 std::memory_order_relaxed);
             auto write_status = db->Write(write_options, &write_batch);
 
             result.set_error_code(::EloqDS::remote::DataStoreError::NO_ERROR);

@@ -433,6 +433,27 @@ int Sharder::Init(
                 auto *member_node = ng_buf->add_member_nodes();
                 member_node->set_node_id(member.node_id_);
                 member_node->set_is_candidate(member.IsCandidate());
+                if (member.node_id_ != node_id_ || !member.IsCandidate() ||
+                    local_shards_->store_hd_ == nullptr)
+                {
+                    continue;
+                }
+                int64_t data_term = 0;
+                if (!local_shards_->store_hd_->LargestDataTerm(ng_config.first,
+                                                               data_term))
+                {
+                    LOG(ERROR) << "Failed to read the largest term in the "
+                                  "data of ng#"
+                               << ng_config.first;
+                    return -1;
+                }
+                if (data_term > 0)
+                {
+                    LOG(INFO) << "The data of ng#" << ng_config.first
+                              << " was written in terms up to " << data_term;
+                    req.mutable_data_terms()->insert(
+                        {ng_config.first, data_term});
+                }
             }
         }
 
@@ -637,6 +658,19 @@ int64_t Sharder::CandidateLeaderTerm(uint32_t ng_id) const
     return candidate_leader_term_cache_[ng_id].load(std::memory_order_acquire);
 }
 
+int64_t Sharder::LeaderOrCandidateTerm(uint32_t ng_id) const
+{
+    // The end of recovery sets the leader term and then clears the candidate
+    // term, so reading them in the opposite order never misses both.
+    const int64_t candidate_term = CandidateLeaderTerm(ng_id);
+    return std::max(candidate_term, LeaderTerm(ng_id));
+}
+
+bool Sharder::CheckLeaderOrCandidateTerm(uint32_t ng_id, int64_t term) const
+{
+    return term >= 0 && LeaderOrCandidateTerm(ng_id) == term;
+}
+
 void Sharder::UpdateLeaders()
 {
     std::shared_lock<std::shared_mutex> cnf_lk(cluster_cnf_mux_);
@@ -776,6 +810,12 @@ void Sharder::CountResumedTxs(uint32_t cc_ng_id,
     }
 }
 
+bool Sharder::DdlReplayed(uint32_t cc_ng_id, int64_t cc_ng_term)
+{
+    return recovery_service_ != nullptr &&
+           recovery_service_->DdlReplayed(cc_ng_id, cc_ng_term);
+}
+
 bool Sharder::CheckLogGroupReplayFinished(uint32_t cc_ng_id,
                                           uint32_t log_group_id,
                                           int64_t cc_ng_term)
@@ -804,6 +844,20 @@ void Sharder::RequestLogReplay(uint32_t cc_ng_id,
               << " at term: " << cc_ng_term << " from ts: " << replay_start_ts
               << " on its leader start";
     recovery_service_->ReplayLog(cc_ng_id, cc_ng_term, -1, replay_start_ts);
+}
+
+bool Sharder::RegisterTermWithLog(uint32_t cc_ng_id,
+                                  int64_t cc_ng_term,
+                                  const std::function<bool()> &give_up,
+                                  uint64_t &last_ckpt_ts,
+                                  uint64_t &last_multi_stage_op_ts)
+{
+    if (log_agent_ == nullptr || recovery_service_ == nullptr)
+    {
+        return false;
+    }
+    return recovery_service_->RegisterTerm(
+        cc_ng_id, cc_ng_term, give_up, last_ckpt_ts, last_multi_stage_op_ts);
 }
 
 void Sharder::WaitClusterReady()
@@ -972,6 +1026,59 @@ bool Sharder::PromoteStandbyTermIfCandidate(uint32_t ng_id,
     return node->PromoteStandbyTermIfCandidate(standby_term);
 }
 
+bool Sharder::InstallCheckpoint(uint32_t ng_id,
+                                int64_t standby_term,
+                                const std::string &copy_name,
+                                const std::string &pushed,
+                                bool &following)
+{
+    std::shared_ptr<fault::CcNode> node;
+    {
+        std::shared_lock<std::shared_mutex> lk(cluster_cnf_mux_);
+        auto find_it = cluster_config_.cc_nodes_.find(ng_id);
+        if (find_it == cluster_config_.cc_nodes_.end())
+        {
+            following = false;
+            return false;
+        }
+        node = find_it->second;
+    }
+
+    return node->InstallCheckpoint(standby_term, copy_name, pushed, following);
+}
+
+std::vector<uint32_t> Sharder::OtherCandidates(uint32_t ng_id)
+{
+    std::vector<uint32_t> others;
+    std::shared_lock<std::shared_mutex> lk(cluster_cnf_mux_);
+    auto find_it = cluster_config_.ng_configs_.find(ng_id);
+    if (find_it != cluster_config_.ng_configs_.end())
+    {
+        for (const NodeConfig &node : find_it->second)
+        {
+            if (node.IsCandidate() && node.node_id_ != node_id_)
+            {
+                others.push_back(node.node_id_);
+            }
+        }
+    }
+    return others;
+}
+
+bool Sharder::IsPreferredLeader(uint32_t ng_id)
+{
+    std::shared_lock<std::shared_mutex> lk(cluster_cnf_mux_);
+    auto find_it = cluster_config_.ng_configs_.find(ng_id);
+    return find_it != cluster_config_.ng_configs_.end() &&
+           std::any_of(find_it->second.begin(),
+                       find_it->second.end(),
+                       [this](const NodeConfig &node)
+                       {
+                           return node.node_id_ == node_id_ &&
+                                  node.role_ == NodeRole::PreferredLeader;
+                       });
+}
+
 void Sharder::OnStartFollowing(uint32_t ng_id,
                                int64_t term,
                                uint32_t leader_node,
@@ -1093,6 +1200,57 @@ bool Sharder::UpdateNodeGroupCkptTs(uint32_t cc_ng_id, uint64_t ckpt_ts)
         return find_it->second->UpdateCkptTs(ckpt_ts);
     }
     return false;
+}
+
+void Sharder::UpdateNodeGroupLogCkptTs(uint32_t cc_ng_id, uint64_t ckpt_ts)
+{
+    std::shared_lock<std::shared_mutex> lk(cluster_cnf_mux_);
+
+    auto find_it = cluster_config_.cc_nodes_.find(cc_ng_id);
+    if (find_it != cluster_config_.cc_nodes_.end())
+    {
+        find_it->second->UpdateLogCkptTs(ckpt_ts);
+    }
+}
+
+uint64_t Sharder::GetNodeGroupLogCkptTs(uint32_t cc_ng_id)
+{
+    std::shared_lock<std::shared_mutex> lk(cluster_cnf_mux_);
+
+    auto find_it = cluster_config_.cc_nodes_.find(cc_ng_id);
+    if (find_it != cluster_config_.cc_nodes_.end())
+    {
+        return find_it->second->GetLogCkptTs();
+    }
+    return 0;
+}
+
+uint64_t Sharder::NodeGroupExpiryClock(uint32_t cc_ng_id)
+{
+    std::shared_lock<std::shared_mutex> lk(cluster_cnf_mux_);
+
+    auto find_it = cluster_config_.cc_nodes_.find(cc_ng_id);
+    if (find_it != cluster_config_.cc_nodes_.end())
+    {
+        return find_it->second->ExpiryClock();
+    }
+    return 0;
+}
+
+uint64_t Sharder::LocalExpiryClock()
+{
+    std::shared_lock<std::shared_mutex> lk(cluster_cnf_mux_);
+
+    uint64_t clock = UINT64_MAX;
+    for (const auto &[ng_id, cc_node] : cluster_config_.cc_nodes_)
+    {
+        if (LeaderOrCandidateTerm(ng_id) >= 0 ||
+            (ng_id == native_ng_ && StandbyNodeTerm() > 0))
+        {
+            clock = std::min(clock, cc_node->ExpiryClock());
+        }
+    }
+    return clock == UINT64_MAX ? 0 : clock;
 }
 
 void Sharder::SetCommandLineOptions()

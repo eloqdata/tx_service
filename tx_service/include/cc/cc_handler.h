@@ -430,11 +430,14 @@ public:
      * @param tx_ng_id The coordinator's node group.
      * @param log_group_id UINT32_MAX to let the log agent's rule pick the log
      * group; 0 to pin the transaction to log group 0 (InitTxRequest).
+     * @param allow_during_recovery Whether to start the transaction also while
+     * this node still replays the node group's log (InitTxRequest).
      */
     virtual void NewTxn(CcHandlerResult<InitTxResult> &hres,
                         IsolationLevel iso_level,
                         NodeGroupId tx_ng_id,
-                        uint32_t log_group_id) = 0;
+                        uint32_t log_group_id,
+                        bool allow_during_recovery) = 0;
 
     /// <summary>
     /// Sets the commit timestamp of the input tx.

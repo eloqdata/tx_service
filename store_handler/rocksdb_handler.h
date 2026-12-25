@@ -64,15 +64,46 @@
 namespace EloqKV
 {
 
+/** Drops the expired records a compaction comes across. */
 class TTLCompactionFilter : public rocksdb::CompactionFilter
 {
 public:
+    /**
+     * @param expiry_clock The time by which records have expired, which the
+     * owner moves (txservice::Sharder::LocalExpiryClock()). Outlives the
+     * filter.
+     */
+    explicit TTLCompactionFilter(const std::atomic<uint64_t> &expiry_clock)
+        : expiry_clock_(expiry_clock)
+    {
+    }
+
     bool Filter(int level,
                 const rocksdb::Slice &key,
                 const rocksdb::Slice &existing_value,
                 std::string *new_value,
                 bool *value_changed) const override
     {
+        return Expired(existing_value,
+                       expiry_clock_.load(std::memory_order_relaxed));
+    }
+
+    /**
+     * @brief Whether a compaction drops a stored value: an object whose TTL
+     * has run out, or a stored delete (RocksDBHandler::SerializeDelete())
+     * whose time is over.
+     * @param existing_value The stored value.
+     * @param expiry_clock The latest expiration time, in milliseconds, of the
+     * records to drop; 0 to drop none.
+     */
+    static bool Expired(const rocksdb::Slice &existing_value,
+                        uint64_t expiry_clock)
+    {
+        if (expiry_clock == 0)
+        {
+            return false;
+        }
+
         // Ensure the value contains enough bytes to decode object type and the
         // ttl
         assert(existing_value.size() >=
@@ -80,9 +111,23 @@ public:
 
         bool is_deleted = existing_value[0];
 
+        if (is_deleted)
+        {
+            constexpr size_t expire_ts_offset =
+                sizeof(int8_t) + sizeof(int64_t);
+            uint64_t expire_ts = UINT64_MAX;
+            if (existing_value.size() >= expire_ts_offset + sizeof(expire_ts))
+            {
+                std::memcpy(&expire_ts,
+                            existing_value.data() + expire_ts_offset,
+                            sizeof(expire_ts));
+            }
+            return expire_ts <= expiry_clock;
+        }
+
         // Check if the 10th byte of the value matches
         // RedisObjectType::TTL*
-        if (!existing_value.empty() && !is_deleted)
+        if (!existing_value.empty())
         {
             assert(existing_value.size() > 10);
             EloqKV::RedisObjectType obj_type =
@@ -98,12 +143,7 @@ public:
                 uint64_t ttl;
                 std::memcpy(&ttl, existing_value.data() + 10, sizeof(uint64_t));
 
-                // Get the current timestamp in microseconds
-                auto current_timestamp =
-                    txservice::LocalCcShards::ClockTsInMillseconds();
-
-                // Check if the timestamp is smaller than the current timestamp
-                if (ttl < current_timestamp)
+                if (ttl <= expiry_clock)
                 {
                     return true;  // Mark the key for deletion
                 }
@@ -117,6 +157,9 @@ public:
     {
         return "TTLCompactionFilter";
     }
+
+private:
+    const std::atomic<uint64_t> &expiry_clock_;
 };
 
 // RocksDBEventListener is used to listen the flush event of RocksDB for
@@ -299,6 +342,15 @@ public:
         return true;
     }
 
+    /**
+     * @brief Such a delete is stored with its commit timestamp
+     * (SerializeDelete()); see DataStoreHandler::KeepsRecoveryDeletes().
+     */
+    bool KeepsRecoveryDeletes() const override
+    {
+        return true;
+    }
+
     // Decouples UpsertTable from TableSchema, which is ephemeral during DDL
     // replay from the commit log on non-shared storage.
     void UpsertTableInternal(
@@ -373,8 +425,26 @@ public:
               uint64_t &version_ts,
               const txservice::TableSchema *table_schema) override;
 
+    /**
+     * @brief Encodes an object for the data store: a deleted flag, which is
+     * not set, the commit timestamp, and the object.
+     * @param flush_rec The object's flush record.
+     * @param[out] buf The stored value.
+     */
     static void SerializeFlushRecord(const txservice::FlushRecord &flush_rec,
                                      std::vector<char> &buf);
+
+    /**
+     * @brief Encodes a deleted key that stays in the data store for a while:
+     * the deleted flag, the delete's commit timestamp, and the time from which
+     * TTLCompactionFilter drops it.
+     * @param commit_ts The delete's commit timestamp.
+     * @param expire_ts The expiration time in milliseconds.
+     * @param[out] buf The stored value.
+     */
+    static void SerializeDelete(uint64_t commit_ts,
+                                uint64_t expire_ts,
+                                std::vector<char> &buf);
     static void DeserializeRecord(const char *payload,
                                   const size_t payload_size,
                                   std::string &rec_str,
@@ -579,6 +649,27 @@ public:
     virtual void Shutdown() = 0;
 
 protected:
+    /**
+     * @brief Adds what a flush does to one key to a write batch: a put of the
+     * object, or a delete if the key was deleted.
+     *
+     * An object that has expired is put like any other: compactions drop it
+     * once the log has no more updates of it to replay (expiry_clock_). A flush
+     * during recovery stores a delete instead of removing the key, for the
+     * replay may still bring older records of it
+     * (txservice::RecoveryDeleteExpireTs()).
+     *
+     * @param cfh The table's column family.
+     * @param flush_rec The key's flush record.
+     * @param during_recovery Whether the flush runs during recovery.
+     * @param[in,out] write_batch The write batch.
+     * @return The size of the added key and value.
+     */
+    static size_t AddFlushRecord(rocksdb::ColumnFamilyHandle *cfh,
+                                 const txservice::FlushRecord &flush_rec,
+                                 bool during_recovery,
+                                 rocksdb::WriteBatch &write_batch);
+
     virtual bool StartDB(bool is_ng_leader,
                          uint32_t *next_leader = nullptr) = 0;
 
@@ -634,6 +725,12 @@ protected:
     std::unique_ptr<txservice::TxWorkerPool> query_worker_pool_;
     std::shared_mutex db_mux_;
     std::mutex ddl_mux_;
+    /**
+     * The time by which compactions decide what has expired
+     * (txservice::Sharder::LocalExpiryClock()), as of the latest flush. 0 from
+     * the start of the database to the first flush: nothing has.
+     */
+    std::atomic<uint64_t> expiry_clock_{0};
     // Worker that replace snapshot, load snapshot, delete expired snapshot.
     // These operations must be done in sequence.
     std::unique_ptr<txservice::TxWorkerPool> db_manage_worker_;

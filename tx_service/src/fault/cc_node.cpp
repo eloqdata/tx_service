@@ -26,6 +26,7 @@
 #include <bthread/bthread.h>
 #include <bthread/mutex.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <iostream>
@@ -240,7 +241,226 @@ bool CcNode::UpdateCkptTs(uint64_t new_ckpt_ts)
         success = last_ckpt_ts_.compare_exchange_weak(
             expected_old_value, new_ckpt_ts, std::memory_order_relaxed);
     }
+    if (success && ng_id_ == Sharder::Instance().NativeNodeGroup() &&
+        Sharder::Instance().StandbyNodeTerm() > 0)
+    {
+        // The checkpoint makes entries of a standby evictable and covers
+        // writes that wait for memory.
+        RunOnEveryShard([](CcShard &ccs) { ccs.RecheckParkedRequests(); });
+    }
     return success;
+}
+
+void CcNode::UpdateLogCkptTs(uint64_t ckpt_ts)
+{
+    uint64_t current = log_ckpt_ts_.load(std::memory_order_relaxed);
+    while (ckpt_ts > current &&
+           !log_ckpt_ts_.compare_exchange_weak(
+               current, ckpt_ts, std::memory_order_relaxed))
+    {
+    }
+}
+
+uint64_t CcNode::ExpiryClock() const
+{
+    Sharder &sharder = Sharder::Instance();
+    const bool serving =
+        sharder.LeaderTerm(ng_id_) >= 0 ||
+        (ng_id_ == sharder.NativeNodeGroup() && sharder.StandbyNodeTerm() > 0);
+    if (!serving)
+    {
+        return 0;
+    }
+    // A standby with a data store of its own checkpoints at its own pace, and
+    // its copy may trail what the log has recorded.
+    const uint64_t ckpt_ms =
+        std::min(log_ckpt_ts_.load(std::memory_order_relaxed),
+                 last_ckpt_ts_.load(std::memory_order_relaxed)) /
+        1000;
+    // An object still counts as alive in the millisecond it expires at.
+    return ckpt_ms > 0 ? ckpt_ms - 1 : 0;
+}
+
+void CcNode::RunOnEveryShard(const std::function<void(CcShard &)> &task)
+{
+    const size_t core_cnt = local_cc_shards_.Count();
+    WaitableCc task_cc(
+        [&task](CcShard &ccs)
+        {
+            task(ccs);
+            return true;
+        },
+        core_cnt);
+    for (size_t core_id = 0; core_id < core_cnt; ++core_id)
+    {
+        local_cc_shards_.EnqueueCcRequest(core_id, &task_cc);
+    }
+    task_cc.Wait();
+}
+
+void CcNode::EndStandbySubscription()
+{
+    RunOnEveryShard(
+        [](CcShard &ccs)
+        {
+            for (auto &[grp_id, grp_info] : ccs.GetStandbysequenceGrps())
+            {
+                if (grp_info.subscribed_)
+                {
+                    // Unsubscribe to reject incoming data.
+                    grp_info.Unsubscribe();
+                }
+            }
+            ccs.DequeueWaitListAfterSchemaUpdated();
+            ccs.RecheckParkedRequests();
+        });
+}
+
+bool CcNode::RegisterTermWithLog(int64_t term,
+                                 uint64_t &log_ckpt_ts,
+                                 uint64_t &log_op_ts)
+{
+    constexpr uint64_t kLogAnswerTimeoutUs = 30'000'000;
+    const uint64_t give_up_at = LocalCcShards::ClockTs() + kLogAnswerTimeoutUs;
+    return Sharder::Instance().RegisterTermWithLog(
+        ng_id_,
+        term,
+        [this, term, give_up_at]
+        {
+            return stopped_term_.load(std::memory_order_acquire) >= term ||
+                   LocalCcShards::ClockTs() > give_up_at;
+        },
+        log_ckpt_ts,
+        log_op_ts);
+}
+
+std::optional<bool> CcNode::CanLeadFromOwnStore(
+    std::optional<uint64_t> log_ckpt_ts)
+{
+    store::DataStoreHandler *store_hd = local_cc_shards_.store_hd_;
+    Sharder &sharder = Sharder::Instance();
+    const bool others = !sharder.OtherCandidates(ng_id_).empty();
+    std::optional<bool> has_full_copy;
+    if (!store_hd->ReadHasFullCopy(ng_id_, has_full_copy))
+    {
+        has_full_copy = false;
+    }
+    else if (!has_full_copy.has_value())
+    {
+        // This node has neither led nor followed yet. What it has is its own,
+        // but it may be the empty store of a new standby, whose primary has
+        // data that the log knows nothing of. So only the preferred leader, or
+        // the only node that can lead, starts the group.
+        if (others && !sharder.IsPreferredLeader(ng_id_))
+        {
+            has_full_copy = false;
+        }
+        else if (store_hd->HasStoredData(ng_id_))
+        {
+            has_full_copy = true;
+        }
+        else if (log_ckpt_ts.has_value())
+        {
+            has_full_copy = *log_ckpt_ts == 0;
+        }
+        else
+        {
+            return std::nullopt;
+        }
+        // Holds from now on: also when this node comes back as a standby.
+        has_full_copy =
+            *has_full_copy && store_hd->WriteHasFullCopy(ng_id_, true);
+    }
+    if (!*has_full_copy && !others)
+    {
+        LOG(ERROR) << "Node " << node_id_ << " leads ng#" << ng_id_
+                   << " although its data store is not complete: no other node "
+                   << "can lead";
+        return true;
+    }
+    return has_full_copy;
+}
+
+void CcNode::StopFollowing(int64_t term)
+{
+    // Mark that this node is becoming leader so that new standby messages
+    // will be discarded, and received ones wait neither for memory nor for
+    // the old primary.
+    Sharder::Instance().SetStandbyBecomingLeaderNodeTerm(term);
+    EndStandbySubscription();
+
+    // Wait for all received standby requests to complete execution.
+    uint64_t inflight_stanbdy_req_cnt =
+        Sharder::Instance().InflightStandbyReqCount();
+    while (inflight_stanbdy_req_cnt > 0)
+    {
+        bthread_usleep(100);
+        inflight_stanbdy_req_cnt =
+            Sharder::Instance().InflightStandbyReqCount();
+    }
+
+    // Standby pins the node group when processing DDL to avoid leaving
+    // inconsistent state caused by term change during DDL. Wait until all
+    // pins are cleared on this ng before clearing the standby term.
+    WaitUntilUnpinned();
+
+    // no longer subscribed to previous term
+    Sharder::Instance().SetStandbyNodeTerm(-1);
+    Sharder::Instance().SetCandidateStandbyNodeTerm(-1);
+    // Invalidate both standby term caches before erasing the native NG.
+    // A delayed checkpoint callback then revalidates to false while
+    // holding the metrics-state mutex and cannot recreate this tenure.
+    Sharder::Instance().GetCheckpointer()->ClearCheckpointMetricsForNodeGroup(
+        ng_id_);
+    Sharder::Instance().SetStandbyBecomingLeaderNodeTerm(-1);
+}
+
+bool CcNode::CanKeepStandbyMemory(int64_t term,
+                                  uint64_t log_ckpt_ts,
+                                  uint64_t log_op_ts)
+{
+    std::atomic<uint64_t> consistent_ts{UINT64_MAX};
+    std::atomic<bool> unforwarded_data{false};
+    RunOnEveryShard(
+        [this, &consistent_ts, &unforwarded_data](CcShard &ccs)
+        {
+            const uint64_t shard_ts = ccs.MinLastStandbyConsistentTs();
+            uint64_t min_ts = consistent_ts.load(std::memory_order_relaxed);
+            while (shard_ts < min_ts &&
+                   !consistent_ts.compare_exchange_weak(
+                       min_ts, shard_ts, std::memory_order_relaxed))
+            {
+            }
+            if (ccs.HoldsUnforwardedData(ng_id_))
+            {
+                unforwarded_data.store(true, std::memory_order_relaxed);
+            }
+        });
+    // 0 if the primary has sent no timestamp since the subscription. The memory
+    // is still good then if the log has no checkpoint and replays everything.
+    const uint64_t memory_ts = consistent_ts.load(std::memory_order_relaxed);
+    const uint64_t config_version = Sharder::Instance().ClusterConfigVersion();
+    const bool keep = memory_ts >= log_ckpt_ts && memory_ts >= log_op_ts &&
+                      !unforwarded_data &&
+                      config_version == subscribed_config_version_;
+    LOG(INFO) << "Standby of ng#" << ng_id_ << (keep ? " keeps" : " drops")
+              << " its memory at term " << term
+              << ": it holds every write up to " << memory_ts
+              << ", the log's last checkpoint is " << log_ckpt_ts
+              << ", its newest multi-stage operation "
+              << (log_op_ts == UINT64_MAX ? "is unfinished"
+                                          : std::to_string(log_op_ts))
+              << (unforwarded_data ? ", it holds tables that are not forwarded"
+                                   : "")
+              << ", cluster config version " << subscribed_config_version_
+              << " at the subscription, " << config_version << " now";
+    return keep;
+}
+
+void CcNode::WaitUntilUnpinned()
+{
+    std::unique_lock lk(pinning_threads_mux_);
+    pinning_threads_cv_.wait(lk, [this] { return pinning_threads_ == 0; });
 }
 
 /**
@@ -336,24 +556,87 @@ bool CcNode::OnLeaderStart(int64_t term,
         return true;
     }
 
+    // Whether this node's data store is on its own disks, and it is the
+    // primary's task to keep it up to date (store::BackupPusher).
+    const bool has_own_store =
+        !txservice_skip_kv && local_cc_shards_.store_hd_->PushesToBackups();
     int64_t prev_standby_term = Sharder::Instance().StandbyNodeTerm();
     int64_t prev_candidate_standby_term =
         Sharder::Instance().CandidateStandbyNodeTerm();
-    int64_t prev_subsribe_term = PrimaryTermFromStandbyTerm(prev_standby_term);
 
     if (prev_candidate_standby_term > 0)
     {
         // no longer subscribed to previous term
         assert(prev_standby_term < 0);
         Sharder::Instance().SetCandidateStandbyNodeTerm(-1);
-        LOG(INFO) << "Candidate standby cannot escalate to leader";
-        // A new leader has been elected. The cache needs to be cleared since
-        // it is no longer valid.
+        // The cache holds only the writes since this node subscribed, without
+        // the checkpoint they build on. Drop it.
+        EndStandbySubscription();
+        WaitUntilUnpinned();
         ClearCcNodeGroupData();
 
-        // transfer leader to next node
-        retry = false;
-        return false;
+        if (!has_own_store &&
+            !local_cc_shards_.store_hd_->OpensWithoutPrimary())
+        {
+            // The local data store misses what the primary had yet to send:
+            // transfer leader to next node.
+            LOG(INFO) << "Candidate standby cannot escalate to leader";
+            retry = false;
+            return false;
+        }
+        LOG(INFO) << "Candidate standby of ng#" << ng_id_
+                  << " becomes the leader at term " << term
+                  << " from the last checkpoint";
+    }
+
+    // Before the data store is opened: RegisterTermWithLog() says why.
+    uint64_t log_ckpt_ts = 0;
+    uint64_t log_op_ts = 0;
+    const bool term_registered =
+        !txservice_skip_wal &&
+        RegisterTermWithLog(term, log_ckpt_ts, log_op_ts);
+
+    if (has_own_store)
+    {
+        const std::optional<bool> can_lead =
+            CanLeadFromOwnStore(term_registered || txservice_skip_wal
+                                    ? std::optional<uint64_t>(log_ckpt_ts)
+                                    : std::nullopt);
+        if (!can_lead.has_value())
+        {
+            LOG(WARNING) << "Leader start of ng#" << ng_id_ << " at term "
+                         << term << " waits for the log service";
+            retry = true;
+            return false;
+        }
+        if (!*can_lead)
+        {
+            LOG(WARNING) << "Node " << node_id_ << " cannot lead ng#" << ng_id_
+                         << " at term " << term
+                         << ": its data store is not complete";
+            retry = false;
+            return false;
+        }
+        if (prev_standby_term < 0)
+        {
+            // The last checkpoint of an earlier time as the leader says
+            // nothing about the data store that this node has now.
+            last_ckpt_ts_.store(log_ckpt_ts, std::memory_order_relaxed);
+        }
+    }
+
+    // Whether this node keeps the memory it had as a standby.
+    bool memory_kept = false;
+    if (prev_standby_term > 0 && !txservice_skip_wal && !term_registered)
+    {
+        // An older leader's checkpoint may still be recorded, so nothing may
+        // be loaded before the replay starts. Applying a received write loads
+        // its object: finish that with the store as it is.
+        LOG(WARNING) << "Standby of ng#" << ng_id_ << " drops its memory at "
+                     << "term " << term
+                     << ": a log group did not register the term";
+        StopFollowing(term);
+        ClearCcNodeGroupData();
     }
 
     if (!txservice_skip_kv)
@@ -366,66 +649,25 @@ bool CcNode::OnLeaderStart(int64_t term,
         }
     }
 
-    if (prev_standby_term > 0)
+    if (prev_standby_term > 0 && (txservice_skip_wal || term_registered))
     {
-        // Mark that this node is becoming leader so that new standby messages
-        // will be discarded.
-        Sharder::Instance().SetStandbyBecomingLeaderNodeTerm(term);
-
-        size_t core_cnt = local_cc_shards_.Count();
-        WaitableCc sub_cc(
-            [](CcShard &ccs)
-            {
-                auto &grps = ccs.GetStandbysequenceGrps();
-                for (auto &[grp_id, grp_info] : grps)
-                {
-                    if (grp_info.subscribed_)
-                    {
-                        // Unsubscribe to reject incoming data.
-                        grp_info.Unsubscribe();
-                    }
-                }
-
-                return true;
-            },
-            core_cnt);
-
-        for (uint32_t core_id = 0; core_id < core_cnt; core_id++)
+        StopFollowing(term);
+        memory_kept = txservice_skip_wal ||
+                      CanKeepStandbyMemory(term, log_ckpt_ts, log_op_ts);
+        if (!memory_kept)
         {
-            local_cc_shards_.EnqueueCcRequest(core_id, &sub_cc);
+            ClearCcNodeGroupData();
         }
-        sub_cc.Wait();
-
-        // We need to wait for all received standby requests to complete
-        // execution, so that no buffered command is left on the cc entry.
-        uint64_t inflight_stanbdy_req_cnt =
-            Sharder::Instance().InflightStandbyReqCount();
-        while (inflight_stanbdy_req_cnt > 0)
-        {
-            bthread_usleep(100);
-            inflight_stanbdy_req_cnt =
-                Sharder::Instance().InflightStandbyReqCount();
-        }
-
-        // Standby pins the node group when processing DDL to avoid leaving
-        // inconsistent state caused by term change during DDL. Wait until all
-        // pins are cleared on this ng before clearing the standby term.
-        {
-            std::unique_lock lk(pinning_threads_mux_);
-            pinning_threads_cv_.wait(lk,
-                                     [this] { return pinning_threads_ == 0; });
-        }
-
-        // no longer subscribed to previous term
-        Sharder::Instance().SetStandbyNodeTerm(-1);
-        Sharder::Instance().SetCandidateStandbyNodeTerm(-1);
-        // Invalidate both standby term caches before erasing the native NG.
-        // A delayed checkpoint callback then revalidates to false while
-        // holding the metrics-state mutex and cannot recreate this tenure.
-        Sharder::Instance()
-            .GetCheckpointer()
-            ->ClearCheckpointMetricsForNodeGroup(ng_id_);
-        Sharder::Instance().SetStandbyBecomingLeaderNodeTerm(-1);
+    }
+    if (memory_kept)
+    {
+        RunOnEveryShard([this](CcShard &ccs)
+                        { ccs.SettleStandbyMemory(ng_id_); });
+    }
+    if (has_own_store)
+    {
+        Sharder::Instance().GetCheckpointer()->GetBackupPusher().OnLeaderStart(
+            ng_id_, term);
     }
 
     {
@@ -451,69 +693,27 @@ bool CcNode::OnLeaderStart(int64_t term,
     LOG(INFO) << "CC node " << node_id_ << " becomes the leader of ng#"
               << ng_id_ << ". Term: " << term;
 
-    bool cache_survivied = false;
-    if (ng_id_ == Sharder::Instance().NativeNodeGroup() &&
-        prev_subsribe_term > 0)
+    if (memory_kept && !txservice_skip_kv &&
+        local_cc_shards_.store_hd_->IsSharedStorage())
     {
-        if (!txservice_skip_wal)
+        // Update ckpt ts of cache. since for non-shared kv, each standby
+        // does its own ckpt and already has ckpt ts set.
+        uint16_t core_cnt = local_cc_shards_.Count();
+        // The last checkpoint the data store of this node has: what came after
+        // it is still to be flushed.
+        uint64_t stored_ckpt_ts = last_ckpt_ts_.load(std::memory_order_relaxed);
+        if (has_own_store || local_cc_shards_.store_hd_->OpensWithoutPrimary())
         {
-            // If node was a follower, we can keep
-            // the cache and replay from the consistent ts of in memory
-            // cache.
-            bthread::Mutex mux;
-            uint64_t last_consistent_ts = UINT64_MAX;
-            WaitableCc get_consistent_ts_cc(
-                [&mux, &last_consistent_ts](CcShard &ccs)
-                {
-                    uint64_t shard_ts = ccs.MinLastStandbyConsistentTs();
-                    std::unique_lock<bthread::Mutex> lk(mux);
-                    last_consistent_ts = std::min(last_consistent_ts, shard_ts);
-                    return true;
-                },
-                local_cc_shards_.Count());
-            // Get the last consistent ts of the in memory cache and replay
-            // from then.
-            for (uint16_t core_id = 0; core_id < local_cc_shards_.Count();
-                 core_id++)
-            {
-                local_cc_shards_.EnqueueToCcShard(core_id,
-                                                  &get_consistent_ts_cc);
-            }
-            get_consistent_ts_cc.Wait();
-
-            if (last_consistent_ts != UINT64_MAX && last_consistent_ts != 0)
-            {
-                cache_survivied = true;
-                replay_start_ts = last_consistent_ts + 1;
-            }
+            stored_ckpt_ts = std::max(stored_ckpt_ts, log_ckpt_ts);
         }
-        else
+        EscalateStandbyCcmCc escalate_cc(core_cnt, stored_ckpt_ts);
+        for (uint16_t core_id = 0; core_id < core_cnt; ++core_id)
         {
-            cache_survivied = true;
+            local_cc_shards_.EnqueueCcRequest(core_id, &escalate_cc);
         }
-
-        if (!cache_survivied)
-        {
-            //  if cache does not survive to the next term, clear ccm.
-            ClearCcNodeGroupData();
-            replay_start_ts = 0;
-        }
-        else if (!txservice_skip_kv &&
-                 local_cc_shards_.store_hd_->IsSharedStorage())
-        {
-            // Update ckpt ts of cache. since for non-shared kv, each standby
-            // does its own ckpt and already has ckpt ts set.
-            uint16_t core_cnt = local_cc_shards_.Count();
-            cache_survivied = true;
-            EscalateStandbyCcmCc escalate_cc(core_cnt, last_ckpt_ts_);
-            for (uint16_t core_id = 0; core_id < core_cnt; ++core_id)
-            {
-                local_cc_shards_.EnqueueCcRequest(core_id, &escalate_cc);
-            }
-            escalate_cc.Wait();
-            // Notify checkpointer to flush the updated cache
-            local_cc_shards_.NotifyCheckPointer();
-        }
+        escalate_cc.Wait();
+        // Notify checkpointer to flush the updated cache
+        local_cc_shards_.NotifyCheckPointer();
     }
 
     if (!local_cc_shards_.IsRangeBucketsInitialized(ng_id_))
@@ -530,20 +730,28 @@ bool CcNode::OnLeaderStart(int64_t term,
     // when kv is enabled, and cache replacement is disabled, then load all
     // datas from kv
     if (!txservice_skip_kv && !txservice_enable_cache_replacement &&
-        !cache_survivied)
+        !memory_kept)
     {
         local_cc_shards_.store_hd_->RestoreTxCache(ng_id_, term);
     }
 
-    // Ready to replay: ask the log groups to ship this term's log. Only this
-    // node asks; the log replay service asks again for a log group that does
-    // not answer.
+    // Ready to replay: ask the log groups to ship this term's log, from the
+    // last checkpoint. Only this node asks; the log replay service asks again
+    // for a log group that does not answer.
+    replay_start_ts = 0;
     Sharder::Instance().RequestLogReplay(ng_id_, term, replay_start_ts);
     return true;
 }
 
 bool CcNode::OnLeaderStop(int64_t term)
 {
+    int64_t stopped_term = stopped_term_.load(std::memory_order_relaxed);
+    while (stopped_term < term &&
+           !stopped_term_.compare_exchange_weak(
+               stopped_term, term, std::memory_order_acq_rel))
+    {
+    }
+
     bool expected = false;
     if (!is_processing_.compare_exchange_strong(
             expected, true, std::memory_order_acq_rel))
@@ -571,6 +779,9 @@ bool CcNode::OnLeaderStop(int64_t term)
     // tenure after cleanup.
     Sharder::Instance().GetCheckpointer()->ClearCheckpointMetricsForNodeGroup(
         ng_id_);
+    // Before the data store is closed: no push may use it any more.
+    Sharder::Instance().GetCheckpointer()->GetBackupPusher().OnLeaderStop(
+        ng_id_);
 
     if (!txservice_skip_kv)
     {
@@ -591,10 +802,7 @@ bool CcNode::OnLeaderStop(int64_t term)
               << ng_id_ << ".";
 
     // Wait for data unpin then clear all node_group data
-    {
-        std::unique_lock lk(pinning_threads_mux_);
-        pinning_threads_cv_.wait(lk, [this] { return pinning_threads_ == 0; });
-    }
+    WaitUntilUnpinned();
     ClearCcNodeGroupData();
     if (metrics::enable_metrics)
     {
@@ -633,6 +841,7 @@ bool CcNode::Failover(const std::string &target_host,
     {
         error_message =
             "ERR failover failed because this node is no longer leader";
+        is_processing_.store(false, std::memory_order_release);
         return false;
     }
     is_processing_.store(false, std::memory_order_release);
@@ -878,6 +1087,46 @@ bool CcNode::PromoteStandbyTermIfCandidate(int64_t standby_term)
     return true;
 }
 
+bool CcNode::InstallCheckpoint(int64_t standby_term,
+                               const std::string &copy_name,
+                               const std::string &pushed,
+                               bool &following)
+{
+    const auto follows = [standby_term]
+    {
+        return Sharder::Instance().StandbyNodeTerm() == standby_term ||
+               Sharder::Instance().CandidateStandbyNodeTerm() == standby_term;
+    };
+    bool expected = false;
+    while (!is_processing_.compare_exchange_strong(
+        expected, true, std::memory_order_acq_rel))
+    {
+        following = follows();
+        if (!following)
+        {
+            return false;
+        }
+        bthread_usleep(100);
+        expected = false;
+    }
+    std::shared_ptr<void> defer_release(
+        nullptr,
+        [this](void *)
+        { is_processing_.store(false, std::memory_order_release); });
+
+    following = follows();
+    if (!following)
+    {
+        return false;
+    }
+    store::DataStoreHandler *store_hd = local_cc_shards_.store_hd_;
+    if (!copy_name.empty())
+    {
+        return store_hd->PrepareCopy(copy_name);
+    }
+    return pushed.empty() || store_hd->InstallPushed(ng_id_, pushed);
+}
+
 void CcNode::ClearCcNodeGroupData()
 {
     uint16_t core_cnt = local_cc_shards_.Count();
@@ -936,11 +1185,7 @@ void CcNode::SubscribePrimaryNode(uint32_t leader_node_id,
         else
         {
             // Wait for data unpin then clear all node_group data
-            {
-                std::unique_lock lk(pinning_threads_mux_);
-                pinning_threads_cv_.wait(
-                    lk, [this] { return pinning_threads_ == 0; });
-            }
+            WaitUntilUnpinned();
 
             // clean old term ccm cache since this node was following on an
             // older term
@@ -978,6 +1223,10 @@ void CcNode::SubscribePrimaryNode(uint32_t leader_node_id,
             }
         }
     }
+    // Writes of an earlier subscription that wait for memory or for a newer
+    // schema would hold their memory through the new one. Release them: with
+    // no standby term set, they are discarded.
+    EndStandbySubscription();
 
     if (!resubscribe &&
         Sharder::Instance().LeaderNodeId(ng_id_) != leader_node_id)
@@ -1070,18 +1319,6 @@ void CcNode::SubscribePrimaryNode(uint32_t leader_node_id,
             &cntl, &start_follow_req, &start_follow_resp, nullptr);
     }
 
-#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    if (!txservice_skip_kv && store_hd != nullptr)
-    {
-        store_hd->SetStandbySnapshotPayload(ng_id_,
-                                            start_follow_resp.snapshot_path());
-        DLOG(INFO)
-            << "SubscribePrimaryNode set standby snapshot payload, ng_id="
-            << ng_id_ << ", leader_node_id=" << leader_node_id
-            << ", payload=" << start_follow_resp.snapshot_path();
-    }
-#endif
-
     expected = false;
     while (!is_processing_.compare_exchange_strong(
         expected, true, std::memory_order_acq_rel))
@@ -1144,6 +1381,7 @@ void CcNode::SubscribePrimaryNode(uint32_t leader_node_id,
         local_cc_shards_.EnqueueCcRequest(core_id, &sub_cc);
     }
     sub_cc.Wait();
+    subscribed_config_version_ = Sharder::Instance().ClusterConfigVersion();
     // Initialize bucket info.
 
     // TODO(lzx): fetch ng_configs from LeaderNode if storage is not shared
@@ -1422,6 +1660,8 @@ bool CcNode::WaitForShardSyncWithRetry(const size_t shard_idx,
             return true;
         }
 
+        // Writes of this processing round may still wait to be sent.
+        shard.FlushStandbyMessages();
         uint64_t standby_seq_id = shard.GetStandbyLag(target_node_id);
         uint64_t leader_latest_seq = shard.GetNextForwardSequnceId() - 1;
 

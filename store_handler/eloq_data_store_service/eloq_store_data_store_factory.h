@@ -83,6 +83,13 @@ public:
         return ds;
     }
 
+    /**
+     * @brief Finds the largest term of a data shard's data; see
+     * DataStoreFactory::LargestTerm(). In cloud mode it starts the store, to
+     * read the shared storage.
+     */
+    bool LargestTerm(uint32_t shard_id, int64_t &term) override;
+
     DataStoreFactoryType DataStoreType() const override
     {
         return DataStoreFactoryType::ELOQSTORE_FACTORY;
@@ -138,22 +145,21 @@ public:
         return !eloq_store_configs_.eloqstore_configs_.cloud_store_path.empty();
     }
 
-    void UpdateStandbyMasterStorePaths(
-        const std::vector<std::string> &store_paths,
-        const std::vector<uint64_t> &store_path_weights)
+    /**
+     * @brief The configuration of the store.
+     * @return The configuration.
+     */
+    const EloqStoreConfig &Config() const
     {
-        eloq_store_configs_.eloqstore_configs_.standby_master_store_paths =
-            store_paths;
-        eloq_store_configs_.eloqstore_configs_
-            .standby_master_store_path_weights = store_path_weights;
+        return eloq_store_configs_;
     }
 
-    void UpdateStandbyMasterAddr(const std::string &standby_master_addr)
-    {
-        eloq_store_configs_.eloqstore_configs_.standby_master_addr =
-            standby_master_addr;
-    }
-
+    /**
+     * @brief Whether the store keeps the leader term in its file names, as it
+     * must when several nodes write copies of one data shard in turn. Has no
+     * effect once the store has started.
+     * @param enable Whether it does.
+     */
     void SetEnableLocalStandby(bool enable)
     {
         eloq_store_configs_.eloqstore_configs_.enable_local_standby = enable;
@@ -172,9 +178,9 @@ private:
     /**
      * @brief Builds and starts the store on the first call (StartInstance:
      * the store paths are opened and the worker shards built, with no data
-     * shard attached yet). The options are fixed then, including the standby
-     * settings; later changes to them reach the running store through
-     * EloqStoreDataStore::UpdateStandbyMaster*.
+     * shard attached yet). The options are fixed then. Local files with terms
+     * in their names turn enable_local_standby on: without it the store only
+     * looks for files of term 0.
      * @return Whether the store is running.
      */
     bool EnsureStoreStarted();

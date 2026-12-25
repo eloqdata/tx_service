@@ -25,7 +25,6 @@
 #include <tx_worker_pool.h>
 
 #include <atomic>
-#include <chrono>
 #include <deque>
 #include <string>
 #include <thread>
@@ -77,7 +76,9 @@ public:
      * @param standby_node_term Standby's term ((primary_term << 32) |
      * subscribe_id).
      * @param active_tx_max_ts Maximum active write-tx timestamp observed at
-     * subscription time.
+     * subscription time. If the standby gets a copy of the data store without a
+     * flush (DataStoreHandler::PushesToBackups()), the time of the subscription
+     * if that is later.
      */
     void RegisterSubscriptionBarrier(uint32_t standby_node_id,
                                      int64_t standby_node_term,
@@ -142,36 +143,19 @@ private:
     bool GetCompletedSnapshotTsLocked(uint32_t standby_node_id,
                                       int64_t standby_node_term,
                                       uint64_t *standby_snapshot_ts) const;
-    void TrackSnapshotLocked(uint32_t ng_id, uint64_t snapshot_ts);
-    void CollectExpiredSnapshotsLocked(
-        std::chrono::system_clock::time_point now,
-        std::vector<std::pair<uint32_t, uint64_t>> *snapshots_to_delete);
-    std::chrono::system_clock::time_point NextSnapshotCleanupDeadlineLocked()
-        const;
 #endif
     void MarkSnapshotSyncCompletedLocked(uint32_t standby_node_id,
                                          int64_t standby_node_term,
                                          uint64_t standby_snapshot_ts);
     void EraseSnapshotSyncCompletedByNodeLocked(uint32_t standby_node_id);
-#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    void EraseSnapshotSyncCompletedBySnapshotTsLocked(uint64_t snapshot_ts);
-#endif
 
     struct PendingSnapshotSyncTask
     {
         txservice::remote::StorageSnapshotSyncRequest req;
         uint64_t subscription_active_tx_max_ts{0};
+        /** The checkpoint that the standby can start from. */
+        uint64_t ckpt_ts_{0};
     };
-
-#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    struct SnapshotCleanupEntry
-    {
-        uint32_t ng_id{0};
-        uint64_t snapshot_ts{0};
-        std::chrono::system_clock::time_point expire_at{};
-    };
-
-#endif
 
     SnapshotManager() = default;
     ~SnapshotManager() = default;
@@ -197,10 +181,10 @@ private:
     std::unordered_map<uint32_t, std::unordered_map<int64_t, uint64_t>>
         subscription_barrier_;
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    // standby node id -> (completed standby term -> standby snapshot ts)
+    // standby node id -> (completed standby term -> the snapshot_ts that the
+    // standby was told, for telling it again)
     std::unordered_map<uint32_t, std::unordered_map<int64_t, uint64_t>>
         completed_snapshot_term_and_ts_;
-    std::deque<SnapshotCleanupEntry> snapshot_cleanup_queue_;
 #else
     // standby node id -> completed standby terms
     std::unordered_map<uint32_t, std::unordered_set<int64_t>>

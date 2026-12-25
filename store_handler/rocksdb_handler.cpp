@@ -383,39 +383,69 @@ void RocksDBHandler::ScheduleTimerTasks()
 void RocksDBHandler::SerializeFlushRecord(
     const txservice::FlushRecord &flush_rec, std::vector<char> &buf)
 {
-    if (flush_rec.payload_status_ != txservice::RecordStatus::Deleted)
+    assert(flush_rec.payload_status_ == txservice::RecordStatus::Normal);
+    int64_t commit_ts = flush_rec.commit_ts_;
+    int8_t deleted = 0;
+
+    const txservice::BlobTxRecord *rec =
+        dynamic_cast<const txservice::BlobTxRecord *>(flush_rec.Payload());
+    assert(rec != nullptr);
+    buf.resize(sizeof(int8_t) + sizeof(int64_t) + rec->value_.size());
+    char *p = buf.data();
+
+    // encode deleted
+    std::memcpy(p, &deleted, sizeof(int8_t));
+    p += sizeof(int8_t);
+    // encode version
+    std::memcpy(p, &commit_ts, sizeof(int64_t));
+    p += sizeof(int64_t);
+    std::memcpy(p, rec->value_.c_str(), rec->value_.size());
+}
+
+void RocksDBHandler::SerializeDelete(uint64_t commit_ts,
+                                     uint64_t expire_ts,
+                                     std::vector<char> &buf)
+{
+    const int8_t deleted = 1;
+    buf.resize(sizeof(deleted) + sizeof(commit_ts) + sizeof(expire_ts));
+    char *p = buf.data();
+    std::memcpy(p, &deleted, sizeof(deleted));
+    p += sizeof(deleted);
+    std::memcpy(p, &commit_ts, sizeof(commit_ts));
+    p += sizeof(commit_ts);
+    std::memcpy(p, &expire_ts, sizeof(expire_ts));
+}
+
+size_t RocksDBHandler::AddFlushRecord(rocksdb::ColumnFamilyHandle *cfh,
+                                      const txservice::FlushRecord &flush_rec,
+                                      bool during_recovery,
+                                      rocksdb::WriteBatch &write_batch)
+{
+    std::string rocksdb_key;
+    EncodeToKvKey(flush_rec.Key(), rocksdb_key);
+
+    std::vector<char> value;
+    if (flush_rec.payload_status_ == txservice::RecordStatus::Normal)
     {
-        int64_t commit_ts = flush_rec.commit_ts_;
-        int8_t deleted = 0;
+        SerializeFlushRecord(flush_rec, value);
+    }
+    else if (during_recovery)
+    {
+        SerializeDelete(flush_rec.commit_ts_,
+                        txservice::RecoveryDeleteExpireTs(flush_rec.commit_ts_),
+                        value);
+    }
 
-        const txservice::BlobTxRecord *rec =
-            dynamic_cast<const txservice::BlobTxRecord *>(flush_rec.Payload());
-        assert(rec != nullptr);
-        buf.resize(sizeof(int8_t) + sizeof(int64_t) + rec->value_.size());
-        char *p = buf.data();
-
-        // encode deleted
-        std::memcpy(p, &deleted, sizeof(int8_t));
-        p += sizeof(int8_t);
-        // encode version
-        std::memcpy(p, &commit_ts, sizeof(int64_t));
-        p += sizeof(int64_t);
-        std::memcpy(p, rec->value_.c_str(), rec->value_.size());
+    if (value.empty())
+    {
+        write_batch.Delete(cfh, rocksdb_key);
     }
     else
     {
-        buf.resize(sizeof(int8_t) + sizeof(int64_t));
-        char *p = buf.data();
-        int64_t commit_ts = flush_rec.commit_ts_;
-        int8_t deleted = 1;
-
-        // encode deleted
-        std::memcpy(p, &deleted, sizeof(int8_t));
-        p += sizeof(int8_t);
-        // encode version
-        std::memcpy(p, &commit_ts, sizeof(int64_t));
-        p += sizeof(int64_t);
+        write_batch.Put(
+            cfh, rocksdb_key, rocksdb::Slice(value.data(), value.size()));
     }
+    return rocksdb_key.size() + value.size();
 }
 
 void RocksDBHandler::DeserializeToTxRecord(const char *payload,
@@ -529,6 +559,9 @@ bool RocksDBHandler::PutAll(
         return true;
     }
 
+    expiry_clock_.store(txservice::Sharder::Instance().LocalExpiryClock(),
+                        std::memory_order_relaxed);
+
     if (yield_fptr != nullptr && resume_fptr != nullptr)
     {
         RocksDBWriteSyncCallback callback;
@@ -562,40 +595,17 @@ bool RocksDBHandler::PutAll(
                         callback.Notify(false);
                         return;
                     }
-                    uint64_t now =
-                        txservice::LocalCcShards::ClockTsInMillseconds();
                     for (auto &flush_task_entry : flush_task_entries)
                     {
+                        const auto &status =
+                            flush_task_entry->data_sync_task_->status_;
+                        const bool during_recovery =
+                            status != nullptr && status->during_recovery_;
                         for (auto &flush_rec :
                              *flush_task_entry->data_sync_vec_)
                         {
-                            txservice::TxKey key = flush_rec.Key();
-                            std::string rocksdb_key;
-                            EncodeToKvKey(key, rocksdb_key);
-
-                            if (flush_rec.payload_status_ ==
-                                    txservice::RecordStatus::Normal &&
-                                flush_rec.Payload()->GetTTL() > now)
-                            {
-                                std::vector<char> rec_buf;
-                                SerializeFlushRecord(flush_rec, rec_buf);
-                                write_batch_size += rocksdb_key.size();
-                                write_batch_size += rec_buf.size();
-                                write_batch.Put(
-                                    cfh,
-                                    rocksdb::Slice(rocksdb_key.data(),
-                                                   rocksdb_key.size()),
-                                    rocksdb::Slice(rec_buf.data(),
-                                                   rec_buf.size()));
-                            }
-                            else
-                            {
-                                write_batch_size += rocksdb_key.size();
-                                write_batch.Delete(
-                                    cfh,
-                                    rocksdb::Slice(rocksdb_key.data(),
-                                                   rocksdb_key.size()));
-                            }
+                            write_batch_size += AddFlushRecord(
+                                cfh, flush_rec, during_recovery, write_batch);
 
                             if (write_batch_size >= batch_write_size_)
                             {
@@ -679,35 +689,15 @@ bool RocksDBHandler::PutAll(
                        << kv_cf_name;
             return false;
         }
-        uint64_t now = txservice::LocalCcShards::ClockTsInMillseconds();
         for (auto &flush_task_entry : flush_task_entries)
         {
+            const auto &status = flush_task_entry->data_sync_task_->status_;
+            const bool during_recovery =
+                status != nullptr && status->during_recovery_;
             for (auto &flush_rec : *flush_task_entry->data_sync_vec_)
             {
-                txservice::TxKey key = flush_rec.Key();
-                std::string rocksdb_key;
-                EncodeToKvKey(key, rocksdb_key);
-
-                if (flush_rec.payload_status_ ==
-                        txservice::RecordStatus::Normal &&
-                    flush_rec.Payload()->GetTTL() > now)
-                {
-                    std::vector<char> rec_buf;
-                    SerializeFlushRecord(flush_rec, rec_buf);
-                    write_batch_size += rocksdb_key.size();
-                    write_batch_size += rec_buf.size();
-                    write_batch.Put(
-                        cfh,
-                        rocksdb::Slice(rocksdb_key.data(), rocksdb_key.size()),
-                        rocksdb::Slice(rec_buf.data(), rec_buf.size()));
-                }
-                else
-                {
-                    write_batch_size += rocksdb_key.size();
-                    write_batch.Delete(
-                        cfh,
-                        rocksdb::Slice(rocksdb_key.data(), rocksdb_key.size()));
-                }
+                write_batch_size += AddFlushRecord(
+                    cfh, flush_rec, during_recovery, write_batch);
 
                 if (write_batch_size >= batch_write_size_)
                 {
@@ -1646,6 +1636,9 @@ std::function<void(size_t)> RocksDBHandler::GenerateFetchBucketWork(
 
         bool is_drained = false;
         size_t record_count = 0;
+        // The database keeps expired objects for a while; a scan skips them.
+        const uint64_t expired_before =
+            txservice::LocalCcShards::ClockTsInMillseconds() - 1;
         while (iter->Valid() &&
                record_count < fetch_bucket_data_cc->batch_size_)
         {
@@ -1697,7 +1690,8 @@ std::function<void(size_t)> RocksDBHandler::GenerateFetchBucketWork(
                 }
             }
 
-            if (mismatch || is_deleted)
+            if (mismatch || is_deleted ||
+                TTLCompactionFilter::Expired(iter->value(), expired_before))
             {
                 iter->Next();
                 continue;
@@ -3031,7 +3025,9 @@ bool RocksDBCloudHandlerImpl::OpenCloudDB(
     std::unique_lock<std::shared_mutex> db_lk(db_mux_);
     // set ttl compaction filter
     assert(ttl_compaction_filter_ == nullptr);
-    ttl_compaction_filter_ = std::make_unique<EloqKV::TTLCompactionFilter>();
+    expiry_clock_.store(0, std::memory_order_relaxed);
+    ttl_compaction_filter_ =
+        std::make_unique<EloqKV::TTLCompactionFilter>(expiry_clock_);
 
     cf_options.compaction_filter =
         static_cast<rocksdb::CompactionFilter *>(ttl_compaction_filter_.get());
@@ -3533,7 +3529,9 @@ bool RocksDBHandlerImpl::StartDB(bool is_ng_leader, uint32_t *next_leader_node)
     std::unique_lock<std::shared_mutex> db_lk(db_mux_);
     // set ttl compaction filter
     assert(ttl_compaction_filter_ == nullptr);
-    ttl_compaction_filter_ = std::make_unique<EloqKV::TTLCompactionFilter>();
+    expiry_clock_.store(0, std::memory_order_relaxed);
+    ttl_compaction_filter_ =
+        std::make_unique<EloqKV::TTLCompactionFilter>(expiry_clock_);
 
     cf_options.compaction_filter =
         static_cast<rocksdb::CompactionFilter *>(ttl_compaction_filter_.get());

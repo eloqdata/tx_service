@@ -150,6 +150,9 @@ message BatchWriteRecordsRequest {
   uint32 shard_id = 3;
   bool skip_wal = 4;
   repeated Item items = 5;
+  // The time by which the store decides what has expired: the latest expiration
+  // time, in milliseconds, of the records it may drop. 0: none.
+  uint64 expiry_clock = 6;
 }
 
 message BatchWriteRecordsResponse {
@@ -389,4 +392,22 @@ message FileInfo {
 message SyncFileCacheRequest {
   uint32 shard_id = 1;
   repeated FileInfo files = 2;
+}
+
+// What a primary's data store pushed to a backup node. The backup's data
+// store installs it (DataStoreService::InstallPushed).
+message PushedPartitions {
+  message Partition {
+    string table_name = 1;
+    uint32 partition_id = 2;
+  }
+  // The archives' tag and term, which name the pushed manifests.
+  string tag = 1;
+  uint64 term = 2;
+  // The name of the copy if "partitions" holds all partitions of the data
+  // shard; the backup drops any other then.
+  string copy_name = 3;
+  repeated Partition partitions = 4;
+  // Partitions that have no data any more.
+  repeated Partition removed = 5;
 }

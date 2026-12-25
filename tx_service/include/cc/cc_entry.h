@@ -1774,8 +1774,10 @@ public:
                     // it must have been discarded in EmplaceTxnCmd.
                     assert(it == txn_cmd_list.begin());
 
+                    // Versions 0 and 1: the writer did not know the version it
+                    // replaced.
                     assert(it->obj_version_ >= cur_ver ||
-                           it->obj_version_ == 1);
+                           it->obj_version_ <= 1);
                 }
                 else
                 {
@@ -1861,15 +1863,25 @@ public:
     /**
      * The replayed commands must apply in order. Replayed commands are first
      * stored in buffered_cmd_list_ and committed in order.
+     *
+     * @param txn_cmd The commands of one transaction on this key.
+     * @param now_ts The current time in milliseconds, which decides whether
+     * the commands have expired.
+     * @param load_first Whether the commands stay buffered while the key's
+     * status is unknown, even if they do not depend on the version before
+     * them: the data store may hold a version newer than theirs.
      */
-    void EmplaceAndCommitBufferedTxnCommand(TxnCmd &txn_cmd, uint64_t now_ts)
+    void EmplaceAndCommitBufferedTxnCommand(TxnCmd &txn_cmd,
+                                            uint64_t now_ts,
+                                            bool load_first = false)
     {
         uint64_t cur_ver = this->CommitTs();
         RecordStatus status = this->PayloadStatus();
         auto &buffered_cmd_list = this->BufferedCommandList();
         bool waiting_for_fetch = status == RecordStatus::Unknown;
-        bool try_commit = txn_cmd.ignore_previous_version_ ||
-                          !waiting_for_fetch || txn_cmd.valid_scope_ < now_ts;
+        bool try_commit = !waiting_for_fetch ||
+                          (!load_first && (txn_cmd.ignore_previous_version_ ||
+                                           txn_cmd.valid_scope_ < now_ts));
 
         buffered_cmd_list.EmplaceTxnCmd(txn_cmd, now_ts);
 

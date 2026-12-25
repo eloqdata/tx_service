@@ -66,10 +66,17 @@ DEFINE_uint64(shard_memory_wait_ckpt_cycles,
               "cycle concludes when every node group on the node has flushed, "
               "found nothing to flush, been skipped because a write lock pins "
               "its checkpoint timestamp, or failed; a flush still running does "
-              "not count. Log replay requests are exempt. Zero disables the "
-              "rule and leaves only the fail-fast rejection of requests that "
-              "may not wait, such as those of a transaction holding a range "
-              "read lock.");
+              "not count. Log replay requests are never rejected; those of "
+              "an EloqKV table are applied above the memory limit instead. "
+              "Zero disables the rule and leaves only the fail-fast rejection "
+              "of requests that may not wait, such as those of a transaction "
+              "holding a range read lock.");
+DEFINE_uint32(standby_parked_write_limit_percent,
+              25,
+              "Share of a shard's memory limit that the writes a standby has "
+              "received but has no memory to apply may hold. Above it the "
+              "standby drops its cache and those writes, and subscribes to the "
+              "primary again. Zero disables the limit.");
 
 namespace txservice
 {
@@ -283,11 +290,7 @@ CcShard::~CcShard()
     lazy_free_queue_.clear();
     lazy_free_queue_size_.store(0, std::memory_order_relaxed);
 
-    // Free all remaining entries in history queue (unique_ptr will auto-delete)
-    history_standby_msg_.clear();
-
-    // Clear maps
-    seq_id_to_entry_map_.clear();
+    retained_standby_batches_.clear();
     candidate_standby_nodes_.clear();
 }
 
@@ -303,9 +306,7 @@ void CcShard::Init()
     {
         lock_vec_[i] = std::make_unique<KeyGapLockAndExtraData>();
     }
-    // Initialize memory-bounded queue structures
-    history_standby_msg_.clear();
-    seq_id_to_entry_map_.clear();
+    retained_standby_batches_.clear();
     candidate_standby_nodes_.clear();
     total_standby_buffer_memory_usage_ = 0;
 
@@ -582,6 +583,38 @@ void CcShard::EnqueueWaitListIfMemoryFull(CcRequestBase *req)
     // the limit and defers while it is not.
     ++memory_park_count_;
     WakeUpShardCleanCc();
+
+    const size_t request_bytes = req->ParkedBytes();
+    if (request_bytes == 0)
+    {
+        return;
+    }
+    parked_bytes_ += request_bytes;
+    // Only writes forwarded to a standby hold memory while parked. They leave
+    // when a checkpoint covers them; until then they shrink the cache, and
+    // past this limit waiting costs more than starting over from the store.
+    const uint64_t limit =
+        shard_heap_ == nullptr
+            ? 0
+            : static_cast<uint64_t>(shard_heap_->MemoryLimit()) *
+                  FLAGS_standby_parked_write_limit_percent / 100;
+    if (limit != 0 && parked_bytes_ >= limit && !txservice_skip_kv)
+    {
+        LOG_EVERY_SECOND(WARNING)
+            << "Subscribe to the primary again: the "
+            << cc_wait_list_for_memory_.Size()
+            << " requests waiting for memory on shard " << core_id_ << " hold "
+            << parked_bytes_ << " bytes, limit " << limit;
+        ResubscribeToPrimary();
+    }
+}
+
+void CcShard::UnlinkParkedRequest(CcRequestBase *req)
+{
+    const size_t request_bytes = req->ParkedBytes();
+    assert(parked_bytes_ >= request_bytes);
+    parked_bytes_ -= std::min(parked_bytes_, request_bytes);
+    cc_wait_list_for_memory_.Remove(req);
 }
 
 bool CcShard::DequeueWaitListAfterMemoryFree(bool deque_all)
@@ -599,12 +632,48 @@ bool CcShard::DequeueWaitListAfterMemoryFree(bool deque_all)
     {
         // Unlink before re-enqueueing: once on the cc queue, the request is
         // free to execute and park itself again.
-        CcRequestBase *req = cc_wait_list_for_memory_.PopFront();
+        CcRequestBase *req = cc_wait_list_for_memory_.Front();
+        UnlinkParkedRequest(req);
         this->Enqueue(LocalCoreId(), req);
         ++dequeue_cnt;
     }
 
     return cc_wait_list_for_memory_.Empty();
+}
+
+void CcShard::RecheckParkedRequests()
+{
+    parked_to_recheck_ = cc_wait_list_for_memory_.Size();
+    OnDirtyDataFlushed();
+}
+
+bool CcShard::ReleaseParkedNeedingNoMemory()
+{
+    constexpr size_t kMaxPerCall = 128;
+    for (size_t cnt = 0; cnt < kMaxPerCall && parked_to_recheck_ > 0; ++cnt)
+    {
+        CcRequestBase *req = cc_wait_list_for_memory_.Front();
+        if (req == nullptr)
+        {
+            // The rest left the list another way since the recheck began.
+            parked_to_recheck_ = 0;
+            break;
+        }
+        --parked_to_recheck_;
+        if (req->FinishesWithoutMemory())
+        {
+            UnlinkParkedRequest(req);
+            Enqueue(LocalCoreId(), req);
+        }
+        else
+        {
+            // Keep waiting. One trip through the list leaves the order of the
+            // requests that stay unchanged.
+            cc_wait_list_for_memory_.Remove(req);
+            cc_wait_list_for_memory_.PushBack(req);
+        }
+    }
+    return parked_to_recheck_ > 0;
 }
 
 bool CcShard::MemoryWaitCyclesExhausted(uint64_t stamp) const
@@ -618,6 +687,7 @@ bool CcShard::MemoryWaitCyclesExhausted(uint64_t stamp) const
 
 void CcShard::AbortRequestsAfterMemoryFree(bool reject_fail_fast)
 {
+    bool replay_waited_out = false;
     for (CcRequestBase *req = cc_wait_list_for_memory_.Front(); req != nullptr;)
     {
         CcRequestBase *next = CcRequestList::NextOf(req);
@@ -625,7 +695,12 @@ void CcShard::AbortRequestsAfterMemoryFree(bool reject_fail_fast)
         const bool waited_out =
             policy != MemoryWait::kUnbounded &&
             MemoryWaitCyclesExhausted(req->MemoryParkStamp());
-        if ((reject_fail_fast && policy == MemoryWait::kFailFast) || waited_out)
+        if (policy == MemoryWait::kOverLimit)
+        {
+            replay_waited_out = replay_waited_out || waited_out;
+        }
+        else if ((reject_fail_fast && policy == MemoryWait::kFailFast) ||
+                 waited_out)
         {
             // Unlink before aborting: AbortCcRequest may Free() the request
             // back to its pool, where a producer can reuse and re-link it
@@ -633,11 +708,64 @@ void CcShard::AbortRequestsAfterMemoryFree(bool reject_fail_fast)
             // hook may also park its request again, at the tail (a store
             // fetch that still has requests waiting on it); this loop then
             // reaches it once more and finds nothing left to reject.
-            cc_wait_list_for_memory_.Remove(req);
+            UnlinkParkedRequest(req);
             req->AbortCcRequest(CcErrorCode::OUT_OF_MEMORY);
         }
         req = next;
     }
+    if (replay_waited_out)
+    {
+        LetReplayExceedMemoryLimit();
+    }
+}
+
+void CcShard::LetReplayExceedMemoryLimit()
+{
+    if (shard_heap_ == nullptr)
+    {
+        return;
+    }
+    int64_t allocated = 0;
+    shard_heap_->Full(&allocated);
+    const int64_t used =
+        allocated + static_cast<int64_t>(shard_heap_->ReservedBytes());
+    const int64_t limit = static_cast<int64_t>(shard_heap_->MemoryLimit());
+    replay_memory_limit_ = std::max(used, limit) + limit / 10;
+    LOG(WARNING) << "Log replay waited " << FLAGS_shard_memory_wait_ckpt_cycles
+                 << " checkpoint cycles for memory on shard " << core_id_
+                 << " and goes on above the limit: used " << used
+                 << " bytes, limit " << limit << ", now allowed "
+                 << replay_memory_limit_;
+
+    for (CcRequestBase *req = cc_wait_list_for_memory_.Front(); req != nullptr;)
+    {
+        CcRequestBase *next = CcRequestList::NextOf(req);
+        if (req->MemoryWaitPolicy() == MemoryWait::kOverLimit)
+        {
+            UnlinkParkedRequest(req);
+            // If it parks again, the new room is used up: it waits as many
+            // cycles again.
+            req->ClearMemoryParkStamp();
+            Enqueue(LocalCoreId(), req);
+        }
+        req = next;
+    }
+}
+
+bool CcShard::ReplayMayExceedMemoryLimit()
+{
+    if (replay_memory_limit_ == 0 || shard_heap_ == nullptr)
+    {
+        return false;
+    }
+    int64_t allocated = 0;
+    if (!shard_heap_->Full(&allocated))
+    {
+        replay_memory_limit_ = 0;
+        return false;
+    }
+    return allocated + static_cast<int64_t>(shard_heap_->ReservedBytes()) <
+           replay_memory_limit_;
 }
 
 size_t CcShard::WaitListSizeForMemory()
@@ -1000,8 +1128,8 @@ TEntry &CcShard::NewTx(int64_t term, bool read_snapshot)
 
     TEntry &tentry = tx_vec_.at(next_tx_idx_);
     // Reset() set lower_bound ts and commit ts.
-    tentry.Reset(start_ts, next_tx_ident_, term);
-    ++next_tx_ident_;
+    tentry.Reset(
+        start_ts, next_tx_ident_.fetch_add(1, std::memory_order_relaxed), term);
     ++next_tx_idx_;
     next_tx_idx_ = next_tx_idx_ == tx_vec_.size() ? 0 : next_tx_idx_;
     return tentry;
@@ -2404,7 +2532,7 @@ store::DataStoreHandler::DataStoreOpStatus CcShard::FetchRecord(
             {
                 // channel is not established, retry later.
                 // Remove fetch req
-                RemoveFetchRecordRequest(cce);
+                RemoveFetchRecordRequest(fetch_req);
                 cce->GetKeyGapLockAndExtraData()->ReleasePin();
                 cce->RecycleKeyLock(*this);
                 return store::DataStoreHandler::DataStoreOpStatus::Retry;
@@ -2441,7 +2569,7 @@ store::DataStoreHandler::DataStoreOpStatus CcShard::FetchRecord(
             if (res == store::DataStoreHandler::DataStoreOpStatus::Retry)
             {
                 // Remove fetch req
-                RemoveFetchRecordRequest(cce);
+                RemoveFetchRecordRequest(fetch_req);
                 cce->GetKeyGapLockAndExtraData()->ReleasePin();
                 cce->RecycleKeyLock(*this);
 
@@ -2575,13 +2703,82 @@ store::DataStoreHandler::DataStoreOpStatus CcShard::FetchBucketData(
     return err_code;
 }
 
-FetchRecordCc::uptr CcShard::RemoveFetchRecordRequest(LruEntry *cce)
+bool CcShard::IsRecordLoadActive(const FetchRecordCc *request) const
 {
-    auto fetch_it = fetch_record_reqs_.find(cce);
-    assert(fetch_it != fetch_record_reqs_.end());
-    auto request = std::move(fetch_it->second);
-    fetch_record_reqs_.erase(fetch_it);
-    return request;
+    auto it = fetch_record_reqs_.find(request->cce_);
+    return it != fetch_record_reqs_.end() && it->second.get() == request;
+}
+
+FetchRecordCc::uptr CcShard::RemoveFetchRecordRequest(FetchRecordCc *request)
+{
+    if (IsRecordLoadActive(request))
+    {
+        auto it = fetch_record_reqs_.find(request->cce_);
+        FetchRecordCc::uptr owner = std::move(it->second);
+        fetch_record_reqs_.erase(it);
+        return owner;
+    }
+    auto it = given_up_record_loads_.find(request);
+    assert(it != given_up_record_loads_.end());
+    FetchRecordCc::uptr owner = std::move(it->second);
+    given_up_record_loads_.erase(it);
+    return owner;
+}
+
+void CcShard::GiveUpRecordLoads(NodeGroupId cc_ng_id, bool keep_entries)
+{
+    std::vector<FetchRecordCc *> loads;
+    for (const auto &[cce, request] : fetch_record_reqs_)
+    {
+        if (request->GetNodeGroupId() == cc_ng_id)
+        {
+            loads.push_back(request.get());
+        }
+    }
+    for (FetchRecordCc *load : loads)
+    {
+        if (keep_entries)
+        {
+            load->ReleaseEntry(*this);
+        }
+        FetchRecordCc::uptr owner = RemoveFetchRecordRequest(load);
+        given_up_record_loads_.try_emplace(load, std::move(owner));
+    }
+}
+
+bool CcShard::HoldsUnforwardedData(NodeGroupId cc_ng_id) const
+{
+    assert(cc_ng_id == ng_id_);
+    return std::any_of(native_ccms_.begin(),
+                       native_ccms_.end(),
+                       [](const auto &table)
+                       {
+                           const TableName &name = table.first;
+                           return !name.IsMeta() &&
+                                  (name.Engine() == TableEngine::EloqSql ||
+                                   name.Engine() == TableEngine::EloqDoc);
+                       });
+}
+
+void CcShard::SettleStandbyMemory(NodeGroupId cc_ng_id)
+{
+    GiveUpRecordLoads(cc_ng_id, /*keep_entries=*/true);
+
+    auto ng_it = lock_holding_txs_.find(cc_ng_id);
+    if (ng_it == lock_holding_txs_.end())
+    {
+        return;
+    }
+    std::vector<TxNumber> txns;
+    txns.reserve(ng_it->second.size());
+    for (const auto &[txn, lock_info] : ng_it->second)
+    {
+        txns.push_back(txn);
+    }
+    for (TxNumber txn : txns)
+    {
+        ClearTx(txn);
+    }
 }
 
 CcMap *CcShard::CreateOrUpdatePkCcMap(const TableName &table_name,
@@ -2735,8 +2932,10 @@ InitCcmResult CcShard::InitCcm(const TableName &table_name,
             // here to prevent such cases.
             // requester->AbortCcRequest(
             //     CcErrorCode::REQUESTED_TABLE_SCHEMA_MISMATCH);
-            return InitCcmResult::Failure(
+            InitCcmResult mismatch = InitCcmResult::Failure(
                 CcErrorCode::REQUESTED_TABLE_SCHEMA_MISMATCH);
+            mismatch.schema_ts = schema_ts;
+            return mismatch;
         }
 #ifdef STATISTICS
         assert(requester != nullptr);
@@ -3597,57 +3796,26 @@ void CcShard::CheckAndFreeUnneededEntries()
         }
     }
 
-    // If no followers or candidates, or min_needed_seq_id is still UINT64_MAX,
-    // nothing is needed
-    if (min_needed_seq_id == UINT64_MAX)
+    // The batches are in the order of their sequence ids.
+    while (!retained_standby_batches_.empty() &&
+           retained_standby_batches_.front().last_seq_id_ < min_needed_seq_id)
     {
-        // No entries needed, clear everything
-        while (!history_standby_msg_.empty())
-        {
-            std::unique_ptr<StandbyForwardEntry> entry =
-                std::move(history_standby_msg_.front());
-            history_standby_msg_.pop_front();
-
-            uint64_t seq_id = entry->SequenceId();
-            uint64_t entry_size = entry->MemorySize();
-            total_standby_buffer_memory_usage_ -= entry_size;
-
-            seq_id_to_entry_map_.erase(seq_id);
-            // Entry will be automatically freed when unique_ptr goes out of
-            // scope
-        }
-        return;
+        total_standby_buffer_memory_usage_ -=
+            retained_standby_batches_.front().MemorySize();
+        retained_standby_batches_.pop_front();
     }
+}
 
-    // Remove all entries from front with seq_id < min_needed_seq_id
-    // Sequence IDs are in order (1, 2, 3, 4, 5...), so we can safely remove
-    // from front
-    while (!history_standby_msg_.empty())
+std::unique_ptr<StandbyForwardEntry> CcShard::NewStandbyForwardEntry()
+{
+    if (free_standby_forward_entries_.empty())
     {
-        StandbyForwardEntry *front_entry = history_standby_msg_.front().get();
-        uint64_t front_seq_id = front_entry->SequenceId();
-
-        if (front_seq_id < min_needed_seq_id)
-        {
-            // This entry is no longer needed, remove and free
-            std::unique_ptr<StandbyForwardEntry> entry =
-                std::move(history_standby_msg_.front());
-            history_standby_msg_.pop_front();
-
-            uint64_t entry_size = entry->MemorySize();
-            total_standby_buffer_memory_usage_ -= entry_size;
-
-            seq_id_to_entry_map_.erase(front_seq_id);
-            // Entry will be automatically freed when unique_ptr goes out of
-            // scope
-        }
-        else
-        {
-            // All remaining entries are needed (since sequence IDs are in
-            // order)
-            break;
-        }
+        return std::make_unique<StandbyForwardEntry>();
     }
+    std::unique_ptr<StandbyForwardEntry> entry =
+        std::move(free_standby_forward_entries_.back());
+    free_standby_forward_entries_.pop_back();
+    return entry;
 }
 
 void CcShard::ForwardStandbyMessage(StandbyForwardEntry *entry)
@@ -3657,172 +3825,192 @@ void CcShard::ForwardStandbyMessage(StandbyForwardEntry *entry)
     // Take ownership of the entry (caller transfers ownership)
     std::unique_ptr<StandbyForwardEntry> entry_ptr(entry);
 
-    uint64_t seq_id = next_forward_sequence_id_++;
-    entry_ptr->SetSequenceId(seq_id);
-
+    const uint64_t seq_id = next_forward_sequence_id_++;
     auto &req = entry_ptr->Request();
     req.set_forward_seq_id(seq_id);
     req.set_forward_seq_grp(core_id_);
 
+    // Drops exactly one forward message and advances the sequence id as
+    // if it were sent, so later messages still flow and the standby sees
+    // a permanent gap on this key. Self-disarms after the first hit.
+    CODE_FAULT_INJECTOR("skip_one_forward_standby_message", {
+        LOG(INFO) << "FaultInject skip_one_forward_standby_message, seq_id:"
+                  << seq_id;
+        FaultInject::Instance().InjectFault("skip_one_forward_standby_message",
+                                            "remove");
+        FlushStandbyMessages();
+        for (auto &[node_id, last_sent_seq_id_and_term] :
+             subscribed_standby_nodes_)
+        {
+            if (last_sent_seq_id_and_term.first == seq_id - 1)
+            {
+                ++last_sent_seq_id_and_term.first;
+            }
+        }
+        return;
+    });
+
+    pending_standby_batch_.Append(entry_ptr->Message());
+
+    // Each running transaction may hold an entry; keep as many as usually run
+    // at once, and none that had a large write.
+    constexpr size_t max_free_entries = 256;
+    constexpr int max_free_entry_bytes = 4096;
+    if (free_standby_forward_entries_.size() < max_free_entries &&
+        entry_ptr->Message().GetCachedSize() <= max_free_entry_bytes)
+    {
+        entry_ptr->Reset();
+        free_standby_forward_entries_.push_back(std::move(entry_ptr));
+    }
+
+    if (pending_standby_batch_.Full())
+    {
+        FlushStandbyMessages();
+    }
+}
+
+void CcShard::FlushStandbyMessages()
+{
+    if (pending_standby_batch_.Empty())
+    {
+        return;
+    }
     if (!stream_sender_)
     {
         stream_sender_ = Sharder::Instance().GetCcStreamSender();
     }
 
-    // Track if any send failed (for determining if entry is still needed)
-    bool any_send_failed = false;
-
+    const uint64_t first_seq_id = pending_standby_batch_.FirstSequenceId();
+    const uint64_t last_seq_id = pending_standby_batch_.LastSequenceId();
+    butil::IOBuf message;
+    bool any_sent = false;
+    bool any_behind = false;
     for (auto &[node_id, last_sent_seq_id_and_term] : subscribed_standby_nodes_)
     {
-        bool write_succ = false;
         uint64_t &last_sent_seq_id = last_sent_seq_id_and_term.first;
+        if (last_sent_seq_id >= last_seq_id)
+        {
+            // The standby subscribed after these writes, or it is out of sync
+            // (UINT64_MAX) and gets nothing until it subscribes again.
+            continue;
+        }
 
         CODE_FAULT_INJECTOR("discard_forward_standby_message", {
-            LOG(INFO) << "FaultInject  "
-                         "discard_forward_standby_message, seq_id:"
-                      << seq_id;
+            LOG(INFO) << "FaultInject discard_forward_standby_message, seq_id:"
+                      << first_seq_id << "-" << last_seq_id;
             continue;
         });
 
-        // Drops exactly one forward message and advances the sequence id as
-        // if it were sent, so later messages still flow and the standby sees
-        // a permanent gap on this key. Self-disarms after the first hit.
-        CODE_FAULT_INJECTOR("skip_one_forward_standby_message", {
-            LOG(INFO) << "FaultInject skip_one_forward_standby_message, "
-                         "seq_id:"
-                      << seq_id;
-            FaultInject::Instance().InjectFault(
-                "skip_one_forward_standby_message", "remove");
-            if (last_sent_seq_id == seq_id - 1)
-            {
-                ++last_sent_seq_id;
-            }
-            continue;
-        });
-
-        if (last_sent_seq_id == seq_id - 1)
+        if (last_sent_seq_id + 1 < first_seq_id)
         {
-            CODE_FAULT_INJECTOR("forward_standby_message_eagain", {
-                if (seq_id % 2 == 0)
-                {
-                    LOG(INFO) << "FaultInject  "
-                                 "forward_standby_message_eagain, seq_id:"
-                              << seq_id;
-                    if (!retry_fwd_msg_cc_->InUse())
-                    {
-                        retry_fwd_msg_cc_->Use();
-                        Enqueue(retry_fwd_msg_cc_.get());
-                    }
-                    any_send_failed = true;
-                    continue;
-                }
-            });
+            // Earlier batches come first.
+            any_behind = true;
+            continue;
+        }
 
-            write_succ = stream_sender_->SendStandbyMessageToNode(
-                node_id, entry_ptr->Message());
-            if (write_succ)
+        CODE_FAULT_INJECTOR("forward_standby_message_eagain", {
+            if (last_seq_id % 2 == 0)
             {
-                last_sent_seq_id++;
+                LOG(INFO) << "FaultInject forward_standby_message_eagain, "
+                             "seq_id:"
+                          << first_seq_id << "-" << last_seq_id;
+                RetainPendingStandbyBatch();
+                pending_standby_batch_.Clear();
+                ScheduleStandbyResend();
+                return;
             }
-            else
-            {
-                any_send_failed = true;
-            }
+        });
+
+        if (message.empty())
+        {
+            message.append(pending_standby_batch_.Data());
+        }
+        if (stream_sender_->SendStandbyBatchToNode(node_id, message))
+        {
+            last_sent_seq_id = last_seq_id;
+            any_sent = true;
         }
         else
         {
-            // Previous message not sent yet, this one will be retried later
-            any_send_failed = true;
+            any_behind = true;
         }
     }
 
-    // Check if entry is still needed
-    bool entry_needed = any_send_failed;
-    if (!entry_needed)
+    if (any_behind)
     {
-        // Check if any candidate follower needs this entry
-        for (const auto &[node_id, start_seq_id] : candidate_standby_nodes_)
+        ScheduleStandbyResend();
+        if (!any_sent && !pending_standby_batch_.Full())
         {
-            if (start_seq_id <= seq_id)
-            {
-                entry_needed =
-                    true;  // Candidate follower will need this message
-                break;
-            }
+            return;
         }
     }
 
-    if (entry_needed)
+    const bool candidate_needs_it =
+        std::any_of(candidate_standby_nodes_.begin(),
+                    candidate_standby_nodes_.end(),
+                    [last_seq_id](const auto &candidate)
+                    { return candidate.second <= last_seq_id; });
+    if (any_behind || candidate_needs_it)
     {
-        // Add to history queue (move ownership to queue)
-        StandbyForwardEntry *entry_raw = entry_ptr.get();
-        history_standby_msg_.push_back(std::move(entry_ptr));
-        seq_id_to_entry_map_[seq_id] = entry_raw;
-
-        // Update memory usage
-        total_standby_buffer_memory_usage_ += entry_raw->MemorySize();
-        uint64_t largest_removed_seq_id = 0;
-
-        // Evict if memory limit exceeded
-        while (total_standby_buffer_memory_usage_ >
-                   standby_buffer_memory_limit_ &&
-               !history_standby_msg_.empty())
-        {
-            std::unique_ptr<StandbyForwardEntry> oldest_entry =
-                std::move(history_standby_msg_.front());
-            history_standby_msg_.pop_front();
-
-            largest_removed_seq_id = oldest_entry->SequenceId();
-            seq_id_to_entry_map_.erase(largest_removed_seq_id);
-
-            total_standby_buffer_memory_usage_ -= oldest_entry->MemorySize();
-
-            // Entry will be automatically freed when unique_ptr goes out of
-            // scope
-        }
-        if (largest_removed_seq_id > 0)
-        {
-            bool removed_candidate = false;
-            // Check and remove affected candidates (if evicted message's seq_id
-            // >= candidate's start_seq_id)
-            auto candidate_it = candidate_standby_nodes_.begin();
-            while (candidate_it != candidate_standby_nodes_.end())
-            {
-                if (largest_removed_seq_id >= candidate_it->second)
-                {
-                    // This candidate's start_seq_id is no longer in history,
-                    // remove candidate
-                    LOG(INFO) << "Removing candidate standby node "
-                              << candidate_it->first << " because start_seq_id "
-                              << candidate_it->second
-                              << " is no longer in history (evicted seq_id: "
-                              << largest_removed_seq_id << ")";
-                    candidate_it = candidate_standby_nodes_.erase(candidate_it);
-                    removed_candidate = true;
-                }
-                else
-                {
-                    ++candidate_it;
-                }
-            }
-            if (removed_candidate)
-            {
-                // Entries below the cap can still belong only to candidates
-                // whose bootstrap was invalidated by the eviction above.
-                CheckAndFreeUnneededEntries();
-            }
-        }
+        RetainPendingStandbyBatch();
     }
-    // else: entry_ptr goes out of scope and automatically frees the entry
+    pending_standby_batch_.Clear();
+}
 
-    // Continue with existing retry trigger logic
-    if (any_send_failed && !retry_fwd_msg_cc_->InUse())
+void CcShard::ScheduleStandbyResend()
+{
+    if (!retry_fwd_msg_cc_->InUse())
     {
-        // If the latest message is not successfully written to standby,
-        // enqueue retry cc req that will keep retrying to send message from
-        // last suceeded seq id.
         retry_fwd_msg_cc_->Use();
         Enqueue(retry_fwd_msg_cc_.get());
+    }
+}
+
+void CcShard::RetainPendingStandbyBatch()
+{
+    total_standby_buffer_memory_usage_ +=
+        retained_standby_batches_.emplace_back(pending_standby_batch_)
+            .MemorySize();
+
+    uint64_t largest_removed_seq_id = 0;
+    while (total_standby_buffer_memory_usage_ > standby_buffer_memory_limit_ &&
+           !retained_standby_batches_.empty())
+    {
+        const RetainedStandbyBatch &oldest = retained_standby_batches_.front();
+        largest_removed_seq_id = oldest.last_seq_id_;
+        total_standby_buffer_memory_usage_ -= oldest.MemorySize();
+        retained_standby_batches_.pop_front();
+    }
+    if (largest_removed_seq_id == 0)
+    {
+        return;
+    }
+
+    // A candidate whose first writes are gone cannot subscribe any more. A
+    // subscribed standby that misses them is told so when they are to be sent.
+    bool removed_candidate = false;
+    auto candidate_it = candidate_standby_nodes_.begin();
+    while (candidate_it != candidate_standby_nodes_.end())
+    {
+        if (largest_removed_seq_id >= candidate_it->second)
+        {
+            LOG(INFO) << "Removing candidate standby node "
+                      << candidate_it->first << " because start_seq_id "
+                      << candidate_it->second
+                      << " is no longer in history (evicted seq_id: "
+                      << largest_removed_seq_id << ")";
+            candidate_it = candidate_standby_nodes_.erase(candidate_it);
+            removed_candidate = true;
+        }
+        else
+        {
+            ++candidate_it;
+        }
+    }
+    if (removed_candidate)
+    {
+        // Batches below the limit may have been kept for them alone.
+        CheckAndFreeUnneededEntries();
     }
 }
 
@@ -3834,60 +4022,59 @@ bool CcShard::ResendFailedForwardMessages()
         stream_sender_ = Sharder::Instance().GetCcStreamSender();
     }
 
-    bool all_msgs_sent = true;
-    for (auto &[node_id, seq_id_and_term] : subscribed_standby_nodes_)
+    // Yields to the shard's other requests after this many writes.
+    constexpr uint64_t max_writes = 1024;
+    const uint64_t retained_end =
+        pending_standby_batch_.Empty()
+            ? next_forward_sequence_id_
+            : pending_standby_batch_.FirstSequenceId();
+    for (auto &[node_id, last_sent_seq_id_and_term] : subscribed_standby_nodes_)
     {
-        uint64_t &seq_id = seq_id_and_term.first;
-        if (seq_id == next_forward_sequence_id_ - 1 || seq_id == UINT64_MAX)
+        uint64_t &last_sent_seq_id = last_sent_seq_id_and_term.first;
+        if (last_sent_seq_id == UINT64_MAX)
         {
-            // No failed message
+            // Out of sync; the standby is to subscribe again.
             continue;
         }
 
-        size_t sent_msg = 0;
-        // Retry sending buffered messages. Yield if there're too many msgs and
-        // continue next round.
-        while (seq_id < next_forward_sequence_id_ - 1 && sent_msg < 500)
+        const uint64_t max_seq_id = last_sent_seq_id + max_writes;
+        auto batch_it = std::partition_point(
+            retained_standby_batches_.begin(),
+            retained_standby_batches_.end(),
+            [last_sent_seq_id](const RetainedStandbyBatch &batch)
+            { return batch.last_seq_id_ <= last_sent_seq_id; });
+        while (last_sent_seq_id + 1 < retained_end &&
+               last_sent_seq_id < max_seq_id)
         {
-            // seq id is the last sent msg, start sending from seq id + 1
-            uint64_t pending_seq_id = seq_id + 1;
-
-            // Look up message in map (O(1))
-            auto entry_it = seq_id_to_entry_map_.find(pending_seq_id);
-
-            if (entry_it != seq_id_to_entry_map_.end())
+            if (batch_it == retained_standby_batches_.end() ||
+                batch_it->first_seq_id_ > last_sent_seq_id + 1)
             {
-                StandbyForwardEntry *entry = entry_it->second;
-                bool succ = stream_sender_->SendStandbyMessageToNode(
-                    node_id, entry->Message());
-                if (!succ)
-                {
-                    all_msgs_sent = false;
-                    break;
-                }
-                else
-                {
-                    seq_id++;
-                    sent_msg++;
-                }
-            }
-            else
-            {
+                // The next write was evicted.
                 NotifyStandbyOutOfSync(node_id);
                 break;
             }
-        }
-
-        if (seq_id < next_forward_sequence_id_ - 1)
-        {
-            all_msgs_sent = false;
+            if (!stream_sender_->SendStandbyBatchToNode(node_id,
+                                                        batch_it->data_))
+            {
+                break;
+            }
+            last_sent_seq_id = batch_it->last_seq_id_;
+            ++batch_it;
         }
     }
 
-    // After retry, check if entries can be freed
+    // For the standbys that have everything before it now.
+    FlushStandbyMessages();
     CheckAndFreeUnneededEntries();
 
-    return all_msgs_sent;
+    return std::all_of(subscribed_standby_nodes_.begin(),
+                       subscribed_standby_nodes_.end(),
+                       [this](const auto &standby)
+                       {
+                           const uint64_t last_sent = standby.second.first;
+                           return last_sent == UINT64_MAX ||
+                                  last_sent + 1 >= next_forward_sequence_id_;
+                       });
 }
 
 void CcShard::NotifyStandbyOutOfSync(uint32_t node_id)
@@ -3909,7 +4096,7 @@ void CcShard::NotifyStandbyOutOfSync(uint32_t node_id)
         return;
     }
 
-    // Message not found in map - it has been evicted. Notify standby that it
+    // A message it needs has been evicted. Notify standby that it
     // has already fallen behind so it can resubscribe to the primary node.
     remote::CcMessage cc_msg;
     cc_msg.set_type(remote::CcMessage_MessageType::
@@ -3993,8 +4180,10 @@ bool CcShard::UpdateLastReceivedStandbySequenceId(
 
     auto &seq_grp_info = standby_sequence_grps_.at(sequence_grp_id);
     if (!seq_grp_info.subscribed_ &&
-        seq_id >= seq_grp_info.last_consistent_standby_sequence_id_)
+        seq_id >= seq_grp_info.next_expecting_standby_sequence_id_)
     {
+        // The subscription ended. Only a message that others overtook before
+        // that is still applied.
         return false;
     }
 
@@ -4010,16 +4199,7 @@ bool CcShard::UpdateLastReceivedStandbySequenceId(
         LOG(WARNING) << "Sequence group " << sequence_grp_id
                      << " has fallen behind primary too much. Trying to "
                         "resubscribe.";
-        int64_t cur_prim_term = Sharder::Instance().PrimaryNodeTerm();
-        if (cur_prim_term > 0)
-        {
-            NodeGroupId native_ng = Sharder::Instance().NativeNodeGroup();
-            Sharder::Instance().OnStartFollowing(
-                native_ng,
-                cur_prim_term,
-                Sharder::Instance().LeaderNodeId(native_ng),
-                true);
-        }
+        ResubscribeToPrimary();
 
         // remove this seq grp from subscribed seq grps
         seq_grp_info.Unsubscribe();
@@ -4031,34 +4211,45 @@ bool CcShard::UpdateLastReceivedStandbySequenceId(
         return false;
     }
 
-    seq_grp_info.last_consistent_standby_sequence_id_ =
-        std::max(seq_id, seq_grp_info.last_consistent_standby_sequence_id_);
-
-    // Update last consistent ts
-    while (!seq_grp_info.pending_standby_consistent_ts_.empty() &&
-           seq_grp_info.pending_standby_consistent_ts_.front().first <=
-               seq_grp_info.last_consistent_standby_sequence_id_)
-    {
-        DLOG(INFO)
-            << "Update last consistent ts for seq grp " << sequence_grp_id
-            << ", old ts " << seq_grp_info.last_standby_consistent_ts_
-            << ", new ts "
-            << seq_grp_info.pending_standby_consistent_ts_.front().second;
-        seq_grp_info.last_standby_consistent_ts_ = std::max(
-            seq_grp_info.last_standby_consistent_ts_,
-            seq_grp_info.pending_standby_consistent_ts_.front().second);
-        seq_grp_info.pending_standby_consistent_ts_.pop();
-    }
-
+    seq_grp_info.OnReceived(seq_id, Now());
+    ResubscribeIfMessageLost(sequence_grp_id, seq_grp_info);
     return true;
+}
+
+void CcShard::ResubscribeIfMessageLost(uint32_t seq_grp,
+                                       StandbySequenceGroup &seq_grp_info)
+{
+    if (!seq_grp_info.subscribed_ || !seq_grp_info.ReportLostMessage(Now()))
+    {
+        return;
+    }
+    LOG(WARNING) << "Sequence group " << seq_grp
+                 << " has lost a message of its primary: received all up to "
+                 << seq_grp_info.last_consistent_standby_sequence_id_
+                 << ", the latest is "
+                 << seq_grp_info.next_expecting_standby_sequence_id_ - 1
+                 << ". Trying to resubscribe.";
+    ResubscribeToPrimary();
+    if (metrics::enable_metrics)
+    {
+        meter_->Collect(metrics::NAME_STANDBY_OUT_OF_SYNC_COUNT, 1);
+    }
+}
+
+void CcShard::OnStandbyWriteDropped(uint64_t commit_ts)
+{
+    LOG(WARNING) << "Standby shard " << core_id_
+                 << " dropped a write committed at " << commit_ts;
+    first_dropped_standby_write_ts_ =
+        std::min(first_dropped_standby_write_ts_, commit_ts);
+    ResubscribeToPrimary();
 }
 
 void CcShard::ResetStandbySequence()
 {
     next_forward_sequence_id_ = 1;
-    // Clear history queue (entries will be automatically freed by unique_ptr)
-    history_standby_msg_.clear();
-    seq_id_to_entry_map_.clear();
+    pending_standby_batch_.Clear();
+    retained_standby_batches_.clear();
     total_standby_buffer_memory_usage_ = 0;
     subscribed_standby_nodes_.clear();
     candidate_standby_nodes_.clear();
@@ -4069,18 +4260,17 @@ void CcShard::ResetStandbySequence()
     }
 
     standby_sequence_grps_.clear();
+    first_dropped_standby_write_ts_ = UINT64_MAX;
 }
 
 uint64_t CcShard::MinLastStandbyConsistentTs() const
 {
-    uint64_t min_ts = UINT64_MAX;
-    for (auto &seq_grp : standby_sequence_grps_)
+    uint64_t min_ts = first_dropped_standby_write_ts_ == UINT64_MAX
+                          ? UINT64_MAX
+                          : first_dropped_standby_write_ts_ - 1;
+    for (const auto &[grp_id, grp_info] : standby_sequence_grps_)
     {
-        if (seq_grp.second.subscribed_)
-        {
-            min_ts =
-                std::min(seq_grp.second.last_standby_consistent_ts_, min_ts);
-        }
+        min_ts = std::min(grp_info.last_standby_consistent_ts_, min_ts);
     }
     return min_ts;
 }
@@ -4097,24 +4287,13 @@ void CcShard::UpdateStandbyConsistentTs(uint32_t seq_grp,
         return;
     }
 
-    // data before the follower subscribed to primary is always
-    // consistent.
-    if (seq_grp_info.last_consistent_standby_sequence_id_ >= seq_id)
+    seq_grp_info.OnConsistentTs(seq_id, consistent_ts, Now());
+    ResubscribeIfMessageLost(seq_grp, seq_grp_info);
+    if (first_dropped_standby_write_ts_ != UINT64_MAX)
     {
-        // Update ts if seq id is already consistent
-        DLOG(INFO) << "Update last consistent ts for seq grp " << seq_grp
-                   << ", old ts " << seq_grp_info.last_standby_consistent_ts_
-                   << ", new ts " << consistent_ts;
-        seq_grp_info.last_standby_consistent_ts_ =
-            std::max(seq_grp_info.last_standby_consistent_ts_, consistent_ts);
-    }
-    else
-    {
-        DLOG(INFO) << "Have not received the consistent sequence id " << seq_id
-                   << " for seq grp " << seq_grp << ", current seq id "
-                   << seq_grp_info.last_consistent_standby_sequence_id_;
-        seq_grp_info.pending_standby_consistent_ts_.emplace(seq_id,
-                                                            consistent_ts);
+        // The attempt of OnStandbyWriteDropped() is ignored while another
+        // subscription is being set up.
+        ResubscribeToPrimary();
     }
 }
 
@@ -4180,18 +4359,29 @@ void CcShard::CheckLagAndResubscribe() const
 {
     if (buffered_cmd_cnt_ >= (int64_t) txservice_max_standby_lag)
     {
-        // Resubscribe to the leader.
-        NodeGroupId native_ng = Sharder::Instance().NativeNodeGroup();
-        int64_t cur_prim_term = Sharder::Instance().PrimaryNodeTerm();
-        LOG(WARNING) << "Resubscribe to the leader at term " << cur_prim_term
+        LOG(WARNING) << "Resubscribe to the leader at term "
+                     << Sharder::Instance().PrimaryNodeTerm()
                      << ", since buffered cmd cnt has exceeded the threshold: "
                      << buffered_cmd_cnt_;
-        Sharder::Instance().OnStartFollowing(
-            native_ng,
-            cur_prim_term,
-            Sharder::Instance().LeaderNodeId(native_ng),
-            true);
+        ResubscribeToPrimary();
     }
+}
+
+void CcShard::ResubscribeToPrimary() const
+{
+    const int64_t primary_term = Sharder::Instance().PrimaryNodeTerm();
+    if (primary_term < 0 ||
+        Sharder::Instance().StandbyBecomingLeaderNodeTerm() >= 0)
+    {
+        // Not a standby, or about to stop being one.
+        return;
+    }
+    const NodeGroupId native_ng = Sharder::Instance().NativeNodeGroup();
+    Sharder::Instance().OnStartFollowing(
+        native_ng,
+        primary_term,
+        Sharder::Instance().LeaderNodeId(native_ng),
+        true);
 }
 
 bool CcShard::EnableDefragment() const

@@ -66,8 +66,13 @@ static void ParseEloqStorePathList(
 
 RaftNode::RaftNode(uint32_t ng_id,
                    const std::vector<NodeConfig> &ng_config,
-                   RaftHostManager &hm)
-    : ng_id_(ng_id), ng_config_(ng_config), host_manager_(hm), node_(nullptr)
+                   RaftHostManager &hm,
+                   int64_t data_term)
+    : ng_id_(ng_id),
+      ng_config_(ng_config),
+      host_manager_(hm),
+      node_(nullptr),
+      data_term_(data_term)
 {
     size_t nid = 0;
     for (; nid < ng_config_.size(); ++nid)
@@ -91,6 +96,41 @@ RaftNode::RaftNode(uint32_t ng_id,
     has_standby_node_ = candidate_cnt > 1;
 
     assert(nid < ng_config_.size());
+}
+
+bool RaftNode::RaiseStoredTerm(const std::string &raft_meta_uri,
+                               const std::string &group_id) const
+{
+    if (data_term_ <= 0)
+    {
+        return true;
+    }
+    std::unique_ptr<braft::RaftMetaStorage> meta(
+        braft::RaftMetaStorage::create(raft_meta_uri));
+    if (meta == nullptr || !meta->init().ok())
+    {
+        LOG(ERROR) << "Failed to open the raft term storage " << raft_meta_uri;
+        return false;
+    }
+    int64_t stored_term = 0;
+    braft::PeerId voted_for;
+    butil::Status st =
+        meta->get_term_and_votedfor(&stored_term, &voted_for, group_id);
+    if (st.ok() && stored_term < data_term_)
+    {
+        // A vote belongs to its term, and this node has not voted in the new
+        // one.
+        st = meta->set_term_and_votedfor(data_term_, braft::PeerId(), group_id);
+        LOG(INFO) << "Raft group " << group_id << ": stored term "
+                  << stored_term << " raised to the data's term " << data_term_;
+    }
+    if (!st.ok())
+    {
+        LOG(ERROR) << "Failed to raise the term of raft group " << group_id
+                   << " to " << data_term_ << ": " << st;
+        return false;
+    }
+    return true;
 }
 
 int RaftNode::Start()
@@ -160,6 +200,11 @@ int RaftNode::Start()
         local_node.addr.ip = butil::my_ip();
         local_node.addr.port =
             GET_RAFT_NODE_PORT(host_manager_.node_config_.port_);
+    }
+
+    if (!RaiseStoredTerm(node_options.raft_meta_uri, group_id))
+    {
+        return -1;
     }
 
     local_node.idx = 0;
@@ -829,7 +874,8 @@ bool RaftHostManager::ConnectToTxNode(
     const NodeConfig &node_conf,
     std::unordered_map<uint32_t, std::vector<NodeConfig>> &&cluster_config,
     uint64_t version,
-    int32_t txservice_pid)
+    int32_t txservice_pid,
+    const std::unordered_map<uint32_t, int64_t> &data_terms)
 {
     TxNodeStatus status = TxNodeStatus::Attaching;
     if (!tx_node_status_.compare_exchange_strong(
@@ -866,10 +912,13 @@ bool RaftHostManager::ConnectToTxNode(
             {
                 if (node.node_id_ == node_id)
                 {
-                    nodes_.try_emplace(ng.first,
-                                       ng.first,
-                                       cluster_config_.at(ng.first),
-                                       *this);
+                    auto term_it = data_terms.find(ng.first);
+                    nodes_.try_emplace(
+                        ng.first,
+                        ng.first,
+                        cluster_config_.at(ng.first),
+                        *this,
+                        term_it == data_terms.end() ? 0 : term_it->second);
                     break;
                 }
             }
@@ -924,6 +973,10 @@ bool RaftHostManager::ConnectToTxNode(
     // start a new vote
     GFLAGS_NAMESPACE::SetCommandLineOption(
         "circuit_breaker_max_isolation_duration_ms", "4500");
+    // A member that still hears from the leader refuses to vote for another
+    // one, so a standby that only lost its own connection to the primary does
+    // not take over. Every member of a raft group must have the same setting.
+    GFLAGS_NAMESPACE::SetCommandLineOption("raft_enable_leader_lease", "true");
     brpc::ServerOptions server_options;
     server_options.has_builtin_services = enable_brpc_builtin_services_;
     if (raft_server_.Start(GET_RAFT_NODE_PORT(node_config_.port_),
@@ -1638,6 +1691,19 @@ void RaftNode::on_leader_start(int64_t term)
         }
 
         bthread_usleep(1000000);
+        // Another node may lead by now. braft tells so with on_leader_stop(),
+        // which it does not call before this function returns.
+        braft::NodeStatus status;
+        node_->get_status(&status);
+        if (status.term != term || (status.state != braft::STATE_LEADER &&
+                                    status.state != braft::STATE_TRANSFERRING))
+        {
+            LOG(INFO) << "Node " << host_manager_.node_config_.node_id_
+                      << " lost the leadership of node group " << ng_id_
+                      << " at term " << term
+                      << " before the tx node could start to lead";
+            return;
+        }
         resp.Clear();
         cntl.Reset();
         stub.OnLeaderStart(&cntl, &req, &resp, nullptr);
@@ -1933,8 +1999,11 @@ void RaftNode::on_start_following(const ::braft::LeaderChangeContext &ctx)
          *leader can quickly catch up with the leader election process. This
          *prevents prolonged absence of the new leader from the node
          *group, improving system reliability.
+         *The clock drift (1000 ms) matches as well: with the leader lease, a
+         *voter that waited longer than a standby would refuse the standby's
+         *first request for votes after the leader is lost.
          */
-        node_->reset_election_timeout_ms(2000, 2000);
+        node_->reset_election_timeout_ms(2000, 1000);
     }
 }
 

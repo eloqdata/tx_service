@@ -394,10 +394,16 @@ bool DataStoreService::StartService(bool create_db_if_missing)
                 if (ds_ref.shard_status_.compare_exchange_strong(
                         expect_status, DSShardStatus::Starting))
                 {
-                    // For bootstrap or single node deployment, we pass term 0
-                    // to start db.
-                    ds_ref.data_store_ = data_store_factory_->CreateDataStore(
-                        create_db_if_missing, shard_id, this, true, 0);
+                    // Bootstrap and a single node have no elections, so no
+                    // term is given to them. They continue in the largest term
+                    // of the existing data: 0, unless a cluster wrote it.
+                    int64_t term = 0;
+                    if (LargestDataTerm(shard_id, term))
+                    {
+                        ds_ref
+                            .data_store_ = data_store_factory_->CreateDataStore(
+                            create_db_if_missing, shard_id, this, true, term);
+                    }
                     if (ds_ref.data_store_ == nullptr)
                     {
                         LOG(ERROR) << "Failed to create data store on starting "
@@ -469,8 +475,10 @@ bool DataStoreService::ConnectAndStartDataStore(
     DSShardStatus open_mode,
     bool create_db_if_missing,
     int64_t term,
-    const std::unordered_set<uint16_t> *partition_buckets)
+    const std::unordered_set<uint16_t> *partition_buckets,
+    bool for_standby)
 {
+    assert(!for_standby || open_mode == DSShardStatus::ReadOnly);
     if (open_mode == DSShardStatus::Closed)
     {
         return true;
@@ -546,8 +554,10 @@ bool DataStoreService::ConnectAndStartDataStore(
     }
 
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    bool started = shard_ref.data_store_->StartDB(term, data_shard_id);
+    bool started =
+        shard_ref.data_store_->StartDB(term, data_shard_id, for_standby);
 #else
+    (void) for_standby;
     bool started = shard_ref.data_store_->StartDB(term);
 #endif
     if (!started)
@@ -1708,6 +1718,7 @@ void DataStoreService::BatchWriteRecords(
     const std::vector<uint64_t> &ttl,
     const std::vector<WriteOpType> &op_types,
     bool skip_wal,
+    uint64_t expiry_clock,
     remote::CommonResult &result,
     google::protobuf::Closure *done,
     const uint16_t parts_cnt_per_key,
@@ -1740,6 +1751,7 @@ void DataStoreService::BatchWriteRecords(
                                &ttl,
                                &op_types,
                                skip_wal,
+                               expiry_clock,
                                &result,
                                done,
                                parts_cnt_per_key,
@@ -1754,6 +1766,7 @@ void DataStoreService::BatchWriteRecords(
                                                     ttl,
                                                     op_types,
                                                     skip_wal,
+                                                    expiry_clock,
                                                     result,
                                                     done,
                                                     parts_cnt_per_key,
@@ -1791,6 +1804,7 @@ void DataStoreService::BatchWriteRecords(
                            ttl,
                            op_types,
                            skip_wal,
+                           expiry_clock,
                            result,
                            done,
                            parts_cnt_per_key,
@@ -2743,7 +2757,8 @@ void DataStoreService::CloseDataStore(uint32_t shard_id)
 
 void DataStoreService::OpenDataStore(uint32_t shard_id,
                                      std::unordered_set<uint16_t> &&bucket_ids,
-                                     int64_t term)
+                                     int64_t term,
+                                     bool for_standby)
 {
     auto &ds_ref = data_shards_.at(shard_id);
     const size_t bucket_count = bucket_ids.size();
@@ -2762,16 +2777,27 @@ void DataStoreService::OpenDataStore(uint32_t shard_id,
 
     if (cluster_manager_.IsSingleNode())
     {
-        term = 0;
-        LOG(INFO) << "OpenDataStore with term 0 for single shard";
+        // As in StartService: no elections, so the term is the data's.
+        if (!LargestDataTerm(shard_id, term))
+        {
+            LOG(ERROR) << "OpenDataStore failed for DSS shard " << shard_id
+                       << ": the term of its data is unknown";
+            return;
+        }
+        LOG(INFO) << "OpenDataStore with term " << term << " for single shard";
     }
 
-    DSShardStatus open_mode = DSShardStatus::ReadWrite;
+    const DSShardStatus open_mode =
+        for_standby ? DSShardStatus::ReadOnly : DSShardStatus::ReadWrite;
     bool create_db_if_missing = false;
     // The node group's buckets, which the shard's store limits its sweeps to
     // (DataStore::SetPartitionBuckets).
-    auto res = ConnectAndStartDataStore(
-        shard_id, open_mode, create_db_if_missing, term, &bucket_ids);
+    auto res = ConnectAndStartDataStore(shard_id,
+                                        open_mode,
+                                        create_db_if_missing,
+                                        term,
+                                        &bucket_ids,
+                                        for_standby);
     auto end_time = std::chrono::steady_clock::now();
     auto use_time = std::chrono::duration_cast<std::chrono::milliseconds>(
                         end_time - start_time)
@@ -2803,91 +2829,318 @@ void DataStoreService::OnSnapshotReceived(
     (void) bucket_ids;
 }
 
-void DataStoreService::SetStandbySnapshotPayload(
-    uint32_t shard_id, const std::string &snapshot_path)
+bool DataStoreService::PushesToBackups() const
 {
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    auto &ds_ref = data_shards_.at(shard_id);
-    DLOG(INFO) << "SetStandbySnapshotPayload " << snapshot_path;
+    return !data_store_factory_->IsCloudMode();
+#else
+    return false;
+#endif
+}
 
-    std::string standby_addr;
-    std::string store_path_list = snapshot_path;
-    const size_t addr_delim_pos = snapshot_path.find(':');
-    if (addr_delim_pos != std::string::npos)
-    {
-        const std::string addr_candidate =
-            snapshot_path.substr(0, addr_delim_pos);
-        if (addr_candidate.empty() || addr_candidate == "local" ||
-            (addr_candidate.find('/') == std::string::npos &&
-             addr_candidate.find('@') != std::string::npos))
-        {
-            standby_addr = addr_candidate;
-            store_path_list = snapshot_path.substr(addr_delim_pos + 1);
-        }
-    }
-
-    std::vector<std::string> standby_master_store_paths;
-    std::vector<uint64_t> standby_master_store_path_weights;
-    std::string error_message;
+bool DataStoreService::PushToBackup(uint32_t shard_id,
+                                    uint32_t backup_id,
+                                    const std::string &addr,
+                                    const std::string &store_paths,
+                                    const std::string &copy_name,
+                                    const std::function<bool()> &keep_going,
+                                    std::string &pushed)
+{
+    pushed.clear();
+#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
+    ::eloqstore::BackupLocation location;
+    location.addr_ = addr;
+    std::string error;
     if (!::eloqstore::ParseStorePathListWithWeights(
-            store_path_list,
-            standby_master_store_paths,
-            standby_master_store_path_weights,
-            &error_message))
+            store_paths,
+            location.store_paths_,
+            location.store_path_weights_,
+            &error))
     {
-        LOG(ERROR) << "SetStandbySnapshotPayload invalid payload, shard "
-                   << shard_id << ", payload=" << snapshot_path
-                   << ", error=" << error_message;
-        return;
+        LOG(ERROR) << "Cannot push data shard " << shard_id
+                   << " to backup node " << backup_id
+                   << ", its store paths are invalid: " << store_paths << ", "
+                   << error;
+        return false;
     }
-
-    auto *eloq_store_factory =
-        static_cast<EloqStoreDataStoreFactory *>(data_store_factory_.get());
-    if (!standby_addr.empty())
+    auto &ds_ref = data_shards_.at(shard_id);
+    if (ds_ref.shard_status_.load(std::memory_order_acquire) !=
+        DSShardStatus::ReadWrite)
     {
-        eloq_store_factory->UpdateStandbyMasterAddr(standby_addr);
+        LOG(WARNING) << "Cannot push data shard " << shard_id
+                     << ": it is not open for writing";
+        return false;
     }
-    eloq_store_factory->UpdateStandbyMasterStorePaths(
-        standby_master_store_paths, standby_master_store_path_weights);
-    if (ds_ref.data_store_ != nullptr)
+    remote::PushedPartitions partitions;
+    if (!static_cast<EloqStoreDataStore *>(ds_ref.data_store_.get())
+             ->PushToBackup(
+                 backup_id, location, copy_name, keep_going, partitions))
     {
-        if (!standby_addr.empty())
-        {
-            ds_ref.data_store_->UpdateStandbyMasterAddr(standby_addr);
-        }
-        ds_ref.data_store_->UpdateStandbyMasterStorePaths(
-            standby_master_store_paths, standby_master_store_path_weights);
+        return false;
     }
-
-    DLOG(INFO) << "SetStandbySnapshotPayload assigned, shard " << shard_id
-               << ", payload=" << snapshot_path
-               << ", standby_addr=" << standby_addr
-               << ", path_count=" << standby_master_store_paths.size();
+    if (!copy_name.empty() || partitions.partitions_size() > 0 ||
+        partitions.removed_size() > 0)
+    {
+        partitions.SerializeToString(&pushed);
+    }
+    return true;
 #else
     (void) shard_id;
-    (void) snapshot_path;
+    (void) backup_id;
+    (void) addr;
+    (void) store_paths;
+    (void) copy_name;
+    (void) keep_going;
+    return false;
 #endif
 }
 
-void DataStoreService::ClearStandbySnapshotPayloadForEloqStore(
-    uint32_t shard_id)
+void DataStoreService::OnBackupInstalled(uint32_t shard_id, uint32_t backup_id)
 {
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
     auto &ds_ref = data_shards_.at(shard_id);
-    auto *eloq_store_factory =
-        static_cast<EloqStoreDataStoreFactory *>(data_store_factory_.get());
-    eloq_store_factory->UpdateStandbyMasterAddr("");
-    eloq_store_factory->UpdateStandbyMasterStorePaths({}, {});
-    if (ds_ref.data_store_ != nullptr)
+    if (ds_ref.shard_status_.load(std::memory_order_acquire) ==
+        DSShardStatus::ReadWrite)
     {
-        ds_ref.data_store_->UpdateStandbyMasterAddr("");
-        ds_ref.data_store_->UpdateStandbyMasterStorePaths({}, {});
+        static_cast<EloqStoreDataStore *>(ds_ref.data_store_.get())
+            ->OnBackupInstalled(backup_id);
     }
-    DLOG(INFO) << "ClearStandbySnapshotPayloadForEloqStore, shard=" << shard_id;
 #else
     (void) shard_id;
+    (void) backup_id;
 #endif
 }
+
+void DataStoreService::SetFinishOnBackups(
+    std::function<void(uint32_t, std::function<void(bool)>)> finish_on_backups)
+{
+    std::lock_guard<std::mutex> lk(finish_on_backups_mux_);
+    finish_on_backups_ = std::move(finish_on_backups);
+}
+
+void DataStoreService::FinishOnBackups(uint32_t shard_id,
+                                       std::function<void(bool)> finish)
+{
+    std::function<void(uint32_t, std::function<void(bool)>)> finish_on_backups;
+    {
+        std::lock_guard<std::mutex> lk(finish_on_backups_mux_);
+        finish_on_backups = finish_on_backups_;
+    }
+    if (finish_on_backups)
+    {
+        finish_on_backups(shard_id, std::move(finish));
+    }
+    else
+    {
+        finish(true);
+    }
+}
+
+bool DataStoreService::SyncLocalFiles()
+{
+#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
+    return ::eloqstore::SyncStorePaths(
+               EloqStoreFactory()->Config().eloqstore_configs_.store_path) ==
+           ::eloqstore::KvError::NoError;
+#else
+    return true;
+#endif
+}
+
+bool DataStoreService::PrepareCopy(const std::string &copy_name)
+{
+#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
+    return ::eloqstore::PrepareCopy(
+               EloqStoreFactory()->Config().eloqstore_configs_.store_path,
+               copy_name) == ::eloqstore::KvError::NoError;
+#else
+    (void) copy_name;
+    return false;
+#endif
+}
+
+bool DataStoreService::InstallPushed(uint32_t shard_id,
+                                     const std::string &pushed)
+{
+#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
+    remote::PushedPartitions partitions;
+    if (!partitions.ParseFromString(pushed))
+    {
+        LOG(ERROR) << "Cannot read what the primary pushed for data shard "
+                   << shard_id;
+        return false;
+    }
+    ::eloqstore::PushedCheckpoint checkpoint;
+    checkpoint.tag_ = partitions.tag();
+    checkpoint.term_ = partitions.term();
+    checkpoint.copy_name_ = partitions.copy_name();
+    for (const remote::PushedPartitions::Partition &partition :
+         partitions.partitions())
+    {
+        checkpoint.partitions_.emplace_back(partition.table_name(),
+                                            partition.partition_id());
+    }
+    for (const remote::PushedPartitions::Partition &partition :
+         partitions.removed())
+    {
+        checkpoint.removed_.emplace_back(partition.table_name(),
+                                         partition.partition_id());
+    }
+    const bool full_copy = !partitions.copy_name().empty();
+    if (full_copy)
+    {
+        // It replaces files that an open store reads. The store opens again
+        // when this node becomes a full standby.
+        CloseDataStore(shard_id);
+        if (IsOwnerOfShard(shard_id))
+        {
+            LOG(ERROR) << "Data shard " << shard_id << " is still open";
+            return false;
+        }
+    }
+    const EloqStoreConfig &config = EloqStoreFactory()->Config();
+    // Without shared storage a node keeps one data shard, so every partition
+    // on its disks belongs to this one.
+    const ::eloqstore::KvError err = ::eloqstore::InstallCheckpoint(
+        config.eloqstore_configs_.store_path,
+        config.eloqstore_configs_.store_path_weights,
+        config.branch_name_,
+        checkpoint,
+        [](const ::eloqstore::TableIdent &) { return true; });
+    if (err != ::eloqstore::KvError::NoError)
+    {
+        LOG(ERROR) << "Installing push " << checkpoint.tag_ << " of data shard "
+                   << shard_id << " failed: " << ::eloqstore::ErrorString(err);
+        return false;
+    }
+    if (full_copy)
+    {
+        return WriteHasFullCopy(shard_id, true);
+    }
+    auto &ds_ref = data_shards_.at(shard_id);
+    if (ds_ref.shard_status_.load(std::memory_order_acquire) ==
+        DSShardStatus::ReadOnly)
+    {
+        auto *store =
+            static_cast<EloqStoreDataStore *>(ds_ref.data_store_.get());
+        store->AddInstalled(partitions);
+        if (partitions.removed_size() > 0)
+        {
+            // A table that is created again gets the same file names. The
+            // store must not read the old table's files by the time the
+            // primary sends the new ones.
+            return store->ReopenInstalled();
+        }
+    }
+    return true;
+#else
+    (void) shard_id;
+    (void) pushed;
+    return false;
+#endif
+}
+
+bool DataStoreService::ReopenInstalled(uint32_t shard_id, int64_t term)
+{
+#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
+    auto &ds_ref = data_shards_.at(shard_id);
+    if (ds_ref.shard_status_.load(std::memory_order_acquire) !=
+            DSShardStatus::ReadOnly ||
+        LatestTerm(shard_id) != term)
+    {
+        LOG(INFO) << "Data shard " << shard_id
+                  << " is not open as a backup at term " << term;
+        return false;
+    }
+    return static_cast<EloqStoreDataStore *>(ds_ref.data_store_.get())
+        ->ReopenInstalled();
+#else
+    (void) shard_id;
+    (void) term;
+    return false;
+#endif
+}
+
+bool DataStoreService::ReadHasFullCopy(uint32_t shard_id,
+                                       std::optional<bool> &has_full_copy)
+{
+    has_full_copy.reset();
+#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
+    const ::eloqstore::KvError err = ::eloqstore::ReadHasFullCopy(
+        EloqStoreFactory()->Config().eloqstore_configs_.store_path,
+        shard_id,
+        has_full_copy);
+    LOG_IF(ERROR, err != ::eloqstore::KvError::NoError)
+        << "Cannot read whether the files of data shard " << shard_id
+        << " are complete: " << ::eloqstore::ErrorString(err);
+    return err == ::eloqstore::KvError::NoError;
+#else
+    (void) shard_id;
+    return true;
+#endif
+}
+
+bool DataStoreService::WriteHasFullCopy(uint32_t shard_id, bool has_full_copy)
+{
+#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
+    const ::eloqstore::KvError err = ::eloqstore::WriteHasFullCopy(
+        EloqStoreFactory()->Config().eloqstore_configs_.store_path,
+        shard_id,
+        has_full_copy);
+    LOG_IF(ERROR, err != ::eloqstore::KvError::NoError)
+        << "Cannot record whether the files of data shard " << shard_id
+        << " are complete: " << ::eloqstore::ErrorString(err);
+    return err == ::eloqstore::KvError::NoError;
+#else
+    (void) shard_id;
+    (void) has_full_copy;
+    return true;
+#endif
+}
+
+bool DataStoreService::HasLocalData(uint32_t shard_id) const
+{
+#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
+    for (const std::string &store_path :
+         EloqStoreFactory()->Config().eloqstore_configs_.store_path)
+    {
+        std::error_code ec;
+        if (!std::filesystem::exists(store_path, ec) && !ec)
+        {
+            continue;
+        }
+        std::filesystem::directory_iterator it(store_path, ec);
+        for (; !ec && it != std::filesystem::directory_iterator();
+             it.increment(ec))
+        {
+            // Each partition has a directory of its own.
+            if (::eloqstore::TableIdent::FromString(
+                    it->path().filename().string())
+                    .IsValid())
+            {
+                return true;
+            }
+        }
+        if (ec)
+        {
+            LOG(ERROR) << "Cannot list the files of data shard " << shard_id
+                       << " in " << store_path << ": " << ec.message();
+            return true;
+        }
+    }
+    return false;
+#else
+    (void) shard_id;
+    return true;
+#endif
+}
+
+#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
+EloqStoreDataStoreFactory *DataStoreService::EloqStoreFactory() const
+{
+    return static_cast<EloqStoreDataStoreFactory *>(data_store_factory_.get());
+}
+#endif
 
 void DataStoreService::SetEnableLocalStandbyForEloqStore(bool enable)
 {
@@ -2903,8 +3156,7 @@ void DataStoreService::SetEnableLocalStandbyForEloqStore(bool enable)
 
 bool DataStoreService::ReloadData(uint32_t shard_id,
                                   int64_t term,
-                                  uint64_t snapshot_ts,
-                                  bool from_snapshot)
+                                  uint64_t snapshot_ts)
 {
 #ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
     auto &ds_ref = data_shards_.at(shard_id);
@@ -2917,30 +3169,26 @@ bool DataStoreService::ReloadData(uint32_t shard_id,
                   << ", snapshot_ts " << snapshot_ts;
         return false;
     }
-    const uint64_t latest_snapshot_ts =
-        ds_ref.latest_snapshot_ts_.load(std::memory_order_acquire);
-    if (snapshot_ts < latest_snapshot_ts)
-    {
-        LOG(INFO) << "ReloadData discard stale snapshot for DSS shard "
-                  << shard_id << ", term " << term << ", snapshot_ts "
-                  << snapshot_ts << ", latest_snapshot_ts "
-                  << latest_snapshot_ts;
-        return false;
-    }
 
     bool ok = false;
     if (ds_ref.data_store_ != nullptr &&
         ds_ref.shard_status_.load() != DSShardStatus::Closed)
     {
         LOG(INFO) << "ReloadData for DSS shard " << shard_id << ", term "
-                  << term << ", snapshot_ts " << snapshot_ts
-                  << ", from_snapshot=" << from_snapshot;
-        ok = ds_ref.data_store_->ReloadData(term, snapshot_ts, from_snapshot);
+                  << term << ", snapshot_ts " << snapshot_ts;
+        ok = ds_ref.data_store_->ReloadData(term);
         if (ok)
         {
             ds_ref.latest_term_.store(term, std::memory_order_release);
-            ds_ref.latest_snapshot_ts_.store(snapshot_ts,
-                                             std::memory_order_release);
+            // An older snapshot_ts is no reason to skip the reload. It can
+            // be a checkpoint that was still being written when the last
+            // reload took place.
+            if (snapshot_ts >
+                ds_ref.latest_snapshot_ts_.load(std::memory_order_acquire))
+            {
+                ds_ref.latest_snapshot_ts_.store(snapshot_ts,
+                                                 std::memory_order_release);
+            }
         }
     }
     else
@@ -2950,72 +3198,12 @@ bool DataStoreService::ReloadData(uint32_t shard_id,
                    << shard_id;
     }
     DLOG(INFO) << "ReloadData finished, shard " << shard_id << ", term " << term
-               << ", snapshot_ts " << snapshot_ts
-               << ", from_snapshot=" << from_snapshot << ", ok=" << ok;
+               << ", snapshot_ts " << snapshot_ts << ", ok=" << ok;
     return ok;
 #else
     LOG(INFO) << "ReloadData no-op for non-eloqstore data store";
     (void) shard_id;
     (void) term;
-    (void) snapshot_ts;
-    (void) from_snapshot;
-    return false;
-#endif
-}
-
-bool DataStoreService::CreateSnapshotForStandby(uint32_t shard_id,
-                                                uint32_t ng_id,
-                                                uint64_t snapshot_ts)
-{
-#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    auto &ds_ref = data_shards_.at(shard_id);
-    if (ds_ref.data_store_ == nullptr ||
-        ds_ref.shard_status_.load(std::memory_order_acquire) ==
-            DSShardStatus::Closed)
-    {
-        LOG(ERROR)
-            << "CreateSnapshotForStandby no-op for DSS shard status is closed "
-               "or data store is nullptr, "
-            << shard_id;
-        return false;
-    }
-    auto *eloq_store =
-        static_cast<EloqStoreDataStore *>(ds_ref.data_store_.get());
-    const std::string tag =
-        std::string(DataStoreService::kStandbySnapshotTagPrefix) +
-        std::to_string(snapshot_ts);
-    const bool ok = eloq_store->CreateSnapshotForStandby(ng_id, tag);
-    DLOG(INFO) << "CreateSnapshotForStandby finished, shard " << shard_id
-               << ", ng_id " << ng_id << ", snapshot_ts " << snapshot_ts
-               << ", tag " << tag << ", ok=" << ok;
-    return ok;
-#else
-    (void) shard_id;
-    (void) ng_id;
-    (void) snapshot_ts;
-    return false;
-#endif
-}
-
-bool DataStoreService::DeleteStandbySnapshot(uint32_t shard_id,
-                                             uint64_t snapshot_ts)
-{
-#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-    auto &ds_ref = data_shards_.at(shard_id);
-    if (ds_ref.data_store_ == nullptr)
-    {
-        LOG(WARNING) << "DeleteStandbySnapshot skipped: data store is nullptr, "
-                     << "shard " << shard_id << ", snapshot_ts " << snapshot_ts;
-        return false;
-    }
-    const std::string tag = "snapshot_" + std::to_string(snapshot_ts);
-    ds_ref.data_store_->DeleteStandbySnapshot(
-        std::numeric_limits<uint64_t>::max(), tag);
-    DLOG(INFO) << "DeleteStandbySnapshot submitted, shard " << shard_id
-               << ", tag " << tag;
-    return true;
-#else
-    (void) shard_id;
     (void) snapshot_ts;
     return false;
 #endif

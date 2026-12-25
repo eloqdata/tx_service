@@ -925,13 +925,6 @@ bool DataStoreServiceClusterManager::SwitchShardToReadOnly(
         return true;
     }
 
-    if (shard_status != DSShardStatus::ReadWrite)
-    {
-        DLOG(ERROR) << "Shard " << shard_id << " is not in ReadWrite mode"
-                    << ", status: " << shard_status;
-        return false;
-    }
-
     topology_.UpdateDSShardStatus(shard_id, DSShardStatus::ReadOnly);
     DLOG(INFO) << "SwitchToReadOnly, shard " << shard_id
                << " status: " << shard_status;

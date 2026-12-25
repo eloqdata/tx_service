@@ -204,6 +204,7 @@ SET(ELOQ_SOURCES
     ${TX_SERVICE_SOURCE_DIR}/src/tx_upsert_table_operation.cpp
     ${TX_SERVICE_SOURCE_DIR}/src/sk_generator.cpp
     ${TX_SERVICE_SOURCE_DIR}/src/data_sync_task.cpp
+    ${TX_SERVICE_SOURCE_DIR}/src/store/backup_pusher.cpp
     ${TX_SERVICE_SOURCE_DIR}/src/store/snapshot_manager.cpp
     ${TX_SERVICE_SOURCE_DIR}/src/sequences/sequences.cpp
     ${TX_SERVICE_SOURCE_DIR}/tx-log-protos/log_agent.cpp

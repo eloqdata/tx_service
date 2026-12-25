@@ -216,6 +216,12 @@ struct InitTxRequest : public TemplateTxRequest<InitTxRequest, size_t>
      * lives in that group's state.
      */
     uint32_t log_group_id_{UINT32_MAX};
+    /**
+     * Whether the transaction may also start while this node still replays the
+     * node group's log. Only the flush of a recovering node sets it
+     * (NewRecoveryCkptTx).
+     */
+    bool allow_during_recovery_{false};
 };
 
 struct ReadTxRequest

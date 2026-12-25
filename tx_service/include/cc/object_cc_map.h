@@ -87,6 +87,7 @@ public:
     using CcMap::AcquireCceKeyLock;
     using CcMap::cc_ng_id_;
     using CcMap::ccm_has_full_entries_;
+    using CcMap::entries_removed_;
     using CcMap::last_dirty_commit_ts_;
     using CcMap::LockHandleForResumedRequest;
     using CcMap::MoveRequest;
@@ -883,19 +884,20 @@ public:
 
         StandbyForwardEntry *forward_entry = nullptr;
         remote::KeyObjectStandbyForwardRequest *forward_req = nullptr;
-        if (!shard_->GetSubscribedStandbys().empty())
+        if (shard_->HasSubscribedStandby())
         {
             forward_entry = cce->ForwardEntry();
             if (!forward_entry)
             {
-                auto forward_entry_ptr =
-                    std::make_unique<StandbyForwardEntry>();
+                auto forward_entry_ptr = shard_->NewStandbyForwardEntry();
                 forward_entry = forward_entry_ptr.get();
                 cce->SetForwardEntry(std::move(forward_entry_ptr));
                 forward_req = &forward_entry->Request();
                 forward_req->set_primary_leader_term(ng_term);
                 forward_req->set_tx_number(req.Txn());
-                forward_req->set_table_name(table_name_.String());
+                const std::string_view table_name = table_name_.StringView();
+                forward_req->set_table_name(table_name.data(),
+                                            table_name.size());
                 forward_req->set_table_type(
                     remote::ToRemoteType::ConvertTableType(table_name_.Type()));
                 forward_req->set_table_engine(
@@ -906,20 +908,17 @@ public:
                 {
                     forward_req->set_has_overwrite(true);
                 }
-                std::string key_str;
 
                 if (req.Key() == nullptr)
                 {
                     assert(req.KeyImage() != nullptr &&
                            !req.KeyImage()->empty());
-                    key_str = *req.KeyImage();
+                    forward_req->set_key(*req.KeyImage());
                 }
                 else
                 {
-                    req.Key()->Serialize(key_str);
+                    req.Key()->Serialize(*forward_req->mutable_key());
                 }
-
-                forward_req->set_key(std::move(key_str));
             }
             else
             {
@@ -1406,8 +1405,7 @@ public:
         assert(ccp != nullptr);
         bool s_obj_exist = (cce->PayloadStatus() == RecordStatus::Normal);
 
-        auto subscribed_standbys = shard_->GetSubscribedStandbys();
-        bool has_subscribed_standby = !subscribed_standbys.empty();
+        const bool has_subscribed_standby = shard_->HasSubscribedStandby();
         StandbyForwardEntry *forward_entry = cce->ForwardEntry();
         LOG_IF(WARNING, has_subscribed_standby && forward_entry == nullptr)
             << "Subscribed standbys exist, but forward_entry is null. "
@@ -1924,8 +1922,7 @@ public:
         else if (schema_version > schema_ts_)
         {
             // Wait for DDL operation clearring this ccm.
-            shard_->EnqueueWaitListIfSchemaMismatch(&req);
-            return false;
+            return req.WaitForSchema(*shard_);
         }
 
         uint64_t obj_version = req.ObjectVersion();
@@ -1943,28 +1940,21 @@ public:
         decoded_key.Deserialize(key_str->data(), offset, KeySchema());
         const KeyT *look_key = &decoded_key;
 
-        // In skip_kv mode there is no data store handler and nothing is
-        // checkpointed to shared storage, so the forward message must be
-        // applied.
-        if (!txservice_skip_kv && Sharder::Instance().StandbyNodeTerm() >= 0 &&
-            Sharder::Instance().GetDataStoreHandler()->IsSharedStorage() &&
-            commit_ts < Sharder::Instance().NativeNodeGroupCkptTs())
+        const bool covered = req.CoveredByCheckpoint();
+        if (covered && Find(*look_key) == End())
         {
-            auto it = Find(*look_key);
-            if (it == End())
-            {
-                // Discard the forward message since it has already been
-                // checkpointed. And the checkpointed data will be fetched when
-                // a forward message with bigger commit_ts than ckpt_ts is
-                // received.
-                return req.SetFinish(*shard_);
-            }
+            // Discard the forward message since it has already been
+            // checkpointed. And the checkpointed data will be fetched when
+            // a forward message with bigger commit_ts than ckpt_ts is
+            // received.
+            return req.SetFinish(*shard_);
         }
 
-        // first time the request is processed
-        auto it = FindEmplace(*look_key);
+        const bool must_not_wait = req.MustNotWaitForMemory();
+        auto it = FindEmplace(*look_key, /*force_emplace=*/must_not_wait);
         cce = it->second;
-        if (cce == nullptr || UnreservedWriteMustWait())
+        if (cce == nullptr || (commit_ts > cce->CommitTs() && !must_not_wait &&
+                               UnreservedWriteMustWait()))
         {
             // A new entry cannot be admitted, or the entry is there, found or
             // just emplaced, and the heap is too full to apply a write that
@@ -1974,6 +1964,22 @@ public:
         }
         assert(cce);
         ccp = it.GetPage();
+        if (covered && commit_ts > cce->CommitTs() && cce->IsFree() &&
+            !cce->GetBeingCkpt() && UnreservedWriteMustWait())
+        {
+            // The heap is full, and the data store has this write and so
+            // everything the older version in the entry has. Evict that
+            // version instead of replacing it; the next access loads the newer
+            // one. An entry that is locked or awaits a load cannot be evicted:
+            // its write is applied below, above the memory limit.
+            if (cce->PayloadStatus() == RecordStatus::Normal)
+            {
+                TemplateCcMap<KeyT, ValueT, false, false>::normal_obj_sz_--;
+            }
+            ccm_has_full_entries_ = false;
+            CleanEntry(cce, ccp);
+            return req.SetFinish(*shard_);
+        }
 
         const int32_t part_id =
             Sharder::MapKeyHashToHashPartitionId(look_key->Hash());
@@ -2338,7 +2344,10 @@ public:
             // Orphan lock recovery only looks the key up: the lock it
             // recovers sits on an existing entry, so it never needs a new
             // one. Log replay finds or emplaces the entry.
-            auto it = req.IsLockRecovery() ? Find(key) : FindEmplace(key);
+            const bool over_limit =
+                !req.IsLockRecovery() && shard_->ReplayMayExceedMemoryLimit();
+            auto it =
+                req.IsLockRecovery() ? Find(key) : FindEmplace(key, over_limit);
             CcEntry<KeyT, ValueT, false, false> *cce = it->second;
             CcPage<KeyT, ValueT, false, false> *ccp = it.GetPage();
 
@@ -2377,7 +2386,8 @@ public:
                 // below its timestamp, so waiting for memory here could wait
                 // on the very flush this lock blocks.
             }
-            else if (cce == nullptr || UnreservedWriteMustWait())
+            else if (cce == nullptr ||
+                     (!over_limit && UnreservedWriteMustWait()))
             {
                 // Either a new entry cannot be admitted, or the entry is
                 // there, found or just emplaced, and the heap is too full to
@@ -2387,6 +2397,11 @@ public:
                 req.SetNextCore(next_core);
                 shard_->EnqueueWaitListIfMemoryFull(&req);
                 return false;
+            }
+            else
+            {
+                // This record waits no longer; the next one waits anew.
+                req.ClearMemoryParkStamp();
             }
 
             bool txn_expired = valid_scope < shard_->NowInMilliseconds();
@@ -2401,6 +2416,14 @@ public:
                 offset += cmds_len;
                 continue;
             }
+            // The log does not ship a key's records in commit order. If the key
+            // is not in memory, and entries have been evicted since the
+            // replay began, a newer record of it may have been applied,
+            // flushed and evicted already. So every command waits for the
+            // key's version in the data store, one that overwrites the object
+            // too. An orphan lock's command is always the key's newest.
+            const bool load_first = payload_status == RecordStatus::Unknown &&
+                                    entries_removed_ && !req.IsLockRecovery();
             bool acquired_extra_data = false;
             BufferedTxnCmdList *buffered_cmd_list = nullptr;
             if (cce->GetKeyLock() == nullptr)
@@ -2418,7 +2441,7 @@ public:
 
                 // Skip commands before this tx since they are already
                 // expired.
-                if (cce->HasBufferedCommandList())
+                if (cce->HasBufferedCommandList() || load_first)
                 {
                     // Create a txn command. We do not care about the actual
                     // commands since they have already expired.
@@ -2431,7 +2454,7 @@ public:
                     buffered_cmd_list = &cce->BufferedCommandList();
                     int64_t buffered_cmd_cnt_old = buffered_cmd_list->Size();
                     cce->EmplaceAndCommitBufferedTxnCommand(
-                        txn_cmd, shard_->NowInMilliseconds());
+                        txn_cmd, shard_->NowInMilliseconds(), load_first);
                     int64_t buffered_cmd_cnt_new = buffered_cmd_list->Size();
                     shard_->UpdateBufferedCommandCnt(buffered_cmd_cnt_new -
                                                      buffered_cmd_cnt_old);
@@ -2462,33 +2485,6 @@ public:
                            << ", expired: " << txn_expired
                            << ", cce version: " << cce->CommitTs();
 
-                // load payload from kvstore before committing pending
-                // commands. If there's already read intent on cce, that
-                // means a previous replay cc has already sent fetch record.
-                if (!ignore_previous_version &&
-                    cce->PayloadStatus() == RecordStatus::Unknown &&
-                    (!cce->GetKeyLock() || cce->GetKeyLock()->IsEmpty()))
-                {
-                    int64_t cc_ng_candid_term =
-                        Sharder::Instance().CandidateLeaderTerm(cc_ng_id_);
-                    int64_t cc_ng_term =
-                        Sharder::Instance().LeaderTerm(cc_ng_id_);
-                    int64_t ng_term = std::max(cc_ng_candid_term, cc_ng_term);
-                    if (ng_term < 0)
-                    {
-                        req.SetFinish();
-                        return true;
-                    }
-
-                    // If kv is skipped then log should always be skipped
-                    // too.
-                    assert(!txservice_skip_kv);
-                    // Create key lock and extra struct for the cce. Fetch
-                    // record will pin the cce to prevent it from being
-                    // recycled before fetch record returns.
-                    cce->GetOrCreateKeyLock(shard_, this, ccp);
-                    fetch_record(ng_term);
-                }
                 // extract command list
                 const uint16_t cmd_cnt = *reinterpret_cast<decltype(cmd_cnt) *>(
                     log_blob.data() + offset);
@@ -2516,13 +2512,13 @@ public:
                 buffered_cmd_list = &cce->BufferedCommandList();
                 int64_t buffered_cmd_cnt_old = buffered_cmd_list->Size();
                 cce->EmplaceAndCommitBufferedTxnCommand(
-                    txn_cmd, shard_->NowInMilliseconds());
+                    txn_cmd, shard_->NowInMilliseconds(), load_first);
                 int64_t buffered_cmd_cnt_new = buffered_cmd_list->Size();
                 shard_->UpdateBufferedCommandCnt(buffered_cmd_cnt_new -
                                                  buffered_cmd_cnt_old);
             }
 
-            if (buffered_cmd_list != nullptr && buffered_cmd_list->Empty())
+            if (buffered_cmd_list == nullptr || buffered_cmd_list->Empty())
             {
                 // Recycles the lock if this and prior commands have been
                 // applied and there is no pending command.
@@ -2534,12 +2530,22 @@ public:
                 }
                 (void) lock_recycled;
             }
-#ifdef DATA_STORE_TYPE_ELOQDSS_ELOQSTORE
-            else if (buffered_cmd_list != nullptr)
+            else if (cce->PayloadStatus() == RecordStatus::Unknown)
             {
-                fetch_record(Sharder::Instance().StandbyNodeTerm());
+                // The commands wait for the key's version in the data store;
+                // BackFill() applies them on it. The load pins the entry, and
+                // a key whose load is already in flight is not loaded twice.
+                // With a known status they wait for an older record that the
+                // log has yet to ship, and a load would not help.
+                const int64_t ng_term =
+                    Sharder::Instance().LeaderOrCandidateTerm(cc_ng_id_);
+                if (ng_term >= 0)
+                {
+                    // If kv is skipped then log should always be skipped too.
+                    assert(!txservice_skip_kv);
+                    fetch_record(ng_term);
+                }
             }
-#endif
 
             payload_status = cce->PayloadStatus();
 
@@ -2601,8 +2607,7 @@ public:
                 cce->SetPendingCmd(nullptr);
 
                 // Forward the update to standby node.
-                if (!shard_->GetSubscribedStandbys().empty() &&
-                    cce->ForwardEntry())
+                if (shard_->HasSubscribedStandby() && cce->ForwardEntry())
                 {
                     auto forward_entry = cce->ForwardEntry();
                     forward_entry->Request().set_commit_ts(commit_ts);
@@ -2684,8 +2689,7 @@ public:
         if (cce->PayloadStatus() == RecordStatus::Unknown ||
             cce->CommitTs() < commit_ts)
         {
-            cce->SetCommitTsPayloadStatus(commit_ts, status);
-            cce->SetCkptTs(commit_ts);
+            const bool was_dirty_before_load = cce->IsDirty();
             DLOG(INFO) << "BackFill key: " << cce->KeyString()
                        << ", status: " << int(status)
                        << ", commit_ts: " << commit_ts;
@@ -2697,8 +2701,14 @@ public:
             }
             else
             {
-                assert(cce->payload_.cur_payload_ == nullptr);
+                // The data store may know of a delete newer than the version a
+                // replay installed (RecoveryDeleteExpireTs()).
+                cce->payload_.SetCurrentPayload(nullptr);
             }
+
+            cce->SetCommitTsPayloadStatus(commit_ts, status);
+            cce->SetCkptTs(commit_ts);
+            this->OnFlushed(cce, was_dirty_before_load);
 
             // Check if there's any buffered replay cmds, and try to
             // commit them.
@@ -2707,11 +2717,13 @@ public:
                 BufferedTxnCmdList &buffered_cmd_list =
                     cce->BufferedCommandList();
                 int64_t buffered_cmd_cnt_old = buffered_cmd_list.Size();
-                // Clear cmds with smaller version than kv version.
+                // Clear the cmds that the kv version includes. The version a
+                // cmd produced decides, not the one it was applied on: a cmd
+                // that overwrites the object may not know the latter.
                 for (auto it = buffered_cmd_list.txn_cmd_list_.begin();
                      it != buffered_cmd_list.txn_cmd_list_.end();)
                 {
-                    if (it->obj_version_ >= commit_ts)
+                    if (it->new_version_ > commit_ts)
                     {
                         break;
                     }

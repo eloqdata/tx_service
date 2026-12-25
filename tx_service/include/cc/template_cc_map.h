@@ -1445,8 +1445,9 @@ public:
 
         int64_t standby_node_term = Sharder::Instance().StandbyNodeTerm();
 
-        if (!Sharder::Instance().CheckLeaderTerm(cce_addr.NodeGroupId(),
-                                                 cce_addr.Term()) &&
+        // A flush during recovery holds its read lock at the candidate term.
+        if (!Sharder::Instance().CheckLeaderOrCandidateTerm(
+                cce_addr.NodeGroupId(), cce_addr.Term()) &&
             (standby_node_term < 0 || standby_node_term != cce_addr.Term()))
         {
             LOG(INFO) << "PostReadCc, node_group(#" << cce_addr.NodeGroupId()
@@ -1626,7 +1627,8 @@ public:
         {
             ng_term = Sharder::Instance().CandidateLeaderTerm(ng_id);
         }
-        else
+
+        if (ng_term < 0)
         {
             ng_term = Sharder::Instance().LeaderTerm(ng_id);
             ng_term = std::max(ng_term, Sharder::Instance().StandbyNodeTerm());
@@ -5537,9 +5539,14 @@ public:
             return false;
         }
 
+        // A recovering node flushes too. The candidate term is read before the
+        // leader term (Sharder::LeaderOrCandidateTerm).
+        const int64_t candidate_term =
+            Sharder::Instance().CandidateLeaderTerm(req.NodeGroupId());
         int64_t ng_term = Sharder::Instance().LeaderTerm(req.NodeGroupId());
         int64_t standby_node_term = Sharder::Instance().StandbyNodeTerm();
-        int64_t current_term = std::max(ng_term, standby_node_term);
+        int64_t current_term =
+            std::max({candidate_term, ng_term, standby_node_term});
 
         if (current_term < 0 || current_term != req.node_group_term_)
         {
@@ -5741,7 +5748,7 @@ public:
                                                     TxKey(key),
                                                     cce,
                                                     cc_ng_id_,
-                                                    ng_term,
+                                                    current_term,
                                                     nullptr,
                                                     part_id);
                             }
@@ -7875,6 +7882,17 @@ public:
             }
             else
             {
+                if (cce->HasBufferedCommandList())
+                {
+                    // Commands that wait for an older one, or for the key's
+                    // version in the data store. The store has them, or the
+                    // log ships them again, with all they wait for.
+                    const auto buffered_cnt =
+                        static_cast<int64_t>(cce->BufferedCommandList().Size());
+                    cce->BufferedCommandList().Clear();
+                    shard_->UpdateBufferedCommandCnt(-buffered_cnt);
+                    cce->RecycleKeyLock(*shard_);
+                }
                 // if log is enabled, we only need to flush data after primary
                 // last ckpt ts.
                 if (cce->CommitTs() <= ckpt_ts)
@@ -7890,6 +7908,12 @@ public:
         if (update_any && now_ts > last_dirty_commit_ts_)
         {
             last_dirty_commit_ts_ = now_ts;
+        }
+        if (!txservice_skip_wal)
+        {
+            // What the standby evicted does not matter to the replay: the log
+            // ships every write newer than the last checkpoint.
+            entries_removed_ = false;
         }
         return true;
     }
@@ -8471,6 +8495,7 @@ public:
         AdjustDataKeyStats(-1, was_dirty ? -1 : 0);
         shard_->AdjustDataKeyStats(table_name_, -1, was_dirty ? -1 : 0);
         ccpage->Remove(cce);
+        entries_removed_ = true;
 
         RebalancePage(ccpage, page_it, true);
     }
@@ -11534,6 +11559,7 @@ protected:
         {
             clean_guard->Compact();
             free_cnt += clean_guard->FreedCount();
+            entries_removed_ = true;
         }
         if (!VersionedRecord)
         {

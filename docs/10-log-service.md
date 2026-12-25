@@ -299,7 +299,9 @@ depends on their semantic categories, not a duplicated field inventory.
 After store checkpointing succeeds, the current CC leader reports a checkpoint
 timestamp to every log group. `LogInstance` accepts the update only for the
 recorded CC NG term, so an old leader cannot truncate records needed by its
-successor.
+successor. A group that does not record the timestamp answers with a failure:
+the leader's data store may drop expired objects only by a checkpoint that every
+group has recorded ([07](07-durability-and-recovery.md)).
 
 `LogState` uses the checkpoint as the lower recovery boundary and eventually
 removes data records that are no longer needed. Retention mechanics differ by
@@ -326,6 +328,15 @@ service. Separate shipping work per log group allows a node to receive replay
 in parallel. The tx side orders metadata before ordinary data and publishes its
 leader term only after all groups finish. The replay list carries the cluster
 gate slot after cluster-scale and before schema metadata.
+
+A new leader first registers its term alone, before it opens its data store
+(`ReplayLogRequest.no_replay`, `LogAgent::RegisterTermOnce`). The group's leader
+answers with the NG's last checkpoint, which cannot move from then on, and with
+the commit timestamp of the newest schema change, range split or cluster scale
+on record, or that one is unfinished. By these a node that was a standby decides
+whether its memory can stand in for what the log no longer ships
+([standby_replication_protocol.md](standby_replication_protocol.md)). Finished
+operations stay on record until every NG's checkpoint is an hour past them.
 
 Each group's finish message also carries the latest transaction identity it has
 committed for the NG: the low 32 bits of a transaction number, a per-core

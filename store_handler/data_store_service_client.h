@@ -212,6 +212,65 @@ public:
         }
     }
 
+    /**
+     * @brief In EloqStore's local mode a standby has the checkpoints that the
+     * primary pushed to it, so only cloud mode opens without the primary; see
+     * DataStoreHandler::OpensWithoutPrimary().
+     */
+    bool OpensWithoutPrimary() const override
+    {
+        return !bind_data_shard_with_ng_ || data_store_service_ == nullptr ||
+               data_store_service_->IsCloudMode();
+    }
+
+    /**
+     * @brief True in EloqStore's local mode; see
+     * DataStoreHandler::PushesToBackups().
+     */
+    bool PushesToBackups() const override
+    {
+        return bind_data_shard_with_ng_ && data_store_service_ != nullptr &&
+               data_store_service_->PushesToBackups();
+    }
+
+    bool PushToBackup(uint32_t ng_id,
+                      const txservice::store::BackupNode &backup,
+                      const std::string &copy_name,
+                      const std::function<bool()> &keep_going,
+                      std::string &pushed) override;
+    void OnBackupInstalled(uint32_t ng_id, uint32_t backup_node_id) override;
+    void SetFinishOnBackups(
+        std::function<void(uint32_t, std::function<void(bool)>)>
+            finish_on_backups) override;
+    bool SyncLocalFiles() override;
+    bool PrepareCopy(const std::string &copy_name) override;
+    bool InstallPushed(uint32_t ng_id, const std::string &pushed) override;
+    bool ReadHasFullCopy(uint32_t ng_id,
+                         std::optional<bool> &has_full_copy) override;
+    bool WriteHasFullCopy(uint32_t ng_id, bool has_full_copy) override;
+    bool HasStoredData(uint32_t ng_id) override;
+
+    /**
+     * @brief Such a delete is stored as an empty value with a TTL; see
+     * DataStoreHandler::KeepsRecoveryDeletes().
+     */
+    bool KeepsRecoveryDeletes() const override
+    {
+        return true;
+    }
+
+    /**
+     * @brief Asks the data store service in this process, whose data shard g
+     * holds node group g's data; see DataStoreHandler::LargestDataTerm().
+     * Data shards that are not bound to node groups keep no node group terms.
+     */
+    bool LargestDataTerm(uint32_t ng_id, int64_t &term) override
+    {
+        term = 0;
+        return !bind_data_shard_with_ng_ || data_store_service_ == nullptr ||
+               data_store_service_->LargestDataTerm(ng_id, term);
+    }
+
     void ScheduleTimerTasks() override;
 
     DataStoreFactoryType DataStoreType() const
@@ -499,10 +558,6 @@ public:
                        std::vector<txservice::VersionTxRecord> &archives,
                        uint64_t from_ts) override;
 
-    bool CreateSnapshotForStandby(uint32_t ng_id,
-                                  std::vector<std::string> &snapshot_files,
-                                  uint64_t snapshot_ts) override;
-
     bool CreateSnapshotForBackup(const std::string &backup_name,
                                  std::vector<std::string> &backup_files,
                                  uint64_t backup_ts = 0) override;
@@ -575,12 +630,9 @@ public:
     bool RequestSyncSnapshot(uint32_t ng_id,
                              int64_t ng_term,
                              uint64_t snapshot_ts) override;
-    void DeleteStandbySnapshot(uint32_t ng_id, uint64_t snapshot_ts) override;
     void DeleteStandbySnapshotsBefore(uint32_t ng_id,
                                       uint64_t snapshot_ts) override;
     uint64_t CurrentStandbySnapshotTs(uint32_t ng_id) override;
-    void SetStandbySnapshotPayload(uint32_t ng_id,
-                                   const std::string &snapshot_path) override;
 
     /**
      * Serialize a record with is_deleted flag and record string.
@@ -1000,7 +1052,23 @@ private:
     DataStoreService *data_store_service_;
 
     bool need_bootstrap_{false};
+    /**
+     * Whether Connect() is creating the prebuilt tables. The node does not
+     * serve yet then, so no backup node follows it that could have them; the
+     * first copy that one gets contains them.
+     */
+    std::atomic<bool> creating_prebuilt_tables_{false};
     bool bind_data_shard_with_ng_{false};
+
+    /**
+     * @brief Makes closing and opening this node's data shard one step.
+     *
+     * A standby opens its shard on a background thread
+     * (RequestSyncSnapshot()) while a leader start or a new subscription
+     * closes it. Without the lock, one that arrives during the open would
+     * leave the shard open at the older term.
+     */
+    bthread::Mutex open_data_store_mux_;
 
     struct DssNode
     {

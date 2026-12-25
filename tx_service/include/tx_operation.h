@@ -395,6 +395,7 @@ struct InitTxnOperation : TransactionOperation
 
     uint32_t log_group_id_{UINT32_MAX};
     uint32_t tx_ng_id_;
+    bool allow_during_recovery_{false};  ///< See InitTxRequest.
     CcHandlerResult<InitTxResult> hd_result_;
 };
 
@@ -1754,6 +1755,12 @@ struct SplitFlushRangeOp : public CompositeTransactionOperation
      * ckpt_ts of CcEntry for now.
      */
     AsyncOp<Void> data_sync_op_;
+    /**
+     * @brief Waits until the backup nodes have the flushed data too
+     * (DataStoreHandler::StoreOnBackups()): after the commit log a recovery
+     * does not flush it again.
+     */
+    AsyncOp<Void> store_on_backups_op_;
     /**
      * @brief Acquire write lock on all node group on the old partition and
      * new partition.

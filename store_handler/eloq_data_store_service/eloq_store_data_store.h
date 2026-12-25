@@ -21,9 +21,15 @@
  */
 #pragma once
 
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
+#include "checkpoint_push.h"
 #include "data_store.h"
 #include "data_store_service.h"
 #include "eloq_store.h"
@@ -41,9 +47,15 @@ struct EloqStoreOperationData : public Poolable
     EloqStoreOperationData(const EloqStoreOperationData &rhs) = delete;
     EloqStoreOperationData(EloqStoreOperationData &&rhs) = delete;
 
-    void Reset(Poolable *ds_req_ptr)
+    /**
+     * @brief Prepares the pooled operation for a request.
+     * @param ds_req_ptr The data store request it serves.
+     * @param data_store The data store, for an operation that writes.
+     */
+    void Reset(Poolable *ds_req_ptr, EloqStoreDataStore *data_store = nullptr)
     {
         data_store_request_ptr_ = ds_req_ptr;
+        data_store_ = data_store;
     }
 
     void Clear() override
@@ -66,9 +78,19 @@ struct EloqStoreOperationData : public Poolable
         return data_store_request_ptr_;
     }
 
+    /**
+     * @brief The data store that a writing operation belongs to.
+     * @return The data store; null for a read.
+     */
+    EloqStoreDataStore *Store() const
+    {
+        return data_store_;
+    }
+
 private:
     ReqT eloq_store_request_;
     Poolable *data_store_request_ptr_{nullptr};
+    EloqStoreDataStore *data_store_{nullptr};  ///< See Store().
 };
 
 struct ScanDeleteOperationData : public Poolable
@@ -85,9 +107,18 @@ public:
     ScanDeleteOperationData(const ScanDeleteOperationData &rhs) = delete;
     ScanDeleteOperationData(ScanDeleteOperationData &&rhs) = delete;
 
-    void Reset(Poolable *ds_req_ptr, ::eloqstore::EloqStore *store)
+    /**
+     * @brief Prepares the pooled operation for a request.
+     * @param ds_req_ptr The data store request it serves.
+     * @param data_store The data store.
+     * @param store The EloqStore below it.
+     */
+    void Reset(Poolable *ds_req_ptr,
+               EloqStoreDataStore *data_store,
+               ::eloqstore::EloqStore *store)
     {
         data_store_request_ptr_ = ds_req_ptr;
+        data_store_ = data_store;
         op_ts_ =
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::high_resolution_clock::now().time_since_epoch())
@@ -149,6 +180,15 @@ public:
         return eloq_store_;
     }
 
+    /**
+     * @brief The data store that the operation belongs to.
+     * @return The data store.
+     */
+    EloqStoreDataStore *Store() const
+    {
+        return data_store_;
+    }
+
 private:
     ::eloqstore::ScanRequest kv_scan_req_;
     ::eloqstore::BatchWriteRequest kv_write_req_;
@@ -158,10 +198,61 @@ private:
     std::string last_scan_end_key_{""};
     Stage op_stage_{Stage::SCAN};
     ::eloqstore::EloqStore *eloq_store_{nullptr};
+    EloqStoreDataStore *data_store_{nullptr};  ///< See Store().
 
     friend class EloqStoreDataStore;
 };
 
+/**
+ * @brief Remembers which partitions were written to, and in which order, so
+ * that a push to a backup node sends only those that changed since the last
+ * one. Thread-safe.
+ */
+class PartitionChanges
+{
+public:
+    /**
+     * @brief Notes that a partition was written to.
+     * @param partition The partition. Its write must have ended.
+     */
+    void Add(const ::eloqstore::TableIdent &partition)
+    {
+        std::lock_guard<std::mutex> lk(mux_);
+        last_change_.insert_or_assign(partition, ++count_);
+    }
+
+    /**
+     * @brief Lists the partitions written to since an earlier point.
+     * @param since The result of an earlier call; 0 for all that were ever
+     * written to.
+     * @param[out] partitions The partitions.
+     * @return This point, for a later call.
+     */
+    uint64_t Since(uint64_t since,
+                   std::vector<::eloqstore::TableIdent> &partitions) const
+    {
+        partitions.clear();
+        std::lock_guard<std::mutex> lk(mux_);
+        for (const auto &[partition, change] : last_change_)
+        {
+            if (change > since)
+            {
+                partitions.push_back(partition);
+            }
+        }
+        return count_;
+    }
+
+private:
+    mutable std::mutex mux_;  ///< Guards the members below.
+    uint64_t count_{0};       ///< How many changes there were.
+    /** The number of each partition's last change. */
+    std::unordered_map<::eloqstore::TableIdent, uint64_t> last_change_;
+};
+
+/**
+ * @brief The data store of one data shard, on the EloqStore of the process.
+ */
 class EloqStoreDataStore : public DataStore
 {
 public:
@@ -190,23 +281,38 @@ public:
      *
      * @param term The data shard's term.
      * @param data_shard_id The data shard, the store's data store shard id.
+     * @param read_only Whether to attach it read-only: this node reads what
+     * the shard's owner writes, and changes nothing in the cloud.
      * @return Whether the shard is attached; false on ExpiredTerm, when a
      * newer term owns the shard.
      */
-    bool StartDB(int64_t term, uint32_t data_shard_id) override
+    bool StartDB(int64_t term,
+                 uint32_t data_shard_id,
+                 bool read_only = false) override
     {
         LOG(INFO) << "Attaching data shard " << data_shard_id
                   << " to the EloqStore at term " << term << ", owning "
                   << partition_buckets_.size()
-                  << " buckets (0: every partition)";
-        ::eloqstore::KvError res = store_->AttachShard(data_shard_id, term);
+                  << " buckets (0: every partition)"
+                  << (read_only ? ", read-only" : "");
+        ::eloqstore::KvError res =
+            store_->AttachShard(data_shard_id, term, read_only);
         if (res != ::eloqstore::KvError::NoError)
         {
             LOG(ERROR) << "Attaching data shard " << data_shard_id
                        << " to the EloqStore failed with error code: "
                        << static_cast<uint32_t>(res);
+            return false;
         }
-        return res == ::eloqstore::KvError::NoError;
+        // What the backups got in an earlier term says nothing about this
+        // one, and the shard has nothing loaded that could be outdated.
+        {
+            std::lock_guard<std::mutex> lk(backups_mux_);
+            backups_.clear();
+        }
+        std::lock_guard<std::mutex> lk(installed_mux_);
+        installed_.clear();
+        return true;
     }
 
     /**
@@ -298,7 +404,7 @@ public:
      * Every data shard's partitions share the store's storage: one cloud
      * store path for the cluster, and in local mode one store path per node.
      * So the operations that sweep it for a data shard (prewarm, archives for
-     * backups and standby snapshots, branches, reopen) must pick that shard's
+     * backups and pushes, branches, reopen) must pick that shard's
      * partitions. The set belongs to the data shard, not the process: the one
      * store hosts a shard for each node group the node leads.
      *
@@ -312,22 +418,76 @@ public:
         const std::unordered_set<uint16_t> &bucket_ids) override;
 
     void CreateSnapshotForBackup(CreateSnapshotForBackupRequest *req) override;
-    bool CreateSnapshotForStandby(uint32_t ng_id, std::string_view tag);
     void DeleteStandbySnapshot(uint64_t term, std::string_view tag) override;
     bool ListArchiveTags(std::string_view prefix,
                          std::vector<ArchiveEntry> *entries);
 
-    bool ReloadData(int64_t term,
-                    uint64_t snapshot_ts,
-                    bool from_snapshot) override;
+    bool ReloadData(int64_t term) override;
 
-    void UpdateStandbyMasterStorePaths(
-        const std::vector<std::string> &store_paths,
-        const std::vector<uint64_t> &store_path_weights) override;
-    void UpdateStandbyMasterAddr(
-        const std::string &standby_master_addr) override;
+    /**
+     * @brief Sends a backup node all that was written to this data shard
+     * before the call and that the backup does not have. Blocks until the
+     * files are there; the backup uses them once it has installed the push
+     * (DataStoreService::InstallPushed). One call per backup at a time.
+     *
+     * @param backup_id The backup's node id.
+     * @param location Where its store is.
+     * @param copy_name Sends all partitions, as a copy that the backup has
+     * prepared for under this name (DataStoreService::PrepareCopy). The first
+     * push to a backup must do so. Empty to send those that changed since the
+     * last push that the backup installed.
+     * @param keep_going Asked several times a second; the push gives up when
+     * it returns false.
+     * @param[out] pushed What to install.
+     * @return Whether the backup has the files.
+     */
+    bool PushToBackup(uint32_t backup_id,
+                      const ::eloqstore::BackupLocation &location,
+                      const std::string &copy_name,
+                      const std::function<bool()> &keep_going,
+                      remote::PushedPartitions &pushed);
+
+    /**
+     * @brief Tells that a backup node has installed the last push to it, which
+     * the next one builds on.
+     * @param backup_id The backup's node id.
+     */
+    void OnBackupInstalled(uint32_t backup_id);
+
+    /**
+     * @brief On a backup node, notes the partitions whose files were replaced
+     * by a push, for ReopenInstalled().
+     * @param pushed The push, which has been installed.
+     */
+    void AddInstalled(const remote::PushedPartitions &pushed);
+
+    /**
+     * @brief On a backup node, makes the store read the installed files. Does
+     * nothing if none were installed since the last call.
+     * @return Whether the store now reads the newest ones; if not, the next
+     * call tries again.
+     */
+    bool ReopenInstalled();
 
 private:
+    /**
+     * @brief Ends a request successfully once every backup node has what this
+     * data shard holds now, or with an error if this node stops leading first.
+     * @tparam Request A data store request.
+     * @param pooled The object to give back to its pool then.
+     * @param request The request.
+     */
+    template <typename Request>
+    void FinishOnBackups(Poolable *pooled, Request *request);
+
+    /** @brief What this node knows about the copy of a backup node. */
+    struct Backup
+    {
+        std::unique_ptr<::eloqstore::CheckpointPusher> pusher_;
+        uint64_t installed_changes_{0};  ///< The changes that it has.
+        uint64_t pushed_changes_{0};     ///< Those in the last push, too.
+    };
+
     static void OnRead(::eloqstore::KvRequest *req);
     static void OnBatchWrite(::eloqstore::KvRequest *req);
     static void OnDropTable(::eloqstore::KvRequest *req);
@@ -367,6 +527,15 @@ private:
      * data shards down before it destroys the factory).
      */
     ::eloqstore::EloqStore *store_{nullptr};
+
+    PartitionChanges changes_;  ///< The writes that ended.
+    std::mutex backups_mux_;    ///< Guards backups_, not what it points to.
+    /** The backup nodes that this one pushes to, by node id. */
+    std::unordered_map<uint32_t, std::shared_ptr<Backup>> backups_;
+
+    std::mutex installed_mux_;  ///< Guards installed_.
+    /** The partitions that ReopenInstalled() has to reopen. */
+    std::unordered_set<::eloqstore::TableIdent> installed_;
 
     friend class EloqStoreDataStoreFactory;
 };

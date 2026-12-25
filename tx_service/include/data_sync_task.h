@@ -49,6 +49,23 @@ namespace txservice
 {
 extern bool txservice_skip_wal;
 
+/**
+ * @brief The expiration time of a delete that a flush during recovery stores
+ * in the data store.
+ *
+ * The delete stays there with its commit timestamp. If the replay then finds an
+ * older write of the key whose entry was evicted, it loads the delete and skips
+ * the write. The data store expires records by the last recorded checkpoint
+ * (Sharder::NodeGroupExpiryClock), so the delete goes with the first checkpoint
+ * that covers it, when no replay needs it any more.
+ * @param commit_ts The delete's commit timestamp.
+ * @return The commit time in milliseconds, rounded up.
+ */
+inline constexpr uint64_t RecoveryDeleteExpireTs(uint64_t commit_ts)
+{
+    return commit_ts / 1000 + (commit_ts % 1000 != 0 ? 1 : 0);
+}
+
 /** Returns whether ckpt-ts publication must wait beyond base-partition writes.
  */
 inline bool DeferCkptTsUpdate(bool need_persist_kv, bool enable_mvcc)
@@ -157,7 +174,8 @@ struct DataSyncStatus
         None,
         Deduplicated,
         EntriesSkipped,
-        NotCheckpoint
+        NotCheckpoint,
+        DuringRecovery
     };
 
     /** Terminal checkpoint classification consumed by observability state. */
@@ -189,10 +207,19 @@ struct DataSyncStatus
         CheckpointFailureReason failure_reason_;
     };
 
+    /**
+     * @param node_group_id The node group whose data is flushed.
+     * @param node_group_term Its term on this node.
+     * @param need_truncate_log Whether success may truncate the log; ignored
+     * during recovery, when it never does.
+     * @param origin The kind of coordinator.
+     * @param during_recovery See during_recovery_.
+     */
     explicit DataSyncStatus(NodeGroupId node_group_id,
                             int64_t node_group_term,
                             bool need_truncate_log,
-                            Origin origin);
+                            Origin origin,
+                            bool during_recovery = false);
 
     ~DataSyncStatus();
 
@@ -342,6 +369,17 @@ struct DataSyncStatus
     NodeGroupId node_group_id_;
     int64_t node_group_term_;
     const Origin origin_;
+    /**
+     * @brief Whether the data sync operation began while this node was still
+     * replaying the node group's log.
+     *
+     * The replay may still owe records older than what is flushed. So such a
+     * flush makes entries evictable and nothing more: it does not truncate the
+     * log, advance the checkpoint timestamp, or record when a table was last
+     * synced. Its deletes stay readable in the data store until a checkpoint
+     * covers them (RecoveryDeleteExpireTs()).
+     */
+    const bool during_recovery_;
     /**
      * @brief Tasks of the data sync operation whose scan has not finished,
      * plus one held by the coordinator until EndEnqueuingLocked(). Once it is

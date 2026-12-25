@@ -96,9 +96,21 @@ NG's only replay request to the log groups
 every node the NG, its new leader and the term (`NotifyNewLeaderStart`, best
 effort). The leader term is
 published only after every log group has completed replay, so normal CC
-requests cannot observe a partially recovered in-memory replica. A synchronized
-standby may retain its warm state and replay only the missing tail; a cold
-candidate rebuilds from storage and WAL.
+requests cannot observe a partially recovered in-memory replica. Until then the
+candidate term admits the replay itself and the checkpoints that make room for
+it. A synchronized standby may retain its warm state and replay only the missing
+tail; a cold candidate rebuilds from storage and WAL.
+
+Terms also order the NG's data: a store that puts the writer's term in its
+files refuses to open them at a smaller one. A new cluster may start over the
+data of an earlier one, whose terms its own consensus groups do not know. So a
+starting node asks the store, for every NG it can lead, for the largest term in
+the existing data (`DataStoreHandler::LargestDataTerm`) and passes it to the
+host manager in the `StartNode` request, and the NG's elections continue above
+it. The node does not start if the store cannot tell. The earlier cluster must
+be stopped by then. An NG added to a running cluster starts without this: it is
+new and has no data. A single node without a cluster has no elections and keeps
+writing in the largest term of its data.
 
 On stepdown, the serving and candidate terms are invalidated before NG-owned
 memory is released. Code that accesses such memory outside the shard lifecycle
@@ -152,9 +164,8 @@ the lock stores nothing. Replay reinstalls the gate on every recovering NG
 ## Standby replication boundary
 
 Candidate data-bearing members subscribe to the leader's per-shard committed
-write stream and combine it with a storage snapshot. This is a separate
-protocol with ordering, buffering, re-bootstrap, and snapshot-overlap
-invariants; see
+write stream and combine it with the data store. This is a separate protocol
+with ordering, buffering, re-bootstrap, and overlap invariants; see
 [standby_replication_protocol.md](standby_replication_protocol.md). The cluster
 layer owns role and term transitions, while the standby protocol owns how a
 candidate becomes a complete in-memory replica.
@@ -168,6 +179,8 @@ candidate becomes a complete in-memory replica.
   updates at an older version are idempotent no-ops or are rejected.
 - Remote responses are valid only for the transaction generation and leader
   term that issued the request.
+- An NG's leader terms stay above every term its existing data was written in,
+  also when the cluster is a new one.
 - A leader update is applied only above the cached term for its NG.
 - While the cluster gate is paused no new schema operation is admitted, and a
   pause commits only after every admitted one has released its read lock.
@@ -188,7 +201,8 @@ candidate becomes a complete in-memory replica.
 | Every NG member has a role, which the stored forms give back | `tx_service/include/sharder.h`; `tx_service/include/util.h`; `tx_service/include/cluster_scale_log.h`; `tx_service/tests/NodeRole-Test.cpp` |
 | Cluster configuration and bucket ownership are transactional metadata | `tx_service/include/cc/cluster_config_cc_map.h`; `tx_service/include/cluster_config_record.h`; `tx_service/include/cc/range_bucket_cc_map.h`; `tx_service/src/cc/local_cc_shards.cpp` |
 | Scaling and data migration are resumable transaction operations | `tx_service/include/tx_operation.h`; `tx_service/src/tx_operation.cpp`; `tx_service/tx-log-protos/log.proto` |
+| Elections start above the largest term in the existing data | `tx_service/src/sharder.cpp`; `tx_service/include/proto/cc_request.proto` (`StartNodeRequest.data_terms`); `tx_service/include/store/data_store_handler.h` (`LargestDataTerm`) |
 | Leader updates carry terms; lookups ask the named node for its term | `tx_service/src/sharder.cpp`; `tx_service/src/remote/cc_node_service.cpp`; `tx_service/src/tx_operation.cpp` |
 | The cluster gate admits schema operations at their first step and is paused, resumed and recovered by its own transaction | `tx_service/include/cluster_config_record.h`; `tx_service/include/cc/cluster_config_cc_map.h`; `tx_service/src/tx_cluster_gate_operation.cpp`; `tx_service/src/tx_upsert_table_operation.cpp`; `tx_service/src/tx_index_operation.cpp`; `tx_service/tests/ClusterGate-Test.cpp` |
 | Cross-NG request routing is exercised by the cluster harness | `tx_service/tests/ClusterCrossNg-Test.cpp`; `tx_service/tests/cluster/` |
-| Standby replication has a distinct sequencing and snapshot protocol | `tx_service/include/standby.h`; `tx_service/src/standby.cpp`; `tx_service/tests/StandbyForward-Test.cpp` |
+| Standby replication has a distinct sequencing and bootstrap protocol | `tx_service/include/standby.h`; `tx_service/src/standby.cpp`; `tx_service/tests/StandbyForward-Test.cpp` |

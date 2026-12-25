@@ -31,8 +31,11 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstdint>
+#include <memory>
 #include <shared_mutex>
 #include <string>
+#include <utility>
 
 #include "data_store.h"
 #include "data_store_service.h"
@@ -49,15 +52,16 @@ static constexpr char KEY_SEPARATOR[] = "/";
 constexpr uint64_t MSB = 1ULL << 63;  // Mask for Bit 63
 constexpr uint64_t MSB_MASK = ~MSB;   // Mask to clear Bit 63
 
+/** Drops the expired records a compaction comes across. */
 class TTLCompactionFilter : public rocksdb::CompactionFilter
 {
 public:
     /**
-     * @param current_timestamp Epoch time in milliseconds captured when
-     * RocksDB creates this filter for compaction.
+     * @param expiry_clock The latest expiration time, in milliseconds, of the
+     * records to drop; 0 to drop none.
      */
-    explicit TTLCompactionFilter(uint64_t current_timestamp)
-        : current_timestamp_(current_timestamp)
+    explicit TTLCompactionFilter(uint64_t expiry_clock)
+        : expiry_clock_(expiry_clock)
     {
     }
 
@@ -70,17 +74,33 @@ public:
     const char *Name() const override;
 
 private:
-    const uint64_t current_timestamp_;
+    const uint64_t expiry_clock_;
 };
 
-/** Creates TTL filters with one timestamp snapshot per compaction worker. */
+/**
+ * Creates the TTL filters of a database's compactions. Each keeps the expiry
+ * clock that the database has when the compaction starts.
+ */
 class TTLCompactionFilterFactory : public rocksdb::CompactionFilterFactory
 {
 public:
+    /**
+     * @param expiry_clock The clock of the database, which its owner moves
+     * (WriteRecordsRequest::ExpiryClock).
+     */
+    explicit TTLCompactionFilterFactory(
+        std::shared_ptr<const std::atomic<uint64_t>> expiry_clock)
+        : expiry_clock_(std::move(expiry_clock))
+    {
+    }
+
     std::unique_ptr<rocksdb::CompactionFilter> CreateCompactionFilter(
         const rocksdb::CompactionFilter::Context &) override;
 
     const char *Name() const override;
+
+private:
+    const std::shared_ptr<const std::atomic<uint64_t>> expiry_clock_;
 };
 
 // RocksDBEventListener is used to listen the flush event of RocksDB for
@@ -310,13 +330,9 @@ protected:
     rocksdb::InfoLogLevel StringToInfoLogLevel(
         const std::string &log_level_str);
 
-    virtual bool ReloadData(int64_t term,
-                            uint64_t snapshot_ts,
-                            bool from_snapshot) override
+    bool ReloadData(int64_t term) override
     {
         (void) term;
-        (void) snapshot_ts;
-        (void) from_snapshot;
         LOG(ERROR) << "RocksDBDataStoreCommon::ReloadData, not implemented";
         return false;
     }
@@ -362,5 +378,13 @@ protected:
     std::atomic<bool> compact_running_{false};
     std::shared_mutex db_mux_;
     std::mutex ddl_mux_;
+
+    /**
+     * The expiry clock of the latest write (WriteRecordsRequest::ExpiryClock),
+     * for the compactions. 0 until the first write after the start: a
+     * compaction then drops nothing.
+     */
+    const std::shared_ptr<std::atomic<uint64_t>> expiry_clock_{
+        std::make_shared<std::atomic<uint64_t>>(0)};
 };
 }  // namespace EloqDS

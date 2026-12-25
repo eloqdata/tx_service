@@ -620,6 +620,26 @@ txlog::LogResponse::ResponseStatus WriteDataLog(txlog::LogInstance &instance,
 }
 
 /**
+ * Registers kNgId's term through raft so that its writes pass the term checks;
+ * no_replay skips shipping logs to a cc node.
+ * @param instance The log group leader.
+ */
+void RegisterTerm(txlog::LogInstance &instance)
+{
+    txlog::LogRequest request;
+    txlog::ReplayLogRequest *replay = request.mutable_replay_log_request();
+    replay->set_cc_node_group_id(kNgId);
+    replay->set_term(kNgTerm);
+    replay->set_source_ip("127.0.0.1");
+    replay->set_source_port(9000);
+    replay->set_log_group_id(0);
+    replay->set_no_replay(true);
+    txlog::LogResponse response;
+    instance.ReplayLog(&request, &response, nullptr);
+    CATCH_REQUIRE(response.response_status() == txlog::LogResponse::Success);
+}
+
+/**
  * Counts the published (non-temp) braft snapshots that carry a RocksDB
  * checkpoint.
  * @param raft_path The braft storage directory of the instance.
@@ -679,22 +699,7 @@ CATCH_TEST_CASE(
     }
     CATCH_REQUIRE(instance.is_leader());
 
-    // Register kNgId's term through raft so that data-log writes pass the
-    // term checks; no_replay skips shipping logs to a cc node.
-    {
-        txlog::LogRequest request;
-        txlog::ReplayLogRequest *replay = request.mutable_replay_log_request();
-        replay->set_cc_node_group_id(kNgId);
-        replay->set_term(kNgTerm);
-        replay->set_source_ip("127.0.0.1");
-        replay->set_source_port(9000);
-        replay->set_log_group_id(0);
-        replay->set_no_replay(true);
-        txlog::LogResponse response;
-        instance.ReplayLog(&request, &response, nullptr);
-        CATCH_REQUIRE(response.response_status() ==
-                      txlog::LogResponse::Success);
-    }
+    RegisterTerm(instance);
     CATCH_REQUIRE(WriteDataLog(instance, 1) == txlog::LogResponse::Success);
 
     braft::PeerId peer;
@@ -726,6 +731,91 @@ CATCH_TEST_CASE(
     CATCH_REQUIRE(retried.ok());
     CATCH_REQUIRE(PublishedCheckpointSnapshots(raft_path) == 1);
     CATCH_REQUIRE(WriteDataLog(instance, 3) == txlog::LogResponse::Success);
+
+    instance.shutdown();
+    instance.join();
+}
+
+CATCH_TEST_CASE("A checkpoint timestamp from an outdated term is refused")
+{
+    TempDirectory dir;
+    LoopbackRaftServer server;
+    txlog::LogInstance instance(0,
+                                0,
+                                "127.0.0.1",
+                                server.port,
+                                server.endpoint + ":0",
+                                "ckpt-ts-test",
+                                "local://" + (dir.path / "raft").string(),
+#ifdef WITH_CLOUD_AZ_INFO
+                                "",
+                                "",
+#endif
+                                dir.path / "db",
+                                1,
+                                0,
+                                8,
+                                12,
+                                64 * 1024 * 1024,
+                                0,
+                                false,
+                                10,
+                                128 * 1024 * 1024,
+                                /*cdc_retention_seconds=*/0);
+    CATCH_REQUIRE(instance.Start() == 0);
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (!instance.is_leader() && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(10ms);
+    }
+    CATCH_REQUIRE(instance.is_leader());
+
+    const auto notify = [&instance](int64_t term)
+    {
+        txlog::LogRequest request;
+        txlog::UpdateCheckpointTsRequest *update =
+            request.mutable_update_ckpt_ts_request();
+        update->set_cc_node_group_id(kNgId);
+        update->set_cc_ng_term(term);
+        update->set_ckpt_timestamp(100);
+        update->set_log_group_id(0);
+        txlog::LogResponse response;
+        instance.NotifyCheckpointTs(&request, &response, nullptr);
+        return response.response_status();
+    };
+    // The log does not know the node group yet.
+    CATCH_REQUIRE(notify(kNgTerm) == txlog::LogResponse::Fail);
+
+    RegisterTerm(instance);
+    CATCH_REQUIRE(notify(kNgTerm) == txlog::LogResponse::Success);
+    // A leader that has been replaced must not count on its checkpoint.
+    CATCH_REQUIRE(notify(kNgTerm - 1) == txlog::LogResponse::Fail);
+
+    // The next leader learns the last checkpoint when it registers its term.
+    const auto register_term = [&instance](int64_t term)
+    {
+        txlog::LogRequest request;
+        txlog::ReplayLogRequest *replay = request.mutable_replay_log_request();
+        replay->set_cc_node_group_id(kNgId);
+        replay->set_term(term);
+        replay->set_source_ip("127.0.0.1");
+        replay->set_source_port(9000);
+        replay->set_log_group_id(0);
+        replay->set_no_replay(true);
+        txlog::LogResponse response;
+        instance.ReplayLog(&request, &response, nullptr);
+        CATCH_REQUIRE(response.response_status() ==
+                      txlog::LogResponse::Success);
+        return response.replay_log_response();
+    };
+    const txlog::ReplayLogResponse answer = register_term(kNgTerm + 1);
+    CATCH_REQUIRE(answer.term_registered());
+    CATCH_REQUIRE(answer.last_ckpt_ts() == 100);
+    CATCH_REQUIRE(answer.last_multi_stage_op_ts() == 0);
+    // From then on the checkpoint stays the last one.
+    CATCH_REQUIRE(notify(kNgTerm) == txlog::LogResponse::Fail);
+    // A node that is late learns nothing.
+    CATCH_REQUIRE_FALSE(register_term(kNgTerm).term_registered());
 
     instance.shutdown();
     instance.join();

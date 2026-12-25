@@ -21,7 +21,11 @@
  */
 #pragma once
 
+#include <cstdint>
+#include <map>
+#include <memory>
 #include <queue>
+#include <utility>
 
 #include "glog/logging.h"
 #include "proto/cc_request.pb.h"
@@ -33,6 +37,10 @@
 namespace txservice
 {
 struct ApplyCc;
+/**
+ * @brief A write of the primary while its commands are collected, before the
+ * shard forwards it to the standbys (CcShard::ForwardStandbyMessage()).
+ */
 struct StandbyForwardEntry
 {
     StandbyForwardEntry()
@@ -40,26 +48,24 @@ struct StandbyForwardEntry
         msg.set_type(remote::CcMessage::MessageType::
                          CcMessage_MessageType_KeyObjectStandbyForwardRequest);
         msg.mutable_key_obj_standby_forward_req()->set_out_of_sync(false);
-        sequence_id_ = UINT64_MAX;
     }
 
     void AddTxCommand(ApplyCc &cc_req);
 
     void AddOverWriteCommand(TxCommand *cmd);
 
+    /**
+     * @brief Empties the entry for another write. It keeps the memory of its
+     * strings.
+     */
+    void Reset()
+    {
+        Request().Clear();
+    }
+
     remote::KeyObjectStandbyForwardRequest &Request()
     {
         return *msg.mutable_key_obj_standby_forward_req();
-    }
-
-    uint64_t SequenceId() const
-    {
-        return sequence_id_;
-    }
-
-    void SetSequenceId(uint64_t seq_id)
-    {
-        sequence_id_ = seq_id;
     }
 
     const remote::CcMessage &Message() const
@@ -67,70 +73,102 @@ struct StandbyForwardEntry
         return msg;
     }
 
-    uint64_t MemorySize() const
-    {
-        // Only check for key_obj_standby_forward_req size, ignore the other
-        // fields.
-        return msg.key_obj_standby_forward_req().ByteSizeLong() +
-               sizeof(uint64_t);
-    }
-
 private:
-    uint64_t sequence_id_{UINT64_MAX};
     remote::CcMessage msg;
 };
 
+/**
+ * @brief What a standby has received of the writes one core of its primary
+ * forwards.
+ *
+ * The primary's core numbers the messages it forwards one by one. The standby
+ * parses them on several cores, so they are handled out of order, and a broken
+ * connection can lose messages the primary counts as sent. The group therefore
+ * tracks which messages are missing: a consistent timestamp only holds once
+ * every message up to its number was received.
+ *
+ * Owned by one shard of the standby, and used on it alone.
+ */
 struct StandbySequenceGroup
 {
-    void Subscribe(uint64_t initial_seq_id)
-    {
-        next_expecting_standby_sequence_id_ = initial_seq_id;
-        initial_sequnce_id_ = initial_seq_id;
-        last_consistent_standby_sequence_id_ = initial_seq_id - 1;
-        missing_standby_seqeunce_ids_.clear();
-        while (!pending_standby_consistent_ts_.empty())
-        {
-            pending_standby_consistent_ts_.pop();
-        }
+    /**
+     * @brief How long a message may be overdue before it counts as lost, in
+     * microseconds. Messages of one connection overtake each other only while
+     * they wait to be parsed.
+     */
+    static constexpr uint64_t kLostMessageTimeoutUs = 10'000'000;
 
-        last_standby_consistent_ts_ = 0;
-        if (finished_stanbdy_req_count_ > 0)
-        {
-            Sharder::Instance().DecrInflightStandbyReqCount(
-                finished_stanbdy_req_count_);
-            finished_stanbdy_req_count_ = 0;
-        }
+    /**
+     * @brief Starts a new subscription, forgetting the previous one.
+     * @param initial_seq_id The number of the first message it will send.
+     */
+    void Subscribe(uint64_t initial_seq_id);
 
-        subscribed_ = true;
-    }
+    /**
+     * @brief Ends the subscription: messages not received yet are rejected
+     * from now on. What was received stays known.
+     */
+    void Unsubscribe();
 
-    void Unsubscribe()
-    {
-        if (finished_stanbdy_req_count_ > 0)
-        {
-            Sharder::Instance().DecrInflightStandbyReqCount(
-                finished_stanbdy_req_count_);
-            finished_stanbdy_req_count_ = 0;
-        }
+    /**
+     * @brief Notes that a message was received, once or again.
+     * @param seq_id The message's number, not before the subscription's first.
+     * @param now_us The current time in microseconds.
+     */
+    void OnReceived(uint64_t seq_id, uint64_t now_us);
 
-        subscribed_ = false;
-    }
+    /**
+     * @brief Notes a consistent timestamp of the primary. It holds at once, or
+     * when the last message it needs is received.
+     * @param seq_id The number of the last message forwarded when the
+     * timestamp was taken: every write up to the timestamp was forwarded by
+     * then.
+     * @param consistent_ts The timestamp.
+     * @param now_us The current time in microseconds.
+     */
+    void OnConsistentTs(uint64_t seq_id,
+                        uint64_t consistent_ts,
+                        uint64_t now_us);
 
+    /**
+     * @brief Tells whether a message was lost: one the primary has sent is
+     * overdue for kLostMessageTimeoutUs, and none before it has come in
+     * meanwhile. Reports a loss once per timeout.
+     * @param now_us The current time in microseconds.
+     */
+    bool ReportLostMessage(uint64_t now_us);
+
+    /** The number of the subscription's first message. */
     uint64_t initial_sequnce_id_{0};
-    // the largest sequencec received + 1
+    /** The largest number received + 1. */
     uint64_t next_expecting_standby_sequence_id_{0};
-    // the largest sequence number that we've received all msgs before this
-    // sequence number.
+    /** Every message up to this number was received. */
     uint64_t last_consistent_standby_sequence_id_{0};
-    // Set of missing sequence msgs
-    std::set<uint64_t> missing_standby_seqeunce_ids_;
-    // The largest ts that is consistent in this seq group.
+    /**
+     * The messages missing below next_expecting_standby_sequence_id_, as
+     * disjoint ranges: the first missing number to the last one.
+     */
+    std::map<uint64_t, uint64_t> missing_standby_seqeunce_ids_;
+    /** The largest consistent timestamp that holds; 0 if none does yet. */
     uint64_t last_standby_consistent_ts_{0};
-    // The pending ts that are not consistent yet.
+    /** Consistent timestamps that do not hold yet, each behind the message
+     * number it needs. */
     std::queue<std::pair<uint64_t, uint64_t>> pending_standby_consistent_ts_;
 
     uint64_t finished_stanbdy_req_count_{0};
     bool subscribed_{false};
+
+private:
+    /**
+     * @brief Recomputes last_consistent_standby_sequence_id_ and what follows
+     * from it.
+     * @param now_us The current time in microseconds.
+     */
+    void Advance(uint64_t now_us);
+
+    /** Since when a message is overdue with none before it coming in, in
+     * microseconds; 0 if none is overdue. */
+    uint64_t overdue_since_us_{0};
 };
 
 void BrocastPrimaryCkptTs(NodeGroupId node_group_id,
