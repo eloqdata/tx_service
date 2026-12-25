@@ -434,8 +434,14 @@ message LogResponse {
 
 message TransferRequest {
   uint32 lg_id = 1; //Log group id
-  // The index of new leader node in log group start from 0
-  uint32 leader_idx = 2;
+  // Who becomes the leader.
+  oneof target {
+    // The index of new leader node in log group start from 0
+    uint32 leader_idx = 2;
+    // The log node in the process of this cc node group's current leader, as
+    // the log group's leader knows it.
+    uint32 cc_node_group_id = 3;
+  }
 }
 
 message TransferResponse {

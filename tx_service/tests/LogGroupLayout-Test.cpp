@@ -820,6 +820,11 @@ TEST_CASE("Tx node addresses reach the generated group configs",
     std::vector<uint16_t> ports = {1, 2, 3};
     CHECK(txlog::LogUtil::TxLogNodes(ips, ports) ==
           std::vector<uint32_t>{1, 2, 0});
+    // And the other way round.
+    CHECK(txlog::LogUtil::NodeGroupOfLogNode("127.0.0.1", 1) == 2);
+    CHECK(txlog::LogUtil::NodeGroupOfLogNode("127.0.0.1", 2) == 0);
+    CHECK(txlog::LogUtil::NodeGroupOfLogNode("127.0.0.1", 4) == UINT32_MAX);
+    CHECK(txlog::LogUtil::NodeGroupOfLogNode("127.0.0.2", 1) == UINT32_MAX);
     auto config = txlog::LogUtil::GenerateLogRaftGroupConfig(ips, ports, 0, 3);
     REQUIRE(config.first.size() == 3);
     // Ring group 0 is (0,1,2); tx node 0's log node 1 leads it.

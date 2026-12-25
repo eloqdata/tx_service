@@ -70,16 +70,16 @@ No two groups share a start node, and any two nodes replicate numbers of groups
 that differ by at most one. G cannot exceed N.
 
 Each group lists its designated leader first, which makes it the preferred
-leader that braft's election and the leader transfer return leadership to
-(`LogInstance::IsPreferLeader`). `--txlog_node_zones` gives every node's
-availability zone, in node order, and `--txlog_leader_zone` the zone leaders
-should run in. Zones assume that the tx nodes run in one zone, with the log
-groups' leaders there and their followers in other zones. When zones are given,
-the log nodes in tx processes must share one zone (otherwise the node refuses to
-start), and the leader zone defaults to it; a named leader zone overrides it,
-with a warning when they differ. A separate log service, with no log node in a
-tx process, names the zone. A group's candidates are its nodes in the leader
-zone, or all of its nodes without one, and group g is led by:
+leader (`LogInstance::IsPreferLeader`). Any replica can win an election; the one
+that should lead then asks for the leadership (below). `--txlog_node_zones`
+gives every node's availability zone, in node order, and `--txlog_leader_zone`
+the zone leaders should run in. Zones assume that the tx nodes run in one zone,
+with the log groups' leaders there and their followers in other zones. When
+zones are given, the log nodes in tx processes must share one zone (otherwise
+the node refuses to start), and the leader zone defaults to it; a named leader
+zone overrides it, with a warning when they differ. A separate log service, with
+no log node in a tx process, names the zone. A group's candidates are its nodes
+in the leader zone, or all of its nodes without one, and group g is led by:
 
 1. its start node, if it has no candidate;
 2. else tx node g's log server, if it is a candidate;
@@ -113,12 +113,34 @@ sets up the standalone servers to match:
 
 Otherwise a standalone replica can take another node for the preferred leader;
 the groups and the transaction rule are unaffected, but after a failover the
-leadership can stay on that replica, as a leader transfer resolves the
-preferred leader in the receiving server's own order. `--txlog_group_count` and
-`--txlog_node_zones` are set identically on every log and tx node, and all
-three flags only when the cluster is created. The older `WITH_CLOUD_AZ_INFO`
-build option (each node's `prefer_zone`/`current_zone`, with every
-preferred-zone node racing for leadership) is separate; do not combine the two.
+leadership of a group that belongs to no node group (below) can stay on that
+replica, as a leader transfer resolves the preferred leader in the receiving
+server's own order. `--txlog_group_count` and `--txlog_node_zones` are set
+identically on every log and tx node, and all three flags only when the cluster
+is created. The older `WITH_CLOUD_AZ_INFO` build option (each node's
+`prefer_zone`/`current_zone`, with every preferred-zone node racing for
+leadership) is separate; do not combine the two.
+
+A log group whose preferred leader is the log server of a cc node group's
+preferred leader (`LogUtil::NodeGroupOfLogNode`) belongs to that node group: its
+leadership goes to the replica in the process of the node group's current
+leader. A commit then depends on no node besides the raft majority of that
+leader's own log server. If the log leader stayed on another node, a broken link
+between the two would stop all writes although every other link works.
+
+The leadership of any other group, and of one whose node group is led by a
+process without a replica of it, goes to the group's preferred leader.
+
+Each replica checks once a second whether it is the one that should lead
+(`LogInstance::LeadershipClaim`), from the node group leaders that the log state
+records with every `ReplayLogRequest`. After five such checks in a row it asks
+the group's leader for the leadership. The request names the node group, not a
+replica: the group's leader hands over to where its own record says the node
+group's leader is, so a replica that lags behind cannot take the leadership. It
+refuses while it still ships the log records that the node group's leader
+recovers from, since the replay would have to start again; the replica asks
+again later. braft refuses a target it cannot reach. Writes wait only until the
+target has the last raft entries.
 
 A transaction's log group is a function of its number alone
 (`TxLog::GetLogGroupId`, `LogAgent::LogGroupIdOfTx`), the same on every node:
@@ -455,6 +477,7 @@ replica and `cdc_scan_parked_requests` on the leader, labelled by `lg_id`.
 | Replay records are selected and shipped back to tx recovery services | `eloq_log_service/include/log_shipping_agent.h`; `eloq_log_service/src/log_instance.cpp`; `tx_service/src/fault/log_replay_service.cpp` |
 | Startup selects in-process, external or mixed log-service deployment | `core/src/log_init.cpp`; `build_eloq_log_service.cmake`; `CMakeLists.txt` |
 | Log group count, start nodes and zone leaders; a transaction number's log group and the log group 0 pin | `tx_service/tx-log-protos/log_group_layout.h`; `tx_service/tx-log-protos/log_util.h`; `tx_service/tx-log-protos/log_agent.cpp`; `tx_service/tx-log-protos/tx_number.h`; `tx_service/src/cc/local_cc_handler.cpp`; `tx_service/tests/LogGroupLayout-Test.cpp` |
+| The log leadership follows the leader of the node group that the log group belongs to | `eloq_log_service/src/log_instance.cpp`; `eloq_log_service/include/log_shipping_agent.h`; `tx_service/tx-log-protos/log_util.h`; `tx_service/tests/LogLeaderPlacement-Test.cpp` |
 | The log group layout settings are read under [cluster] | `core/src/data_substrate.cpp`; `eloq_log_service/src/launch_sv.cpp`; `tx_service/tests/DataSubstrateConfigFile-Test.cpp` |
 | `CdcScan` merges data and DDL records up to the arrival-complete timestamp, with continuations | `eloq_log_service/include/cdc_scan.h`; `eloq_log_service/src/cdc_scan.cpp`; `eloq_log_service/src/log_instance.cpp`; `eloq_log_service/include/log_service.h` |
 | Idle scans park until the checkpoint advances, a deadline, cancellation or leader stop | `eloq_log_service/include/cdc_long_poll.h`; `eloq_log_service/src/cdc_long_poll.cpp` |

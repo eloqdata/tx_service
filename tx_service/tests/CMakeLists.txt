@@ -104,9 +104,10 @@ set(CATCH_MAIN_TESTS
     ConfigFileFlags-Test
 )
 
-# Bootstrap's temporary log service is the built-in one.
+# Bootstrap's temporary log service is the built-in one, and
+# LogLeaderPlacement-Test runs log servers in its process.
 if(WITH_LOG_SERVICE)
-    list(APPEND CATCH_MAIN_TESTS LogBootstrap-Test)
+    list(APPEND CATCH_MAIN_TESTS LogBootstrap-Test LogLeaderPlacement-Test)
 endif()
 
 if(WITH_DATA_STORE STREQUAL "ELOQDSS_ROCKSDB" OR

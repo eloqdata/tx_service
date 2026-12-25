@@ -4,6 +4,8 @@
 #include <brpc/channel.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 
 #include "log_utils.h"
 #ifdef WITH_CLOUD_AZ_INFO
@@ -19,7 +21,9 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -29,6 +33,7 @@
 #include "log_shipping_agent.h"
 #include "log_state.h"
 #include "log_state_memory_impl.h"
+#include "log_util.h"
 #include "meter.h"
 #include "metrics.h"
 
@@ -164,6 +169,11 @@ public:
             peer.port = std::stoi(str.substr(pos + 1, pos2 - pos - 1));
             peer_vct_.push_back(peer);
         }
+        if (!peer_vct_.empty())
+        {
+            home_cc_ng_ = LogUtil::NodeGroupOfLogNode(peer_vct_.front().ip,
+                                                      peer_vct_.front().port);
+        }
 
 #if defined(LOG_STATE_TYPE_RKDB_ALL)
         if (!in_memory_log_state)
@@ -292,6 +302,9 @@ public:
             node_ = nullptr;
             return -1;
         }
+#ifndef WITH_CLOUD_AZ_INFO
+        leader_transfer_thd_ = std::thread(&LogInstance::ClaimLeadership, this);
+#endif
         return 0;
     }
 
@@ -426,6 +439,11 @@ public:
     // Shut this node down.
     void shutdown()
     {
+        {
+            std::lock_guard lk(leader_claim_mutex_);
+            stop_leader_claim_ = true;
+        }
+        leader_claim_cond_.notify_all();
         if (node_)
         {
             node_->shutdown(nullptr);
@@ -467,6 +485,55 @@ private:
      * @param new_peers the committed configuration
      */
     void UpdateInMemoryConfig(const braft::Configuration &new_peers);
+
+    /**
+     * @brief The replica of this group in the process of a cc node group's
+     * leader, as far as this replica's log state knows.
+     * @param cc_ng_id The cc node group.
+     * @return The replica; nullopt if the leader is unknown or its process has
+     * none.
+     */
+    std::optional<Peer> PeerOfCcNgLeader(uint32_t cc_ng_id);
+
+#ifndef WITH_CLOUD_AZ_INFO
+    /**
+     * @brief leader_transfer_thd_'s loop: asks the group's leader for the
+     * leadership when this replica should have it (LeadershipClaim), until
+     * shutdown().
+     */
+    void ClaimLeadership();
+
+    /**
+     * @brief Whether this replica should lead the group, and why.
+     *
+     * If the group's preferred leader runs in the tx process that by
+     * configuration leads a cc node group, the log leadership goes where that
+     * node group's leader is. Its transactions then need no other node than
+     * those of a raft majority, whichever node leads.
+     *
+     * @return The request to make to the group's leader; nullopt if another
+     * replica should lead.
+     */
+    std::optional<TransferRequest> LeadershipClaim();
+
+    /**
+     * @brief Asks the group's leader to hand the leadership over.
+     * @param leader The leader.
+     * @param request What LeadershipClaim() returned.
+     */
+    void RequestLeadership(const braft::PeerId &leader,
+                           const TransferRequest &request);
+
+    /** How often a replica checks whether it should lead. */
+    static constexpr std::chrono::seconds kLeaderClaimInterval{1};
+    /**
+     * After how many checks in a row it asks for the leadership: a new leader
+     * first needs time to commit its configuration, and a new cc node group
+     * leader to recover.
+     */
+    static constexpr int kLeaderClaimChecks = 5;
+#endif
+
     uint32_t log_group_id_;
     uint32_t node_id_;
     braft::Node *volatile node_;
@@ -511,6 +578,14 @@ private:
     std::condition_variable stop_replay_log_size_checker_cond_;
     std::thread replay_log_size_checker_thd_;
     std::thread leader_transfer_thd_;
+    /**
+     * The cc node group that the group's preferred leader is the log server of
+     * (LogUtil::NodeGroupOfLogNode); UINT32_MAX if there is none.
+     */
+    uint32_t home_cc_ng_{UINT32_MAX};
+    std::mutex leader_claim_mutex_;              ///< Guards the next member.
+    bool stop_leader_claim_{false};              ///< Ends ClaimLeadership().
+    std::condition_variable leader_claim_cond_;  ///< Wakes it up.
 
     brpc::Channel channel_;
     bthread::Mutex config_mutex_;  // Mutex to protect raft_conf_ and peer_vct_
@@ -665,6 +740,7 @@ private:
     bool IsPreferLeader()
     {
         std::string my_peer = ip_ + ":" + std::to_string(port_) + ":0";
+        std::lock_guard<bthread::Mutex> lock(config_mutex_);
         if (raft_conf_.find(my_peer) == 0)
         {
             return true;

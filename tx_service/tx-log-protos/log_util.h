@@ -311,6 +311,32 @@ public:
     }
 
     /**
+     * @brief The node group whose tx node runs a log server in its process
+     * (SetNodeGroupLogAddresses).
+     * @param ip The log node's host, compared as written.
+     * @param port The log node's port.
+     * @return The node group's id; UINT32_MAX if there is none.
+     */
+    static uint32_t NodeGroupOfLogNode(const std::string &ip, uint16_t port)
+    {
+        const std::vector<uint32_t> nodes = TxLogNodes({ip}, {port});
+        const auto it = std::find(nodes.begin(), nodes.end(), 0);
+        return it == nodes.end() ? UINT32_MAX
+                                 : static_cast<uint32_t>(it - nodes.begin());
+    }
+
+    /**
+     * @brief Where the log server in a tx node's process listens, given where
+     * the node receives log replays: the ports are its tx port + 2 and + 3.
+     * @param replay_port The port of the node's log replay service.
+     * @return The port of the log server, whether or not the node runs one.
+     */
+    static uint16_t LogPortOfReplayPort(uint16_t replay_port)
+    {
+        return replay_port - 1;
+    }
+
+    /**
      * @brief Get log group configuration from the log service ip/port list
      * return a pair of a map of log group raft config and the log group
      * replicate number

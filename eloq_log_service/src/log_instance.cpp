@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -852,10 +853,32 @@ void LogInstance::TransferLeader(const TransferRequest *request,
                                  google::protobuf::Closure *done)
 {
     brpc::ClosureGuard done_guard(done);
-    uint32_t leader_idx = request->leader_idx();
+    // Unless the transfer starts.
+    response->set_error(true);
 
     Peer peer;
+    if (request->has_cc_node_group_id())
     {
+        const uint32_t cc_ng_id = request->cc_node_group_id();
+        const std::optional<Peer> of_cc_ng = PeerOfCcNgLeader(cc_ng_id);
+        if (!of_cc_ng.has_value())
+        {
+            return;
+        }
+        peer = *of_cc_ng;
+        std::lock_guard guard(log_replay_workers_mutex_);
+        const auto agent = log_replay_workers_.find(cc_ng_id);
+        if (agent != log_replay_workers_.end() && agent->second->IsReplaying())
+        {
+            LOG(INFO) << "Log group " << log_group_id_ << " keeps its leader "
+                      << "until the leader of cc node group " << cc_ng_id
+                      << " has all log records to recover from";
+            return;
+        }
+    }
+    else
+    {
+        const uint32_t leader_idx = request->leader_idx();
         std::lock_guard<bthread::Mutex> lock(config_mutex_);
         if (leader_idx >= peer_vct_.size())
         {
@@ -1941,6 +1964,7 @@ void LogInstance::on_start_following(const ::braft::LeaderChangeContext &ctx)
               << " becomes the follower of the group #" << log_group_id_
               << ", term: " << ctx.term();
 
+#ifdef WITH_CLOUD_AZ_INFO
     braft::PeerId leader_id = ctx.leader_id();
     braft::PeerId::Type leader_peer_type = leader_id.type_;
     std::string leader_endpoint;
@@ -1952,24 +1976,17 @@ void LogInstance::on_start_following(const ::braft::LeaderChangeContext &ctx)
         return;
     });
 
-#ifdef WITH_CLOUD_AZ_INFO
     if (IsPreferLeaderWithZoneInfo())
-#else
-    if (IsPreferLeader())
-#endif
     {
-#ifdef WITH_CLOUD_AZ_INFO
         if (leader_id.prefer_zone.length() > 0 &&
             leader_id.current_zone.length() > 0 &&
             leader_id.prefer_zone == leader_id.current_zone)
         {
             return;
         }
-#endif
         if (!leader_transfer_thd_.joinable())
         {
             leader_transfer_thd_ = std::thread(
-#ifdef WITH_CLOUD_AZ_INFO
                 [leader_id,
                  leader_peer_type,
                  local_endpoint,
@@ -1977,13 +1994,6 @@ void LogInstance::on_start_following(const ::braft::LeaderChangeContext &ctx)
                  node_id = node_id_,
                  log_group_name = group_,
                  node = node_]
-#else
-                [leader_id,
-                 leader_peer_type,
-                 local_endpoint,
-                 log_group_id = log_group_id_,
-                 node = node_]
-#endif
                 {
                     // wait seconds before request transfer, immediate
                     // request will block new leader from changing
@@ -2025,7 +2035,6 @@ void LogInstance::on_start_following(const ::braft::LeaderChangeContext &ctx)
                     cntl.set_timeout_ms(-1);
                     using namespace std::chrono_literals;
                     req.set_lg_id(log_group_id);
-#ifdef WITH_CLOUD_AZ_INFO
                     bool skip_check_zone = false;
                     if (leader_id.current_zone.length() == 0 ||
                         leader_id.prefer_zone.length() == 0)
@@ -2089,38 +2098,6 @@ void LogInstance::on_start_following(const ::braft::LeaderChangeContext &ctx)
                              (current_leader.current_zone !=
                                   current_leader.prefer_zone ||
                               skip_check_zone));
-#else
-                    req.set_leader_idx(0);
-                    braft::PeerId current_leader = leader_id;
-
-                    do
-                    {
-                        leader_stub.TransferLeader(&cntl, &req, &res, nullptr);
-                        if (cntl.Failed())
-                        {
-                            LOG(ERROR)
-                                << "Failed the TransferLeader RPC of log "
-                                   "group "
-                                << log_group_id
-                                << ". Error code: " << cntl.ErrorCode()
-                                << ". Msg: " << cntl.ErrorText();
-                        }
-                        else if (res.error())
-                        {
-                            LOG(ERROR) << "Failed to transfer the leader of "
-                                          "log group "
-                                       << log_group_id;
-                        }
-                        else
-                        {
-                            break;
-                        }
-                        std::this_thread::sleep_for(5s);
-                        cntl.Reset();
-                        node->get_status(&status);
-                    } while (status.state < braft::STATE_SHUTTING &&
-                             !node->is_leader());
-#endif
                 });
         }
     }
@@ -2139,7 +2116,150 @@ void LogInstance::on_start_following(const ::braft::LeaderChangeContext &ctx)
         node_->reset_election_timeout_ms(1000, 1000);
 #endif
     }
+#else
+    // Whether this node should lead instead is ClaimLeadership()'s matter.
+#ifndef NDEBUG
+    if (!IsPreferLeader())
+    {
+        // Adjusting the election_timeout_ms on the non-preferred leader node
+        // to match the preferred leader node ensures that the non-preferred
+        // leader can quickly catch up with the leader election process. This
+        // prevents prolonged absence of the new leader from the log node
+        // group, improving system reliability.
+        node_->reset_election_timeout_ms(1000, 1000);
+    }
+#endif
+#endif
 }
+
+std::optional<Peer> LogInstance::PeerOfCcNgLeader(uint32_t cc_ng_id)
+{
+    const std::unordered_map<uint32_t, LogState::CcNgInfo> cc_ngs =
+        log_state_->CopyCcNgInfo();
+    const auto cc_ng = cc_ngs.find(cc_ng_id);
+    if (cc_ng == cc_ngs.end())
+    {
+        return std::nullopt;
+    }
+    const LogState::CcNgInfo &leader = cc_ng->second;
+    const uint16_t log_port = LogUtil::LogPortOfReplayPort(
+        static_cast<uint16_t>(leader.leader_port_));
+    std::lock_guard<bthread::Mutex> lock(config_mutex_);
+    const auto peer =
+        std::find_if(peer_vct_.begin(),
+                     peer_vct_.end(),
+                     [&](const Peer &candidate) {
+                         return candidate.ip == leader.leader_ip_ &&
+                                candidate.port == log_port;
+                     });
+    return peer == peer_vct_.end() ? std::nullopt : std::optional<Peer>(*peer);
+}
+
+#ifndef WITH_CLOUD_AZ_INFO
+std::optional<TransferRequest> LogInstance::LeadershipClaim()
+{
+    TransferRequest request;
+    request.set_lg_id(log_group_id_);
+    if (home_cc_ng_ != UINT32_MAX)
+    {
+        const std::optional<Peer> peer = PeerOfCcNgLeader(home_cc_ng_);
+        if (peer.has_value())
+        {
+            if (peer->ip != ip_ || peer->port != port_)
+            {
+                return std::nullopt;
+            }
+            request.set_cc_node_group_id(home_cc_ng_);
+            return request;
+        }
+    }
+    if (!IsPreferLeader())
+    {
+        return std::nullopt;
+    }
+    request.set_leader_idx(0);
+    return request;
+}
+
+void LogInstance::ClaimLeadership()
+{
+    int checks = 0;
+    std::unique_lock lk(leader_claim_mutex_);
+    while (!leader_claim_cond_.wait_for(
+        lk, kLeaderClaimInterval, [this] { return stop_leader_claim_; }))
+    {
+        lk.unlock();
+        const braft::PeerId leader = node_->leader_id();
+        const std::optional<TransferRequest> request =
+            leader.is_empty() || node_->is_leader() ? std::nullopt
+                                                    : LeadershipClaim();
+        checks = request.has_value() ? checks + 1 : 0;
+        if (checks == kLeaderClaimChecks)
+        {
+            RequestLeadership(leader, *request);
+            checks = 0;
+        }
+        lk.lock();
+    }
+}
+
+void LogInstance::RequestLeadership(const braft::PeerId &leader,
+                                    const TransferRequest &request)
+{
+    CODE_FAULT_INJECTOR("disable_prefer_leader_transfer", {
+        LOG(INFO) << "FaultInject triggered, "
+                     "disable_prefer_leader_transfer";
+        return;
+    });
+
+    LOG(INFO) << "Log node " << ip_ << ":" << port_ << " asks "
+              << leader.to_string() << " for the leadership of log group "
+              << log_group_id_ << ", as the "
+              << (request.has_cc_node_group_id()
+                      ? "log node of the leader of cc node group " +
+                            std::to_string(request.cc_node_group_id())
+                      : "preferred leader");
+    brpc::ChannelOptions options;
+    options.timeout_ms = 1000;
+    options.max_retry = 0;
+    brpc::Channel channel;
+    int err = 0;
+    if (leader.type_ == braft::PeerId::Type::EndPoint)
+    {
+        err = channel.Init(leader.addr, &options);
+    }
+    else
+    {
+        // for case `leader` is hostname format.
+        std::string naming_service_url;
+        braft::HostNameAddr2NSUrl(leader.hostname_addr, naming_service_url);
+        err = channel.Init(
+            naming_service_url.c_str(), braft::LOAD_BALANCER_NAME, &options);
+    }
+    if (err != 0)
+    {
+        LOG(ERROR) << "Cannot connect to the leader of log group "
+                   << log_group_id_;
+        return;
+    }
+    LogService_Stub stub(&channel);
+    brpc::Controller cntl;
+    TransferResponse response;
+    stub.TransferLeader(&cntl, &request, &response, nullptr);
+    if (cntl.Failed())
+    {
+        LOG(ERROR) << "Failed the TransferLeader RPC of log group "
+                   << log_group_id_ << ". Error code: " << cntl.ErrorCode()
+                   << ". Msg: " << cntl.ErrorText();
+    }
+    else if (response.error())
+    {
+        LOG(WARNING) << "The leader of log group " << log_group_id_
+                     << " does not hand over the leadership now";
+    }
+}
+#endif
+
 void LogInstance::ProposeTaskAndWait(braft::Task &task,
                                      const LogRequest *request,
                                      LogResponse *response)
