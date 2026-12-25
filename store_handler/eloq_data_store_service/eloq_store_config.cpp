@@ -40,6 +40,15 @@
 #include "gflags/gflags.h"
 #include "glog/logging.h"
 
+namespace
+{
+/**
+ * EloqStore's own defaults, for flags that must not differ from them. Defined
+ * before the flags, which copy from it when the program starts.
+ */
+const ::eloqstore::KvOptions kEloqStoreDefaults{};
+}  // namespace
+
 DEFINE_uint32(eloq_store_worker_num, 1, "EloqStore server worker num.");
 
 DEFINE_string(eloq_store_data_path_list,
@@ -101,7 +110,36 @@ DEFINE_uint32(eloq_store_max_inflight_write,
               "EloqStore max inflight write.");
 DEFINE_uint32(eloq_store_max_write_batch_pages,
               32,
-              "EloqStore max write batch pages.");
+              "Deprecated, has no effect: eloq_store_disk_rate_limit_iops "
+              "paces the writes.");
+DEFINE_uint64(eloq_store_disk_rate_limit_iops,
+              kEloqStoreDefaults.disk_rate_limit_iops,
+              "I/O operations per second that EloqStore sends to each disk; 0 "
+              "for no limit. Every store path counts as a disk. Set it a "
+              "little below what the disk can do, so that I/O waits in "
+              "EloqStore, where reads go first, and not in the disk.");
+DEFINE_uint64(eloq_store_disk_rate_limit_mbps,
+              kEloqStoreDefaults.disk_rate_limit_mbps,
+              "MB per second that EloqStore sends to each disk; 0 for no "
+              "limit.");
+DEFINE_uint32(eloq_store_rate_bg_ratio,
+              kEloqStoreDefaults.rate_bg_ratio,
+              "Percentage of the disk limits (1 to 99) for background I/O: "
+              "all writes, compaction and garbage collection. Reads of "
+              "clients get the rest, and what the background leaves unused. "
+              "The background never gets more than its share.");
+DEFINE_uint32(eloq_store_rate_limit_burst_ms,
+              kEloqStoreDefaults.rate_limit_burst_ms,
+              "How many milliseconds' worth of the disk limits can be saved "
+              "up while there is little I/O and then be used at once.");
+DEFINE_string(eloq_store_rate_limit_io_unit,
+              "4KB",
+              "A write, or a read of several pages, counts as one operation "
+              "per this many bytes; at least 4KB.");
+DEFINE_uint32(eloq_store_max_inflight_io,
+              kEloqStoreDefaults.max_inflight_io,
+              "The most I/O commands that a shard has in the disk's queue at "
+              "a time; 0 for no limit.");
 DEFINE_uint32(eloq_store_coroutine_stack_size,
               32 * 1024,
               "EloqStore coroutine stack size.");
@@ -668,6 +706,44 @@ EloqStoreConfig::EloqStoreConfig(const INIReader &config_reader,
             : config_reader.GetInteger("store",
                                        "eloq_store_max_write_batch_pages",
                                        FLAGS_eloq_store_max_write_batch_pages);
+    eloqstore_configs_.disk_rate_limit_iops =
+        !CheckCommandLineFlagIsDefault("eloq_store_disk_rate_limit_iops")
+            ? FLAGS_eloq_store_disk_rate_limit_iops
+            : config_reader.GetInteger("store",
+                                       "eloq_store_disk_rate_limit_iops",
+                                       FLAGS_eloq_store_disk_rate_limit_iops);
+    eloqstore_configs_.disk_rate_limit_mbps =
+        !CheckCommandLineFlagIsDefault("eloq_store_disk_rate_limit_mbps")
+            ? FLAGS_eloq_store_disk_rate_limit_mbps
+            : config_reader.GetInteger("store",
+                                       "eloq_store_disk_rate_limit_mbps",
+                                       FLAGS_eloq_store_disk_rate_limit_mbps);
+    eloqstore_configs_.rate_bg_ratio =
+        !CheckCommandLineFlagIsDefault("eloq_store_rate_bg_ratio")
+            ? FLAGS_eloq_store_rate_bg_ratio
+            : config_reader.GetInteger("store",
+                                       "eloq_store_rate_bg_ratio",
+                                       FLAGS_eloq_store_rate_bg_ratio);
+    eloqstore_configs_.rate_limit_burst_ms =
+        !CheckCommandLineFlagIsDefault("eloq_store_rate_limit_burst_ms")
+            ? FLAGS_eloq_store_rate_limit_burst_ms
+            : config_reader.GetInteger("store",
+                                       "eloq_store_rate_limit_burst_ms",
+                                       FLAGS_eloq_store_rate_limit_burst_ms);
+    const std::string rate_limit_io_unit_str =
+        !CheckCommandLineFlagIsDefault("eloq_store_rate_limit_io_unit")
+            ? FLAGS_eloq_store_rate_limit_io_unit
+            : config_reader.GetString("store",
+                                      "eloq_store_rate_limit_io_unit",
+                                      FLAGS_eloq_store_rate_limit_io_unit);
+    eloqstore_configs_.rate_limit_io_unit =
+        static_cast<uint32_t>(parse_size(rate_limit_io_unit_str));
+    eloqstore_configs_.max_inflight_io =
+        !CheckCommandLineFlagIsDefault("eloq_store_max_inflight_io")
+            ? FLAGS_eloq_store_max_inflight_io
+            : config_reader.GetInteger("store",
+                                       "eloq_store_max_inflight_io",
+                                       FLAGS_eloq_store_max_inflight_io);
     eloqstore_configs_.coroutine_stack_size =
         !CheckCommandLineFlagIsDefault("eloq_store_coroutine_stack_size")
             ? FLAGS_eloq_store_coroutine_stack_size
