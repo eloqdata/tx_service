@@ -146,8 +146,7 @@ DEFINE_bool(eloq_store_kv_separation,
             false,
             "EloqStore keeps the values of partitions created from now on in "
             "files of their own, apart from the keys. Experimental; needs "
-            "append mode, and does not work with a standby node unless the "
-            "data is in the cloud.");
+            "append mode.");
 DEFINE_string(eloq_store_value_file_size,
               "8MB",
               "EloqStore size of a value file (eloq_store_kv_separation): a "
