@@ -128,6 +128,12 @@ DEFINE_uint32(eloq_store_rate_bg_ratio,
               "all writes, compaction and garbage collection. Reads of "
               "clients get the rest, and what the background leaves unused. "
               "The background never gets more than its share.");
+DEFINE_uint64(eloq_store_max_processing_time_us,
+              20,
+              "How many microseconds EloqStore works in one go on a worker "
+              "thread before other work of the thread gets its turn. It "
+              "always finishes the step it is in. EloqStore's own flag "
+              "max_processing_time_microseconds wins when it is set.");
 DEFINE_uint32(eloq_store_rate_limit_burst_ms,
               kEloqStoreDefaults.rate_limit_burst_ms,
               "How many milliseconds' worth of the disk limits can be saved "
@@ -195,8 +201,11 @@ DEFINE_uint32(eloq_store_max_compact_concurrency,
               "EloqStore maximum number of compaction rounds a shard runs at "
               "a time; 0 for no limit.");
 DEFINE_string(eloq_store_write_buffer_size,
-              "1MB",
-              "EloqStore append-mode write buffer size.");
+              "256KB",
+              "EloqStore append-mode write buffer size: writes go to the disk "
+              "in chunks of this size. With large buffers there are few of "
+              "them (eloq_store_write_buffer_ratio), and write tasks that "
+              "find none free write single pages instead.");
 DEFINE_double(
     eloq_store_write_buffer_ratio,
     0.05,
@@ -724,6 +733,22 @@ EloqStoreConfig::EloqStoreConfig(const INIReader &config_reader,
             : config_reader.GetInteger("store",
                                        "eloq_store_rate_bg_ratio",
                                        FLAGS_eloq_store_rate_bg_ratio);
+    const uint64_t max_processing_time_us =
+        !CheckCommandLineFlagIsDefault("eloq_store_max_processing_time_us")
+            ? FLAGS_eloq_store_max_processing_time_us
+            : config_reader.GetInteger("store",
+                                       "eloq_store_max_processing_time_us",
+                                       FLAGS_eloq_store_max_processing_time_us);
+    // EloqStore reads this limit from a flag of its own. Changing only the
+    // flag's default keeps a value given on the command line.
+    LOG_IF(ERROR,
+           gflags::SetCommandLineOptionWithMode(
+               "max_processing_time_microseconds",
+               std::to_string(max_processing_time_us).c_str(),
+               gflags::SET_FLAGS_DEFAULT)
+               .empty())
+        << "Failed to set EloqStore's max_processing_time_microseconds to "
+        << max_processing_time_us;
     eloqstore_configs_.rate_limit_burst_ms =
         !CheckCommandLineFlagIsDefault("eloq_store_rate_limit_burst_ms")
             ? FLAGS_eloq_store_rate_limit_burst_ms
