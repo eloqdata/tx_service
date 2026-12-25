@@ -29,6 +29,9 @@ Important top-level CMake switches:
 - `EXT_TX_PROC_ENABLED` lets external brpc workers drive TxProcessors.
 - `ELOQ_MODULE_ENABLED` registers the transaction service on brpc workers and
   requires `EXT_TX_PROC_ENABLED`.
+- `ELOQ_BUCKET_COUNT` sets the number of buckets, and so of partitions of a
+  hash-partitioned table (default 1024). It must match the existing data; see
+  [08](docs/08-range-and-bucket-management.md).
 
 ## Critical threading boundary
 

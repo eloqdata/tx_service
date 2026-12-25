@@ -6654,8 +6654,7 @@ public:
                 {
                     continue;
                 }
-                key_core_id = static_cast<uint16_t>((key.Hash() & 0x3FF) %
-                                                    shard_->core_cnt_);
+                key_core_id = bucket_id % shard_->core_cnt_;
             }
 
             for (const uint16_t target_core : {key_core_id, new_core_id})
@@ -7543,7 +7542,8 @@ public:
             if constexpr (!RangePartitioned)
             {
                 hash = key->Hash();
-                size_t core_idx = (hash & 0x3FF) % shard_->core_cnt_;
+                size_t core_idx =
+                    Sharder::MapKeyHashToBucketId(hash) % shard_->core_cnt_;
                 if (core_idx != shard_->core_id_)
                 {
                     // skip the key that does not belong to this core.

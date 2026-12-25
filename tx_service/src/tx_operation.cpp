@@ -680,16 +680,13 @@ void LockWriteRangeBucketsOp::Advance(TransactionExecution *txm)
 
                 // Updates the sharding codes of this key according to bucket
                 // info.
-                const TxKey &write_tx_key = write_key_it_->first;
-                size_t hash = write_tx_key.Hash();
                 WriteSetEntry &write_entry = write_key_it_->second;
-                write_entry.key_shard_code_ =
-                    (bucket_ng << 10) | (hash & 0x3FF);
+                write_entry.key_shard_code_ = (bucket_ng << 10) | bucket_id;
                 // If current bucket is migrating, forward to new range owner.
                 if (new_bucket_ng != UINT32_MAX)
                 {
                     write_entry.forward_addr_.try_emplace(
-                        (new_bucket_ng << 10) | (hash & 0x3FF));
+                        (new_bucket_ng << 10) | bucket_id);
                     txm->rw_set_.IncreaseFowardWriteCnt(1);
                 }
                 write_key_it_++;

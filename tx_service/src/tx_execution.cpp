@@ -2041,9 +2041,8 @@ void TransactionExecution::Process(ReadOperation &read)
                 partition_id = Sharder::MapKeyHashToHashPartitionId(key_hash);
                 if (bucket_info != nullptr)
                 {
-                    // Uses the lower 10 bits of the key's hash code to shard
-                    // the key across CPU cores in a cc node.
-                    uint32_t residual = key_hash & 0x3FF;
+                    // The bucket picks the key's CPU core in the cc node.
+                    uint32_t residual = bucket_id;
                     NodeGroupId bucket_ng = bucket_info->BucketOwner();
                     key_shard_code = bucket_ng << 10 | residual;
                 }
@@ -2085,9 +2084,8 @@ void TransactionExecution::Process(ReadOperation &read)
                     uint16_t bucket_id = bucket_key_.BucketId();
                     locked_buckets_.emplace(bucket_id, bucket_info);
 
-                    // Uses the lower 10 bits of the key's hash code to shard
-                    // the key across CPU cores in a cc node.
-                    uint32_t residual = key.Hash() & 0x3FF;
+                    // The bucket picks the key's CPU core in the cc node.
+                    uint32_t residual = bucket_id;
                     NodeGroupId bucket_ng = bucket_info->BucketOwner();
                     key_shard_code = bucket_ng << 10 | residual;
                 }
@@ -6546,13 +6544,12 @@ void TransactionExecution::Process(ObjectCommandOp &obj_cmd_op)
         }
 
         uint64_t key_hash = key.Hash();
-        uint32_t residual = key_hash & 0x3FF;
         uint16_t bucket_id = Sharder::MapKeyHashToBucketId(key_hash);
+        // The bucket picks the key's CPU core in the cc node.
+        uint32_t residual = bucket_id;
         const BucketInfo *bucket_info = FastToGetBucket(bucket_id);
         if (bucket_info != nullptr)
         {
-            // Uses the lower 10 bits of the key's hash code to shard the
-            // key across CPU cores in a cc node.
             NodeGroupId bucket_ng = bucket_info->BucketOwner();
             key_shard_code = bucket_ng << 10 | residual;
 
@@ -6577,8 +6574,6 @@ void TransactionExecution::Process(ObjectCommandOp &obj_cmd_op)
             uint16_t bucket_id = bucket_key_.BucketId();
             locked_buckets_.emplace(bucket_id, bucket_info);
 
-            // Uses the lower 10 bits of the key's hash code to shard the
-            // key across CPU cores in a cc node.
             NodeGroupId bucket_ng = bucket_info->BucketOwner();
             key_shard_code = bucket_ng << 10 | residual;
 
@@ -6977,8 +6972,8 @@ void TransactionExecution::Process(MultiObjectCommandOp &obj_cmd_op)
         uint16_t bucket_id = bucket_key_.BucketId();
         locked_buckets_.emplace(bucket_id, bucket_info);
 
-        const TxKey &key = vct_key->at(obj_cmd_op.bucket_lock_cur_);
-        uint32_t residual = key.Hash() & 0x3FF;
+        // The bucket picks the key's CPU core in the cc node.
+        uint32_t residual = bucket_id;
         NodeGroupId bucket_ng = bucket_info->BucketOwner();
         vct_key_shard_code[obj_cmd_op.bucket_lock_cur_].first =
             bucket_ng << 10 | residual;
@@ -7002,9 +6997,8 @@ void TransactionExecution::Process(MultiObjectCommandOp &obj_cmd_op)
         const BucketInfo *bucket_info = FastToGetBucket(bucket_id);
         if (bucket_info != nullptr)
         {
-            // Uses the lower 10 bits of the key's hash code to shard the
-            // key across CPU cores in a cc node.
-            uint32_t residual = key_hash & 0x3FF;
+            // The bucket picks the key's CPU core in the cc node.
+            uint32_t residual = bucket_id;
             NodeGroupId bucket_ng = bucket_info->BucketOwner();
             vct_key_shard_code[obj_cmd_op.bucket_lock_cur_].first =
                 bucket_ng << 10 | residual;
@@ -7694,7 +7688,7 @@ void TransactionExecution::Process(BatchReadOperation &batch_read_op)
         {
             size_t key_hash = key.Hash();
             sharding_code = read_batch[idx].cce_addr_.NodeGroupId() << 10 |
-                            (key_hash & 0x3FF);
+                            Sharder::MapKeyHashToBucketId(key_hash);
             partition_id = Sharder::MapKeyHashToHashPartitionId(key_hash);
         }
         else

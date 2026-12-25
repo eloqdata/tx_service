@@ -649,9 +649,29 @@ inline static TableName sequence_table_name{sequence_table_name_sv.data(),
                                             TableType::Primary,
                                             TableEngine::InternalHash};
 
-// Set buckets count to be the same as the hash partition count.
-inline static const uint16_t total_range_buckets = 0x400;  // 1024
-inline static const uint16_t total_hash_partitions = 0x400;
+#ifndef ELOQ_BUCKET_COUNT
+/** The build's ELOQ_BUCKET_COUNT option; see data_substrate/CMakeLists.txt. */
+#define ELOQ_BUCKET_COUNT 1024
+#endif
+
+/**
+ * Number of buckets that keys and ranges are mapped to. A bucket decides the
+ * node group that owns a key and, on the node, the core. Fixed when the data is
+ * created.
+ */
+inline static constexpr uint16_t total_range_buckets = ELOQ_BUCKET_COUNT;
+/**
+ * Number of data store partitions of a hash-partitioned table. One per bucket:
+ * a checkpoint writes a partition from the core that has its keys, and a scan
+ * of a bucket reads the bucket's partition.
+ */
+inline static constexpr uint16_t total_hash_partitions = total_range_buckets;
+static_assert((total_range_buckets & (total_range_buckets - 1)) == 0,
+              "ELOQ_BUCKET_COUNT must be a power of two: a bucket consists of "
+              "whole Redis slots");
+static_assert(total_range_buckets >= 64 && total_range_buckets <= 1024,
+              "ELOQ_BUCKET_COUNT must be from 64, the buckets a node group "
+              "takes, to 1024, what a key's shard code has room for");
 
 enum struct SlicePosition
 {
