@@ -128,12 +128,14 @@ DEFINE_uint32(eloq_store_rate_bg_ratio,
               "all writes, compaction and garbage collection. Reads of "
               "clients get the rest, and what the background leaves unused. "
               "The background never gets more than its share.");
-DEFINE_uint64(eloq_store_max_processing_time_us,
-              20,
-              "How many microseconds EloqStore works in one go on a worker "
-              "thread before other work of the thread gets its turn. It "
-              "always finishes the step it is in. EloqStore's own flag "
-              "max_processing_time_microseconds wins when it is set.");
+DEFINE_uint64(
+    eloq_store_max_processing_time_us,
+    20,
+    "How many microseconds EloqStore spends in one go on checkpoint "
+    "writes and garbage collection on a worker thread before other "
+    "work of the thread gets its turn. It always finishes the step it "
+    "is in. Reads are not limited. EloqStore's own flag "
+    "max_processing_time_microseconds wins when it is set.");
 DEFINE_uint32(eloq_store_rate_limit_burst_ms,
               kEloqStoreDefaults.rate_limit_burst_ms,
               "How many milliseconds' worth of the disk limits can be saved "
