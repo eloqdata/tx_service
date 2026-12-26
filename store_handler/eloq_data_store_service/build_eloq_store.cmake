@@ -111,6 +111,7 @@ set(ELOQ_STORE_SOURCES
     ${ELOQ_STORE_SOURCE_DIR}/src/storage/data_page.cpp
     ${ELOQ_STORE_SOURCE_DIR}/src/storage/data_page_builder.cpp
     ${ELOQ_STORE_SOURCE_DIR}/src/storage/data_stream.cpp
+    ${ELOQ_STORE_SOURCE_DIR}/src/storage/key_log.cpp
     ${ELOQ_STORE_SOURCE_DIR}/src/storage/index_page_builder.cpp
     ${ELOQ_STORE_SOURCE_DIR}/src/storage/mem_cached_page.cpp
     ${ELOQ_STORE_SOURCE_DIR}/src/storage/object_store.cpp

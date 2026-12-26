@@ -196,6 +196,16 @@ DEFINE_string(eloq_store_value_file_size,
               "EloqStore size of a value file (eloq_store_kv_separation): a "
               "power of two times the data page size. Must not change once "
               "there is such data.");
+DEFINE_bool(eloq_store_key_log,
+            false,
+            "EloqStore logs the changes to the key pages of such data "
+            "(eloq_store_kv_separation), instead of writing the changed pages "
+            "at every checkpoint. Experimental; local storage only so far. "
+            "May be turned on and off for existing data.");
+DEFINE_string(eloq_store_key_log_limit,
+              "0",
+              "EloqStore size of a partition's log (eloq_store_key_log) above "
+              "which its key pages are written; 0 for the size of the pages.");
 DEFINE_uint32(eloq_store_max_compact_concurrency,
               1,
               "EloqStore maximum number of compaction rounds a shard runs at "
@@ -929,6 +939,23 @@ EloqStoreConfig::EloqStoreConfig(const INIReader &config_reader,
     }
     eloqstore_configs_.value_pages_per_file_shift =
         std::countr_zero(value_file_pages);
+    eloqstore_configs_.key_log =
+        !CheckCommandLineFlagIsDefault("eloq_store_key_log")
+            ? FLAGS_eloq_store_key_log
+            : config_reader.GetBoolean(
+                  "store", "eloq_store_key_log", FLAGS_eloq_store_key_log);
+    const std::string key_log_limit_str =
+        !CheckCommandLineFlagIsDefault("eloq_store_key_log_limit")
+            ? FLAGS_eloq_store_key_log_limit
+            : config_reader.GetString("store",
+                                      "eloq_store_key_log_limit",
+                                      FLAGS_eloq_store_key_log_limit);
+    eloqstore_configs_.key_log_limit =
+        key_log_limit_str == "0" ? 0 : parse_size(key_log_limit_str);
+    LOG_IF(INFO, eloqstore_configs_.key_log)
+        << "EloqStore logs key page changes; limit of a partition's log: "
+        << (eloqstore_configs_.key_log_limit == 0 ? "size of its pages"
+                                                  : key_log_limit_str);
     eloqstore_configs_.max_compact_concurrency =
         !CheckCommandLineFlagIsDefault("eloq_store_max_compact_concurrency")
             ? FLAGS_eloq_store_max_compact_concurrency
