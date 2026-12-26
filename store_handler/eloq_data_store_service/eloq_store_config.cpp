@@ -128,6 +128,11 @@ DEFINE_uint32(eloq_store_rate_bg_ratio,
               "all writes, compaction and garbage collection. Reads of "
               "clients get the rest, and what the background leaves unused. "
               "The background never gets more than its share.");
+DEFINE_bool(eloq_store_rate_limit_bg_reads,
+            kEloqStoreDefaults.rate_limit_bg_reads,
+            "Whether reads of compaction and garbage collection count "
+            "against eloq_store_rate_bg_ratio. Turn it off for disks that "
+            "only limit writes.");
 DEFINE_uint64(
     eloq_store_max_processing_time_us,
     20,
@@ -202,8 +207,9 @@ DEFINE_bool(eloq_store_key_log,
             false,
             "EloqStore logs the changes to the key pages of such data "
             "(eloq_store_kv_separation), instead of writing the changed pages "
-            "at every checkpoint. Experimental; local storage only so far. "
-            "May be turned on and off for existing data.");
+            "at every checkpoint. Experimental. Needs a page cache "
+            "(eloq_store_buffer_pool_size) several times as large as the key "
+            "pages. May be turned on and off for existing data.");
 DEFINE_string(eloq_store_key_log_limit,
               "0",
               "EloqStore size of a partition's log (eloq_store_key_log) above "
@@ -745,6 +751,12 @@ EloqStoreConfig::EloqStoreConfig(const INIReader &config_reader,
             : config_reader.GetInteger("store",
                                        "eloq_store_rate_bg_ratio",
                                        FLAGS_eloq_store_rate_bg_ratio);
+    eloqstore_configs_.rate_limit_bg_reads =
+        !CheckCommandLineFlagIsDefault("eloq_store_rate_limit_bg_reads")
+            ? FLAGS_eloq_store_rate_limit_bg_reads
+            : config_reader.GetBoolean("store",
+                                       "eloq_store_rate_limit_bg_reads",
+                                       FLAGS_eloq_store_rate_limit_bg_reads);
     const uint64_t max_processing_time_us =
         !CheckCommandLineFlagIsDefault("eloq_store_max_processing_time_us")
             ? FLAGS_eloq_store_max_processing_time_us
