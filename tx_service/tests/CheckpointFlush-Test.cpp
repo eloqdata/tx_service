@@ -41,7 +41,7 @@
 #include "data_sync_task.h"
 #include "eloq_basic_catalog_factory.h"
 #include "eloq_data_store_service/data_store_service.h"
-#include "eloq_data_store_service/sliced_free.h"
+#include "eloq_data_store_service/sliced_work.h"
 #include "eloq_string_key_record.h"
 #include "harness/mem_data_store.h"
 #include "harness/mem_data_store_factory.h"

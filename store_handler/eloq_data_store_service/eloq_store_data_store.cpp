@@ -35,7 +35,7 @@
 #include "common.h"
 #include "eloq_store_data_store_factory.h"
 #include "internal_request.h"
-#include "sliced_free.h"
+#include "sliced_work.h"
 
 #ifdef ELOQSTORE_WITH_TXSERVICE
 #include "metrics.h"
@@ -353,7 +353,81 @@ void EloqStoreDataStore::OnRead(::eloqstore::KvRequest *req)
     ds_read_req->SetFinish(::EloqDS::remote::DataStoreError::NO_ERROR);
 }
 
+/** @brief Bytes of a batch that a worker copies in one slice. */
+static constexpr size_t kBytesPerBuildSlice = 16 * 1024;
+
+/** @brief What a record counts for in a slice, in addition to its bytes. */
+static constexpr size_t kRecordBuildCost = 512;
+
+/**
+ * @brief Copies the records of a write into EloqStore's form, sorted by key.
+ * In a bthread this is done in slices.
+ *
+ * @param write_req The write.
+ * @return The records in ascending order of their keys.
+ */
+static std::vector<::eloqstore::WriteDataEntry> BuildBatch(
+    const WriteRecordsRequest &write_req)
+{
+    const size_t rec_cnt = write_req.RecordsCount();
+    const uint16_t parts_per_key = write_req.PartsCountPerKey();
+    const uint16_t parts_per_record = write_req.PartsCountPerRecord();
+
+    std::vector<::eloqstore::WriteDataEntry> entries;
+    entries.reserve(rec_cnt);
+    size_t key_offset = 0;
+    size_t val_offset = 0;
+    size_t slice_bytes = 0;
+    bool sorted = true;
+
+    for (size_t i = 0; i < rec_cnt; ++i)
+    {
+        ::eloqstore::WriteDataEntry &entry = entries.emplace_back();
+        BuildKey(write_req, key_offset, parts_per_key, entry.key_);
+        BuildValue(write_req, val_offset, parts_per_record, entry.val_);
+        key_offset += parts_per_key;
+        val_offset += parts_per_record;
+
+        entry.timestamp_ = write_req.GetRecordTs(i);
+        entry.op_ = (write_req.KeyOpType(i) == WriteOpType::PUT
+                         ? ::eloqstore::WriteOp::Upsert
+                         : ::eloqstore::WriteOp::Delete);
+        const uint64_t ttl = write_req.GetRecordTtl(i);
+        entry.expire_ts_ = (ttl == UINT64_MAX) ? 0u : ttl;
+        sorted = sorted && (i == 0 || entries[i - 1].key_ <= entry.key_);
+
+        slice_bytes += kRecordBuildCost + entry.key_.size() + entry.val_.size();
+        if (slice_bytes >= kBytesPerBuildSlice)
+        {
+            slice_bytes = 0;
+            EndSlice();
+        }
+    }
+
+    if (!sorted)
+    {
+        DLOG(INFO) << "Sort this batch records in non-descending order before "
+                      "send to EloqStore for table: "
+                   << write_req.GetTableName() << " " << rec_cnt;
+        std::ranges::sort(
+            entries, std::ranges::less{}, &::eloqstore::WriteDataEntry::key_);
+    }
+    return entries;
+}
+
 void EloqStoreDataStore::BatchWriteRecords(WriteRecordsRequest *write_req)
+{
+    // A partition's next batch is sent from the callback of the one before, on
+    // a worker. The request stays valid until SetFinish(), and the shard is not
+    // closed before that.
+    RunInSlices(write_req->RecordsCount(),
+                [this, write_req]
+                { SubmitBatch(write_req, BuildBatch(*write_req)); });
+}
+
+void EloqStoreDataStore::SubmitBatch(
+    WriteRecordsRequest *write_req,
+    std::vector<::eloqstore::WriteDataEntry> &&entries)
 {
     ::eloqstore::TableIdent eloq_store_table_id;
     eloq_store_table_id.tbl_name_ = write_req->GetTableName();
@@ -367,41 +441,6 @@ void EloqStoreDataStore::BatchWriteRecords(WriteRecordsRequest *write_req)
     PoolableGuard op_guard(write_op);
 
     ::eloqstore::BatchWriteRequest &kv_write_req = write_op->EloqStoreRequest();
-
-    const size_t rec_cnt = write_req->RecordsCount();
-    const uint16_t parts_per_key = write_req->PartsCountPerKey();
-    const uint16_t parts_per_record = write_req->PartsCountPerRecord();
-
-    std::vector<::eloqstore::WriteDataEntry> entries(rec_cnt);
-    size_t key_offset = 0;
-    size_t val_offset = 0;
-
-    for (size_t i = 0; i < rec_cnt; ++i)
-    {
-        ::eloqstore::WriteDataEntry &entry = entries[i];
-        BuildKey(*write_req, key_offset, parts_per_key, entry.key_);
-        BuildValue(*write_req, val_offset, parts_per_record, entry.val_);
-        key_offset += parts_per_key;
-        val_offset += parts_per_record;
-
-        entry.timestamp_ = write_req->GetRecordTs(i);
-        entry.op_ = (write_req->KeyOpType(i) == WriteOpType::PUT
-                         ? ::eloqstore::WriteOp::Upsert
-                         : ::eloqstore::WriteOp::Delete);
-        const uint64_t ttl = write_req->GetRecordTtl(i);
-        entry.expire_ts_ = (ttl == UINT64_MAX) ? 0u : ttl;
-    }
-
-    if (!std::ranges::is_sorted(
-            entries, std::ranges::less{}, &::eloqstore::WriteDataEntry::key_))
-    {
-        DLOG(INFO) << "Sort this batch records in non-descending order before "
-                      "send to EloqStore for table: "
-                   << eloq_store_table_id;
-        // Sort the batch keys
-        std::ranges::sort(
-            entries, std::ranges::less{}, &::eloqstore::WriteDataEntry::key_);
-    }
 
     kv_write_req.SetArgs(eloq_store_table_id, std::move(entries));
     kv_write_req.expiry_clock_ = write_req->ExpiryClock();
@@ -435,7 +474,7 @@ static void ReleaseBatch(::eloqstore::BatchWriteRequest &write_req)
         std::move(write_req.batch_);
     write_req.Clear();
     const size_t record_cnt = batch.size();
-    FreeRecords(record_cnt,
+    RunInSlices(record_cnt,
                 [batch = std::move(batch)]() mutable
                 {
                     for (size_t freed = 1; !batch.empty(); ++freed)

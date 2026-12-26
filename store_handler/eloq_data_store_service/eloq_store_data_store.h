@@ -488,6 +488,15 @@ private:
         uint64_t pushed_changes_{0};     ///< Those in the last push, too.
     };
 
+    /**
+     * @brief Hands a write to EloqStore.
+     * @param write_req The write. Finished by OnBatchWrite(), or by this call
+     * if EloqStore does not take it.
+     * @param entries Its records in ascending order of their keys.
+     */
+    void SubmitBatch(WriteRecordsRequest *write_req,
+                     std::vector<::eloqstore::WriteDataEntry> &&entries);
+
     static void OnRead(::eloqstore::KvRequest *req);
     static void OnBatchWrite(::eloqstore::KvRequest *req);
     static void OnDropTable(::eloqstore::KvRequest *req);

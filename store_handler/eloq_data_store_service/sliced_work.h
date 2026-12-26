@@ -21,13 +21,14 @@
  */
 /**
  * @file
- * Freeing the records of a finished write without holding a worker for long.
+ * Working on the many records of a write without holding a worker for long.
  *
  * A checkpoint writes tens of thousands of a partition's records at once, and
- * freeing them takes milliseconds. EloqStore runs on the bthread workers, which
- * serve requests too, and reports the end of a write there. So the freeing is
- * done in slices on a worker, and the worker does its other work in between. A
- * thread that serves no requests frees everything at once.
+ * copying or freeing them takes milliseconds. EloqStore runs on the bthread
+ * workers, which serve requests too, and reports the end of a write there; the
+ * partition's next write is sent from that report. So on a worker this is done
+ * in slices, and the worker does its other work in between. A thread that
+ * serves no requests does everything at once.
  */
 #pragma once
 
@@ -51,42 +52,55 @@ namespace EloqDS
 inline constexpr size_t kRecordsPerFreeSlice = 32;
 
 /**
- * @brief Ends a slice after every kRecordsPerFreeSlice records: lets the worker
- * do its other work first. Does nothing outside a bthread.
+ * @brief Ends a slice: lets the worker do its other work first. Does nothing
+ * outside a bthread.
  *
- * @param freed How many records the caller has freed so far.
  * @warning The bthread may go on on another worker, so the caller must not keep
  * references to thread-local data across the call.
  */
-inline void EndFreeSlice(size_t freed)
+inline void EndSlice()
 {
-    if (freed % kRecordsPerFreeSlice == 0 && bthread_self() != 0)
+    if (bthread_self() != 0)
     {
         bthread_yield();
     }
 }
 
 /**
- * @brief Runs a function that frees many records: in a bthread of its own if
- * the caller is a worker, where EndFreeSlice() works, and in place otherwise.
+ * @brief Ends a slice, as EndSlice() does, after every kRecordsPerFreeSlice
+ * freed records.
  *
- * @param record_cnt How many records the function frees. A single slice is
- * always freed in place.
- * @param free_fn The function. It may run after this call has returned, so it
+ * @param freed How many records the caller has freed so far.
+ */
+inline void EndFreeSlice(size_t freed)
+{
+    if (freed % kRecordsPerFreeSlice == 0)
+    {
+        EndSlice();
+    }
+}
+
+/**
+ * @brief Runs a function that works on many records: in a bthread of its own if
+ * the caller is a worker, where EndSlice() works, and in place otherwise.
+ *
+ * @param record_cnt How many records the function works on. A single slice is
+ * always done in place.
+ * @param work_fn The function. It may run after this call has returned, so it
  * must own what it uses or know that it lives on.
  */
-template <typename FreeFn>
-void FreeRecords(size_t record_cnt, FreeFn &&free_fn)
+template <typename WorkFn>
+void RunInSlices(size_t record_cnt, WorkFn &&work_fn)
 {
-    using Fn = std::decay_t<FreeFn>;
+    using Fn = std::decay_t<WorkFn>;
     if (record_cnt <= kRecordsPerFreeSlice ||
         bthread::tls_task_group == nullptr)
     {
-        std::forward<FreeFn>(free_fn)();
+        std::forward<WorkFn>(work_fn)();
         return;
     }
 
-    auto fn = std::make_unique<Fn>(std::forward<FreeFn>(free_fn));
+    auto fn = std::make_unique<Fn>(std::forward<WorkFn>(work_fn));
     bthread_t tid;
     if (bthread_start_background(
             &tid,

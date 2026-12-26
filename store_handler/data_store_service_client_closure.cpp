@@ -28,7 +28,7 @@
 #include <utility>
 
 #include "cc_req_misc.h"
-#include "eloq_data_store_service/sliced_free.h"
+#include "eloq_data_store_service/sliced_work.h"
 #include "error_messages.h"
 #include "store_util.h"  // host_to_big_endian
 #include "tx_service/include/cc/cc_request.h"
@@ -643,7 +643,7 @@ static void FinishPartition(PartitionFlushState *partition_state,
             }
         }
     };
-    FreeRecords(partition_state->flush_records_.size(), std::move(finish));
+    RunInSlices(partition_state->flush_records_.size(), std::move(finish));
 }
 
 void PartitionBatchCallback(void *data,

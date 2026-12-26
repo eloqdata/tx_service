@@ -712,3 +712,102 @@ TEST_CASE("production datastore keeps the deletes of a flush during recovery",
 #endif
 #endif
 }
+
+TEST_CASE("production datastore writes a large batch sent from a worker",
+          "[real-datastore][batch-write]")
+{
+    if (!RunRealStore())
+    {
+        SKIP("set ELOQ_RUN_REAL_STORE_TEST=1 to run production datastore IO");
+    }
+
+#if !defined(DATA_STORE_TYPE_ELOQDSS_ELOQSTORE) &&        \
+    !defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB_CLOUD_S3) && \
+    !defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB)
+    SKIP("the configured datastore is not covered by this integration test");
+#else
+    RealStoreFixture fixture;
+
+    constexpr std::string_view kKvTable = "eloqkv_real_batch";
+    constexpr int kRecords = 5000;
+    // Keys in descending order, which the store has to sort, and two parts for
+    // each key and record.
+    std::vector<std::string> keys;
+    std::vector<std::string> values;
+    for (int i = 0; i < kRecords; ++i)
+    {
+        keys.push_back(std::to_string(10000 + kRecords - i));
+        values.push_back("value-" + keys.back() + std::string(1000, 'v'));
+    }
+    std::vector<std::string_view> key_parts;
+    std::vector<std::string_view> record_parts;
+    std::vector<uint64_t> ts;
+    for (int i = 0; i < kRecords; ++i)
+    {
+        const std::string_view key = keys[i];
+        const std::string_view value = values[i];
+        key_parts.push_back(key.substr(0, 2));
+        key_parts.push_back(key.substr(2));
+        record_parts.push_back(value.substr(0, 6));
+        record_parts.push_back(value.substr(6));
+        ts.push_back(1000 + i);
+    }
+    const std::vector<uint64_t> ttl(kRecords, UINT64_MAX);
+    const std::vector<EloqDS::WriteOpType> op_types(kRecords,
+                                                    EloqDS::WriteOpType::PUT);
+
+    auto completion = std::make_shared<ReadCompletionState>();
+    EloqDS::remote::CommonResult result;
+    auto write = [&]
+    {
+        fixture.Service().BatchWriteRecords(
+            kKvTable,
+            /*partition_id=*/0,
+            /*shard_id=*/0,
+            key_parts,
+            record_parts,
+            ts,
+            ttl,
+            op_types,
+            /*skip_wal=*/true,
+            /*expiry_clock=*/0,
+            result,
+            new ReadCompletionClosure(completion),
+            /*key_parts_count=*/2,
+            /*record_parts_count=*/2);
+    };
+    bthread_t worker;
+    REQUIRE(bthread_start_background(
+                &worker,
+                nullptr,
+                [](void *arg) -> void *
+                {
+                    (*static_cast<decltype(write) *>(arg))();
+                    return nullptr;
+                },
+                &write) == 0);
+    bthread_join(worker, nullptr);
+    {
+        std::unique_lock lock(completion->mutex_);
+        completion->cv_.wait(lock, [&] { return completion->done_; });
+    }
+    REQUIRE(result.error_code() == EloqDS::remote::DataStoreError::NO_ERROR);
+
+    for (int i = 0; i < kRecords; ++i)
+    {
+        CAPTURE(i);
+        uint64_t record_ts = 0;
+        uint64_t read_ttl = 0;
+        std::string record;
+        REQUIRE(ReadKey(fixture.Service(),
+                        kKvTable,
+                        /*partition_id=*/0,
+                        std::stoi(keys[i]),
+                        record_ts,
+                        record,
+                        read_ttl) == EloqDS::remote::DataStoreError::NO_ERROR);
+        REQUIRE(record == values[i]);
+        REQUIRE(record_ts == ts[i]);
+    }
+#endif
+}
