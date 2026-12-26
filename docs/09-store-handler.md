@@ -164,6 +164,13 @@ Each completed partition relinquishes its record buffers before reporting the
 freed memory to data-sync admission. Buffers still needed by the flush round
 retain their quota until their consumers finish, including on failure paths.
 
+EloqStore reports finished writes on the bthread workers, which serve requests
+too, and freeing a partition's records takes milliseconds. On a worker the
+records of a write are therefore freed by a bthread of their own, in slices with
+other work in between (`FreeRecords`). Other threads free them at once. The
+partition is reported complete once its record buffers are free; the copy that
+EloqStore made of them may be freed a little later.
+
 Cache misses reverse the path: the handler returns a record or streams a bounded
 range slice, and the completion is installed on the owning shard. MVCC reads
 may request the latest archive version visible at a timestamp rather than the
@@ -225,6 +232,7 @@ term writable again.
 | Requests for a `Starting` shard wait on its waiting list | `store_handler/eloq_data_store_service/data_store_service.h`; `store_handler/eloq_data_store_service/data_store_service.cpp` |
 | The client retries at once only when the shard is reachable, and binds data shards to NG leaders by term | `store_handler/data_store_service_client.h`; `store_handler/data_store_service_client.cpp`; `store_handler/data_store_service_client_closure.h`; `store_handler/eloq_data_store_service/data_store_service_config.cpp` |
 | One EloqStore hosts every data shard the node leads, and sweeps only the partitions of the shard a request names | `store_handler/eloq_data_store_service/eloq_store_data_store_factory.h`; `store_handler/eloq_data_store_service/eloq_store_data_store.h`; `store_handler/eloq_data_store_service/eloq_store_data_store.cpp`; `store_handler/eloq_data_store_service/data_store.h` |
+| A finished write's records are freed in slices on a worker, a partition's record buffers before it is reported complete | `store_handler/eloq_data_store_service/sliced_free.h`; `store_handler/data_store_service_client_closure.cpp`; `store_handler/eloq_data_store_service/eloq_store_data_store.cpp`; `tx_service/tests/CheckpointFlush-Test.cpp` |
 | Embedded RocksDB implements the same handler contract without DSS transport | `store_handler/rocksdb_handler.h`; `store_handler/rocksdb_handler.cpp` |
 | Checkpoint data sync depends on `PutAll` and the optional persistence barrier | `tx_service/src/cc/local_cc_shards.cpp`; `tx_service/include/data_sync_task.h`; `tx_service/src/data_sync_task.cpp`; `tx_service/src/checkpointer.cpp` |
 | Cache-miss requests are coalesced, retained across retry, and safely recycled or destroyed | `tx_service/include/cc/cc_req_misc.h`; `tx_service/src/cc/cc_req_misc.cpp`; `tx_service/include/cc/cc_shard.h`; `tx_service/src/cc/cc_shard.cpp` |

@@ -35,6 +35,7 @@
 #include "common.h"
 #include "eloq_store_data_store_factory.h"
 #include "internal_request.h"
+#include "sliced_free.h"
 
 #ifdef ELOQSTORE_WITH_TXSERVICE
 #include "metrics.h"
@@ -422,6 +423,29 @@ void EloqStoreDataStore::BatchWriteRecords(WriteRecordsRequest *write_req)
     op_guard.Release();
 }
 
+/**
+ * @brief Frees the records of a finished write. EloqStore calls back on the
+ * thread that serves its reads, so a large batch must not be freed at once.
+ *
+ * @param write_req The finished write, empty afterwards.
+ */
+static void ReleaseBatch(::eloqstore::BatchWriteRequest &write_req)
+{
+    std::vector<::eloqstore::WriteDataEntry> batch =
+        std::move(write_req.batch_);
+    write_req.Clear();
+    const size_t record_cnt = batch.size();
+    FreeRecords(record_cnt,
+                [batch = std::move(batch)]() mutable
+                {
+                    for (size_t freed = 1; !batch.empty(); ++freed)
+                    {
+                        batch.pop_back();
+                        EndFreeSlice(freed);
+                    }
+                });
+}
+
 void EloqStoreDataStore::OnBatchWrite(::eloqstore::KvRequest *req)
 {
     EloqStoreOperationData<::eloqstore::BatchWriteRequest> *write_op =
@@ -449,13 +473,13 @@ void EloqStoreDataStore::OnBatchWrite(::eloqstore::KvRequest *req)
 
         result.set_error_code(::EloqDS::remote::DataStoreError::WRITE_FAILED);
         result.set_error_msg(write_req->ErrMessage());
-        write_req->Clear();
+        ReleaseBatch(*write_req);
         ds_write_req->SetFinish(result);
         return;
     }
 
     result.set_error_code(::EloqDS::remote::DataStoreError::NO_ERROR);
-    write_req->Clear();
+    ReleaseBatch(*write_req);
     if (ds_write_req->SkipWal())
     {
         // Part of a checkpoint, which ends after the backups have it.

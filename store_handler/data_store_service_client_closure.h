@@ -260,7 +260,8 @@ struct PartitionFlushState : public Poolable
     /**
      * @brief Frees the key/payload memory of every record this partition
      * carried and returns the charged bytes now actually free. Idempotent:
-     * the list is cleared, so a second call returns 0 and frees nothing.
+     * the list is cleared, so a second call returns 0 and frees nothing. In a
+     * bthread it frees in slices and yields the worker in between.
      */
     uint64_t ReleaseFlushRecordsMemory();
 

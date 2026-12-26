@@ -41,6 +41,7 @@
 #include "data_sync_task.h"
 #include "eloq_basic_catalog_factory.h"
 #include "eloq_data_store_service/data_store_service.h"
+#include "eloq_data_store_service/sliced_free.h"
 #include "eloq_string_key_record.h"
 #include "harness/mem_data_store.h"
 #include "harness/mem_data_store_factory.h"
@@ -2259,6 +2260,74 @@ TEST_CASE("partition callback reports success and failure exactly once",
         REQUIRE(failed_record.Payload() == nullptr);
         REQUIRE(failed_record.Key().KeyPtr() == nullptr);
     }
+}
+
+TEST_CASE("partition callback on a worker frees every record before it reports",
+          "[checkpoint-flush][partition-callback][partition-memory]")
+{
+    // Configures the brpc workers that run the callback.
+    PutAllFixture fixture;
+
+    const bool failed = GENERATE(false, true);
+    // Several slices and a part of one.
+    constexpr size_t kRecordCnt = 10 * EloqDS::kRecordsPerFreeSlice + 1;
+
+    std::vector<FlushRecord> records;
+    records.reserve(kRecordCnt);
+    EloqDS::PartitionFlushState partition;
+    partition.Reset(/*pid=*/6, /*is_range_partitioned=*/false);
+    for (size_t i = 0; i < kRecordCnt; ++i)
+    {
+        records.push_back(MakeObjectRecord(static_cast<int>(i),
+                                           "payload",
+                                           RecordStatus::Normal,
+                                           /*commit_ts=*/100 + i,
+                                           /*ttl=*/UINT64_MAX,
+                                           /*partition_id=*/6));
+        partition.AddFlushRecord(&records.back());
+    }
+    const uint64_t charge = partition.charged_mem_bytes_;
+    REQUIRE(charge > 0);
+
+    EloqDS::SyncPutAllData sync;
+    sync.Reset();
+    sync.total_partitions_ = 1;
+    sync.total_bytes_ = charge;
+    EloqDS::PartitionCallbackData callback;
+    callback.Reset(&partition, &sync, "table");
+    EloqDS::remote::CommonResult result;
+    result.set_error_code(failed ? EloqDS::remote::DataStoreError::WRITE_FAILED
+                                 : EloqDS::remote::DataStoreError::NO_ERROR);
+
+    std::function<void()> on_worker = [&]
+    {
+        EloqDS::PartitionBatchCallback(
+            &callback, nullptr, fixture.Client(), result);
+    };
+    bthread_t tid;
+    REQUIRE(bthread_start_background(
+                &tid,
+                nullptr,
+                [](void *arg) -> void *
+                {
+                    (*static_cast<std::function<void()> *>(arg))();
+                    return nullptr;
+                },
+                &on_worker) == 0);
+    sync.Wait();
+
+    size_t still_held = 0;
+    for (const FlushRecord &record : records)
+    {
+        still_held +=
+            record.Payload() != nullptr || record.Key().KeyPtr() != nullptr;
+    }
+    bthread_join(tid, nullptr);
+
+    REQUIRE(still_held == 0);
+    REQUIRE(partition.IsFailed() == failed);
+    REQUIRE(sync.completed_partitions_ == 1);
+    REQUIRE(sync.completed_bytes_ == charge);
 }
 
 TEST_CASE("partition completion frees record buffers and returns their charge",

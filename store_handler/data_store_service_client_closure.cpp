@@ -28,6 +28,7 @@
 #include <utility>
 
 #include "cc_req_misc.h"
+#include "eloq_data_store_service/sliced_free.h"
 #include "error_messages.h"
 #include "store_util.h"  // host_to_big_endian
 #include "tx_service/include/cc/cc_request.h"
@@ -588,6 +589,63 @@ void SyncConcurrentRequest::WaitForAll()
     }
 }
 
+/**
+ * @brief Ends a partition's flush after its last write, whether the writes
+ * succeeded or not: frees its records and then reports it complete, so that the
+ * flush memory quota it returns is memory that is already free.
+ *
+ * On a worker thread this goes on after the call has returned.
+ *
+ * @param partition_state The partition. PutAll may reuse it as soon as it is
+ * reported complete.
+ * @param global_coordinator Where the partition is reported complete.
+ */
+static void FinishPartition(PartitionFlushState *partition_state,
+                            SyncPutAllData *global_coordinator)
+{
+    auto finish = [partition_state, global_coordinator]
+    {
+        const uint64_t freed_bytes =
+            partition_state->ReleaseFlushRecordsMemory();
+        if (partition_state->IsFailed() ||
+            !partition_state->ckpt_ts_update_.has_value())
+        {
+            // Nothing to publish: no cc entries were collected, or their
+            // values are not durable.
+            global_coordinator->OnPartitionCompleted(freed_bytes);
+            return;
+        }
+
+        // Publish the ckpt ts of the cc entries it carried before reporting
+        // completion, so those entries become evictable now instead of when the
+        // slowest sibling partition in the same flush task lands. The request
+        // was constructed and its completion hook armed when the partition was
+        // set up; this only hands it to the shards, chained rather than waited
+        // on because this may run on a storage completion thread, which must
+        // not block on cc shards. The hook reports the partition complete once
+        // every shard has applied.
+        auto *local_shards = txservice::Sharder::Instance().GetLocalCcShards();
+
+        auto *update = &partition_state->ckpt_ts_update_.value();
+        auto it = partition_state->ckpt_ts_entries_.begin();
+        const auto end = partition_state->ckpt_ts_entries_.end();
+        while (it != end)
+        {
+            const uint16_t core_id = static_cast<uint16_t>(it->first);
+            // Advance before publishing: the final shard may complete the
+            // request immediately and wake PutAll, which can recycle
+            // partition_state while EnqueueToCcShard returns.
+            const bool is_last = ++it == end;
+            local_shards->EnqueueToCcShard(core_id, update);
+            if (is_last)
+            {
+                break;
+            }
+        }
+    };
+    FreeRecords(partition_state->flush_records_.size(), std::move(finish));
+}
+
 void PartitionBatchCallback(void *data,
                             ::google::protobuf::Closure *closure,
                             DataStoreServiceClient &client,
@@ -601,13 +659,9 @@ void PartitionBatchCallback(void *data,
     if (result.error_code() != remote::DataStoreError::NO_ERROR)
     {
         partition_state->MarkFailed(result);
-        // The partition sends nothing more, so its record buffers are dead:
-        // free them and report only what was actually freed, no matter how
-        // many batches never went out.
-        const uint64_t freed_bytes =
-            partition_state->ReleaseFlushRecordsMemory();
-        // Notify the global coordinator that this partition failed
-        global_coordinator->OnPartitionCompleted(freed_bytes);
+        // The partition sends nothing more, no matter how many batches never
+        // went out.
+        FinishPartition(partition_state, global_coordinator);
         return;
     }
 
@@ -635,48 +689,7 @@ void PartitionBatchCallback(void *data,
     }
     else
     {
-        // Every batch of this partition is durable, so nothing views the
-        // record buffers again: free them here, on the storage thread rather
-        // than a cc shard, so the completion report below returns quota whose
-        // memory is already free.
-        const uint64_t freed_bytes =
-            partition_state->ReleaseFlushRecordsMemory();
-        // Publish the ckpt ts of the
-        // cc entries it carried before reporting completion, so those entries
-        // become evictable now instead of when the slowest sibling partition in
-        // the same flush task lands. The request was constructed and its
-        // completion hook armed when the partition was set up; this only hands
-        // it to the shards, chained rather than waited on because this runs on
-        // a storage completion thread, which must not block on cc shards. The
-        // hook reports the partition complete once every shard has applied.
-        if (partition_state->ckpt_ts_update_.has_value())
-        {
-            auto *local_shards =
-                txservice::Sharder::Instance().GetLocalCcShards();
-
-            auto *update = &partition_state->ckpt_ts_update_.value();
-            auto it = partition_state->ckpt_ts_entries_.begin();
-            const auto end = partition_state->ckpt_ts_entries_.end();
-            while (it != end)
-            {
-                const uint16_t core_id = static_cast<uint16_t>(it->first);
-                // Advance before publishing: the final shard may complete the
-                // request immediately and wake PutAll, which can recycle
-                // partition_state while EnqueueToCcShard returns.
-                const bool is_last = ++it == end;
-                local_shards->EnqueueToCcShard(core_id, update);
-                if (is_last)
-                {
-                    break;
-                }
-            }
-        }
-        else
-        {
-            // No ckpt-ts entries were collected, so no request was armed.
-            // Report completion directly.
-            global_coordinator->OnPartitionCompleted(freed_bytes);
-        }
+        FinishPartition(partition_state, global_coordinator);
     }
 }
 
@@ -1899,9 +1912,9 @@ void PartitionFlushState::ArmCkptTsUpdate(SyncPutAllData *sync_putall)
                             ckpt_ts_task_->node_group_term_,
                             ckpt_ts_task_->table_name_,
                             ckpt_ts_entries_);
-    // The armed hook runs after the partition's buffers were freed on the
-    // storage thread (PartitionBatchCallback frees before enqueueing this
-    // request), so reporting the partition's full charge is accurate.
+    // The armed hook runs after the partition's buffers were freed
+    // (FinishPartition frees before enqueueing this request), so reporting the
+    // partition's full charge is accurate.
     const uint64_t done_bytes = charged_mem_bytes_;
     ckpt_ts_update_->SetOnFinished(
         [sync_putall, done_bytes]
@@ -1910,13 +1923,14 @@ void PartitionFlushState::ArmCkptTsUpdate(SyncPutAllData *sync_putall)
 
 uint64_t PartitionFlushState::ReleaseFlushRecordsMemory()
 {
-    uint64_t freed = 0;
+    size_t released = 0;
     for (txservice::FlushRecord *rec : flush_records_)
     {
         rec->ReleaseMemory();
+        EndFreeSlice(++released);
     }
     flush_records_.clear();
-    freed = charged_mem_bytes_;
+    const uint64_t freed = charged_mem_bytes_;
     charged_mem_bytes_ = 0;
     return freed;
 }
