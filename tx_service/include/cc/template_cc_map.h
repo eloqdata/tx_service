@@ -4805,6 +4805,65 @@ public:
         return export_size;
     }
 
+    /**
+     * @brief Exports an entry's unsaved versions for the checkpoint scan of a
+     * hash-partitioned table.
+     *
+     * The keys and values are allocated in the core's checkpoint heap and stay
+     * there until they are written: the data sync worker passes the records on
+     * as they are. Their memory was charged before the scan's round.
+     * @param cce The entry.
+     * @param key The entry's key.
+     * @param key_hash The key's hash.
+     * @param recycle_ts Archived versions up to this time are not needed.
+     * @param include_persisted Whether to export a saved entry too.
+     * @param[in,out] req The scan, which takes the records and their size.
+     * @return Size of the exported keys and values in bytes.
+     */
+    uint64_t ExportForHashScan(
+        CcEntry<KeyT, ValueT, VersionedRecord, RangePartitioned> *cce,
+        const KeyT &key,
+        uint64_t key_hash,
+        uint64_t recycle_ts,
+        bool include_persisted,
+        HashPartitionDataSyncScanCc &req) const
+    {
+        assert(shard_->GetShardHeapThreadId() == mi_thread_id());
+        CcShardHeap *ckpt_heap = shard_->GetCkptHeap();
+        mi_heap_t *prev_heap = ckpt_heap->SetAsDefaultHeap();
+#if defined(WITH_JEMALLOC)
+        auto prev_arena = ckpt_heap->SetAsDefaultArena();
+#endif
+
+        const size_t first = req.accumulated_scan_cnt_;
+        uint64_t size = 0;
+        cce->ExportForCkpt(key,
+                           req.DataSyncVec(),
+                           req.ArchiveVec(),
+                           req.MoveBaseIdxVec(),
+                           req.data_sync_ts_,
+                           recycle_ts,
+                           shard_->EnableMvcc(),
+                           req.accumulated_scan_cnt_,
+                           include_persisted,
+                           /*export_base_table_item_only=*/false,
+                           /*export_persisted_key_only=*/false,
+                           size);
+
+        mi_heap_set_default(prev_heap);
+#if defined(WITH_JEMALLOC)
+        JemallocArenaSwitcher::SwitchToArena(prev_arena);
+#endif
+
+        for (size_t idx = first; idx < req.accumulated_scan_cnt_; ++idx)
+        {
+            req.DataSyncVec()[idx].partition_id_ =
+                Sharder::MapKeyHashToHashPartitionId(key_hash);
+        }
+        req.accumulated_flush_data_size_ += size;
+        return size;
+    }
+
     /*
      * RangePartitionDataSyncScanCc Workflow:
      * ======================================
@@ -5623,9 +5682,6 @@ public:
         // DataSyncScanCc is running on TxProcessor thread. To avoid
         // blocking other transaction for a long time, we only process
         // CkptScanBatch number of pages in each round.
-        //
-        // indicate if export cce failed due to oom
-        bool is_scan_mem_full = false;
         bool replay_cmds_notnull = false;
 
         size_t export_data_cnt = 0;
@@ -5635,8 +5691,7 @@ public:
         for (size_t scan_cnt = 0;
              scan_cnt < FLAGS_hash_partition_data_sync_scan_batch_size &&
              export_data_size < FLAGS_hash_partition_data_sync_scan_data_size &&
-             req.accumulated_scan_cnt_ < req.scan_batch_size_ && it != end_it &&
-             it != end_it_next_page_it;
+             !req.IsRoundFull() && it != end_it && it != end_it_next_page_it;
              scan_cnt++)
         {
             if (export_data_cnt > 0 && export_data_cnt % 4 == 0)
@@ -5680,32 +5735,17 @@ public:
                     cce->KickOutArchiveRecords(recycle_ts);
                 }
 
-                if ((!req.filter_lambda_ || req.filter_lambda_(key->Hash())) &&
+                const uint64_t key_hash = key->Hash();
+                if ((!req.filter_lambda_ || req.filter_lambda_(key_hash)) &&
                     (cce->NeedCkpt() || req.include_persisted_data_))
                 {
-                    uint64_t flush_data_size = 0;
-                    auto export_result =
-                        ExportForCkpt(cce,
-                                      *key,
-                                      req.DataSyncVec(),
-                                      req.ArchiveVec(),
-                                      req.MoveBaseIdxVec(),
-                                      req.data_sync_ts_,
-                                      recycle_ts,
-                                      shard_->EnableMvcc(),
-                                      req.accumulated_scan_cnt_,
-                                      req.include_persisted_data_,
-                                      false,
-                                      false,
-                                      flush_data_size);
-                    req.accumulated_flush_data_size_ += flush_data_size;
-                    export_data_size += flush_data_size;
-
-                    if (export_result.second)
-                    {
-                        is_scan_mem_full = true;
-                        break;
-                    }
+                    export_data_size +=
+                        ExportForHashScan(cce,
+                                          *key,
+                                          key_hash,
+                                          recycle_ts,
+                                          req.include_persisted_data_,
+                                          req);
                 }
             }
             else
@@ -5775,29 +5815,13 @@ public:
                     }
                     else if (cce->NeedCkpt())
                     {
-                        uint64_t flush_data_size = 0;
-                        auto export_result =
-                            ExportForCkpt(cce,
-                                          *key,
-                                          req.DataSyncVec(),
-                                          req.ArchiveVec(),
-                                          req.MoveBaseIdxVec(),
-                                          req.data_sync_ts_,
-                                          recycle_ts,
-                                          shard_->EnableMvcc(),
-                                          req.accumulated_scan_cnt_,
-                                          false,
-                                          false,
-                                          false,
-                                          flush_data_size);
-                        req.accumulated_flush_data_size_ += flush_data_size;
-                        export_data_size += flush_data_size;
-                        if (export_result.second)
-                        {
-                            is_scan_mem_full = true;
-                            break;
-                        }
-
+                        export_data_size +=
+                            ExportForHashScan(cce,
+                                              *key,
+                                              key_hash,
+                                              recycle_ts,
+                                              /*include_persisted=*/false,
+                                              req);
                         export_data_cnt++;
                     }
                 }
@@ -5835,15 +5859,7 @@ public:
             // memory
             pause_pos_and_is_drained.first =
                 it->second->GetKeyGapLockAndExtraData();
-            if (is_scan_mem_full)
-            {
-                //  scan memory is full and there are
-                //  data for flush
-                req.scan_heap_is_full_ = 1;
-                req.SetFinish();
-                return false;
-            }
-            else if (req.accumulated_scan_cnt_ < req.scan_batch_size_)
+            if (!req.IsRoundFull())
             {
                 // Put DataSyncScanCc request into CcQueue again.
                 shard_->EnqueueLowPriorityCcRequest(&req);

@@ -592,7 +592,8 @@ void SyncConcurrentRequest::WaitForAll()
 /**
  * @brief Ends a batch that has been written: frees its records, marks their cc
  * entries as saved and then reports the batch complete, so that the flush
- * memory quota it returns is memory that is already free.
+ * memory quota it returns is memory that is already free. Records in a core's
+ * checkpoint heap are freed by the core, together with marking the entries.
  *
  * On a worker thread this goes on after the call has returned.
  *
@@ -610,12 +611,12 @@ static void FinishBatch(BatchRecords *batch, SyncPutAllData *global_coordinator)
 
     auto finish = [batch, global_coordinator]
     {
-        const uint64_t freed_bytes = batch->ReleaseMemory();
         if (!batch->ckpt_ts_update_.has_value())
         {
-            global_coordinator->OnBatchesCompleted(1, freed_bytes);
+            global_coordinator->OnBatchesCompleted(1, batch->ReleaseMemory());
             return;
         }
+        batch->ReleaseOwnRecords();
 
         // Publish the ckpt ts of the batch's cc entries, so that they become
         // evictable now instead of when the whole flush is written. The request
@@ -666,7 +667,7 @@ static void AbandonPartition(PartitionFlushState *partition_state,
          i < partition_state->batch_records_.size();
          ++i)
     {
-        record_cnt += partition_state->batch_records_[i].records_.size();
+        record_cnt += partition_state->batch_records_[i].RecordCount();
     }
     RunInSlices(record_cnt,
                 [partition_state, global_coordinator, batch_cnt]
@@ -1920,7 +1921,8 @@ void PartitionFlushState::AddCkptTsEntry(const txservice::DataSyncTask *task,
                                          size_t core_idx,
                                          txservice::LruEntry *cce,
                                          uint64_t commit_ts,
-                                         size_t post_flush_size)
+                                         size_t post_flush_size,
+                                         txservice::FlushRecord *record)
 {
     assert(task != nullptr);
     if (ckpt_ts_task_ == nullptr)
@@ -1935,8 +1937,13 @@ void PartitionFlushState::AddCkptTsEntry(const txservice::DataSyncTask *task,
         assert(ckpt_ts_task_->node_group_term_ == task->node_group_term_);
         assert(ckpt_ts_task_->table_name_ == task->table_name_);
     }
-    batch_records_.back().ckpt_ts_entries_[core_idx].emplace_back(
-        cce, commit_ts, post_flush_size);
+    BatchRecords &batch = batch_records_.back();
+    if (record != nullptr)
+    {
+        batch.charged_mem_bytes_ += record->FlushSize();
+    }
+    batch.ckpt_ts_entries_[core_idx].emplace_back(
+        cce, commit_ts, post_flush_size, record);
 }
 
 void PartitionFlushState::ArmCkptTsUpdates(SyncPutAllData *sync_putall)
@@ -1953,9 +1960,9 @@ void PartitionFlushState::ArmCkptTsUpdates(SyncPutAllData *sync_putall)
                                       ckpt_ts_task_->node_group_term_,
                                       ckpt_ts_task_->table_name_,
                                       batch.ckpt_ts_entries_);
-        // The armed hook runs after the batch's buffers were freed
-        // (FinishBatch frees before enqueueing this request), so reporting the
-        // batch's full charge is accurate.
+        // The armed hook runs after the batch's buffers were freed, by
+        // FinishBatch before it enqueues this request and by the request
+        // itself, so reporting the batch's full charge is accurate.
         const uint64_t freed_bytes = batch.charged_mem_bytes_;
         batch.ckpt_ts_update_->SetOnFinished(
             [sync_putall, freed_bytes]
@@ -1973,7 +1980,7 @@ uint64_t PartitionFlushState::ChargedBytes() const
     return bytes;
 }
 
-uint64_t BatchRecords::ReleaseMemory()
+void BatchRecords::ReleaseOwnRecords()
 {
     size_t released = 0;
     for (txservice::FlushRecord *rec : records_)
@@ -1982,6 +1989,34 @@ uint64_t BatchRecords::ReleaseMemory()
         EndFreeSlice(++released);
     }
     records_.clear();
+}
+
+size_t BatchRecords::RecordCount() const
+{
+    size_t count = records_.size();
+    for (const auto &[core_idx, entries] : ckpt_ts_entries_)
+    {
+        count += entries.size();
+    }
+    return count;
+}
+
+uint64_t BatchRecords::ReleaseMemory()
+{
+    ReleaseOwnRecords();
+    size_t released = 0;
+    for (auto &[core_idx, entries] : ckpt_ts_entries_)
+    {
+        for (txservice::UpdateCceCkptTsCc::CkptTsEntry &entry : entries)
+        {
+            if (entry.record_ != nullptr)
+            {
+                entry.record_->ReleaseMemory();
+                entry.record_ = nullptr;
+                EndFreeSlice(++released);
+            }
+        }
+    }
     const uint64_t freed = charged_mem_bytes_;
     charged_mem_bytes_ = 0;
     return freed;

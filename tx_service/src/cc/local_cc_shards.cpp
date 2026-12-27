@@ -32,6 +32,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -89,6 +90,31 @@ DEFINE_uint64(hash_partition_data_sync_scan_data_size,
 
 namespace
 {
+/**
+ * @brief Makes the allocator keep freed memory for its next allocations instead
+ * of returning it to the kernel after 10 ms.
+ *
+ * Every checkpoint fills and frees each core's checkpoint heap
+ * (CcShard::GetCkptHeap()). If the memory went back to the kernel in between, a
+ * core would return up to hundreds of MB in one call, which stops it for
+ * several ms, and the next checkpoint would fault every page in again. The
+ * process does not shrink then when data are deleted. The environment variable
+ * MIMALLOC_PURGE_DELAY takes precedence.
+ */
+void KeepFreedMemory()
+{
+#if !defined(WITH_JEMALLOC)
+    // The library has read its options before main(), so
+    // mi_option_set_default() would have no effect.
+    if (std::getenv("MIMALLOC_PURGE_DELAY") == nullptr)
+    {
+        // A year, in ms. Not -1 for "never": memory that the allocator got
+        // before this call would then be returned at once.
+        mi_option_set(mi_option_purge_delay, 365L * 24 * 3600 * 1000);
+    }
+#endif
+}
+
 void WaitForStackCcRequestFree(const CcRequestBase &req)
 {
     // KickoutCcEntryCc signals its CcHandlerResult before ProcessRequests()
@@ -196,6 +222,12 @@ LocalCcShards::LocalCcShards(
       fast_meta_data_mux_(conf.at("core_num"), meta_data_mux_)
 
 {
+    if (!enable_shard_heap_defragment_)
+    {
+        // Defragmentation counts on freed memory being returned soon.
+        KeepFreedMemory();
+    }
+
     if (conf.find("max_standby_lag") != conf.end())
     {
         txservice_max_standby_lag = conf.at("max_standby_lag");
@@ -228,17 +260,6 @@ LocalCcShards::LocalCcShards(
         std::unique_lock<std::mutex> lk(table_ranges_heap_thd_mux_);
         table_ranges_heap_thd_cv_.wait(
             lk, [this] { return table_ranges_heap_ready_; });
-    }
-
-    // Start background thread to initialize hash_partition_ckpt_heap.
-    hash_partition_ckpt_heap_thd_ =
-        std::thread([this] { HashPartitionCkptHeapThreadRun(); });
-    pthread_setname_np(hash_partition_ckpt_heap_thd_.native_handle(),
-                       "hash_part_ckpt_heap");
-    {
-        std::unique_lock<std::mutex> lk(hash_partition_ckpt_heap_thd_mux_);
-        hash_partition_ckpt_heap_thd_cv_.wait(
-            lk, [this] { return hash_partition_ckpt_heap_ready_; });
     }
 
     std::set<NodeGroupId> ng_ids;
@@ -381,13 +402,6 @@ LocalCcShards::~LocalCcShards()
     cc_shards_.clear();
 
     {
-        std::scoped_lock<std::mutex> lk(hash_partition_ckpt_heap_thd_mux_);
-        hash_partition_ckpt_heap_terminate_ = true;
-        hash_partition_ckpt_heap_thd_cv_.notify_one();
-    }
-    hash_partition_ckpt_heap_thd_.join();
-
-    {
         std::scoped_lock<std::mutex> lk(table_ranges_heap_thd_mux_);
         table_ranges_heap_terminate_ = true;
         table_ranges_heap_thd_cv_.notify_one();
@@ -455,6 +469,25 @@ void LocalCcShards::DataSyncMemoryController::WaitAndCharge(size_t worker_id,
     {
         mem_cv_.wait(lk);
     }
+}
+
+void LocalCcShards::DataSyncMemoryController::SettleCharge(size_t worker_id,
+                                                           uint64_t charged,
+                                                           uint64_t used)
+{
+    std::lock_guard<bthread::Mutex> lk(mem_mutex_);
+    Holding &holding = holdings_[worker_id];
+    assert(charged <= holding.held_ - holding.unused_);
+    if (used <= charged)
+    {
+        holding.unused_ += charged - used;
+        return;
+    }
+    const uint64_t more = used - charged;
+    const uint64_t reserved = std::min(more, holding.unused_);
+    holding.unused_ -= reserved;
+    holding.held_ += more - reserved;
+    mem_usage_ += more - reserved;
 }
 
 void LocalCcShards::DataSyncMemoryController::ServeWaitersLocked()
@@ -647,17 +680,6 @@ void LocalCcShards::TableRangesHeapThreadRun()
     table_ranges_heap_thd_cv_.notify_one();
     table_ranges_heap_thd_cv_.wait(
         lk, [this] { return table_ranges_heap_terminate_; });
-}
-
-void LocalCcShards::HashPartitionCkptHeapThreadRun()
-{
-    InitializeHashPartitionCkptHeap();
-
-    std::unique_lock<std::mutex> lk(hash_partition_ckpt_heap_thd_mux_);
-    hash_partition_ckpt_heap_ready_ = true;
-    hash_partition_ckpt_heap_thd_cv_.notify_one();
-    hash_partition_ckpt_heap_thd_cv_.wait(
-        lk, [this] { return hash_partition_ckpt_heap_terminate_; });
 }
 
 void LocalCcShards::TimerRun()
@@ -3404,7 +3426,7 @@ void LocalCcShards::DataSyncWorker(size_t worker_idx)
             DataSyncForHashPartition(std::move(task), worker_idx);
             if (FLAGS_report_ckpt)
             {
-                ReportHashPartitionCkptHeapUsage();
+                ReportCkptHeapUsage(worker_idx);
             }
             task_worker_lk.lock();
             HandOverIfIdle(worker_idx, task_worker_lk);
@@ -5197,6 +5219,7 @@ void LocalCcShards::DataSyncForHashPartition(
         UpdateTsBase(data_sync_task->data_sync_ts_ + 1);
     }
 
+    const uint64_t scan_round_size = data_sync_mem_controller_.ScanRoundSize();
     for (size_t i = 0; i < partition_number_this_core;
          i += partition_number_per_scan)
     {
@@ -5223,6 +5246,7 @@ void LocalCcShards::DataSyncForHashPartition(
                                             ng_id,
                                             ng_term,
                                             DATA_SYNC_SCAN_BATCH_SIZE,
+                                            scan_round_size,
                                             data_sync_txm->TxNumber(),
                                             data_sync_task->forward_cache_,
                                             last_sync_ts,
@@ -5244,11 +5268,21 @@ void LocalCcShards::DataSyncForHashPartition(
 
         while (!scan_data_drained)
         {
+            // The round allocates its records in the memory for unflushed
+            // records. All records of earlier rounds are in the flush buffer,
+            // so this may wait.
+            ChargeFlushMemory(worker_idx, scan_round_size);
             EnqueueLowPriorityCcRequestToShard(worker_idx, &scan_cc);
             scan_cc.Wait();
 
-            if (scan_cc.IsError() &&
-                scan_cc.ErrorCode() != CcErrorCode::LOG_NOT_TRUNCATABLE)
+            const bool failed =
+                scan_cc.IsError() &&
+                scan_cc.ErrorCode() != CcErrorCode::LOG_NOT_TRUNCATABLE;
+            const uint64_t flush_data_size =
+                failed ? 0 : scan_cc.ExportedMemory();
+            data_sync_mem_controller_.SettleCharge(
+                worker_idx, scan_round_size, flush_data_size);
+            if (failed)
             {
                 LOG(ERROR) << "DataSync scan failed on table "
                            << table_name.StringView() << " with error code: "
@@ -5285,6 +5319,8 @@ void LocalCcShards::DataSyncForHashPartition(
                     LOG(ERROR) << "DataSync: Failed to get bucket infos for "
                                   "ng#"
                                << ng_id;
+                    data_sync_mem_controller_.Release(worker_idx,
+                                                      flush_data_size);
                     PostProcessHashPartitionDataSyncTask(
                         std::move(data_sync_task),
                         data_sync_txm,
@@ -5431,109 +5467,23 @@ void LocalCcShards::DataSyncForHashPartition(
                 }
             }
 
-            uint64_t flush_data_size = scan_cc.accumulated_flush_data_size_;
-
             // nothing to flush
             if (scan_cc.accumulated_scan_cnt_ == 0)
             {
+                assert(flush_data_size == 0);
                 scan_cc.Reset();
                 continue;
             }
 
-            // The cost of FlushRecord also needs to be considered.
-#ifdef WITH_JEMALLOC
-            flush_data_size +=
-                (scan_cc.DataSyncVec().size() * sizeof(FlushRecord) +
-                 scan_cc.ArchiveVec().size() * sizeof(FlushRecord) +
-                 scan_cc.MoveBaseIdxVec().size() *
-                     sizeof(std::pair<TxKey, int32_t>));
-#else
-            // Check if vectors are empty before calling malloc_usable_size
-            // to avoid SEGV on nullptr or invalid pointers.
-            // Use malloc_usable_size when ASan is enabled (vectors may be
-            // allocated by ASan's allocator), otherwise use
-            // mi_malloc_usable_size for mimalloc-allocated memory.
-            {
-                auto &data_sync_vec_ref = scan_cc.DataSyncVec();
-                auto &archive_vec_ref = scan_cc.ArchiveVec();
-                auto &move_base_idx_vec_ref = scan_cc.MoveBaseIdxVec();
-
-#ifdef __SANITIZE_ADDRESS__
-                // When ASan is enabled, use standard malloc_usable_size
-                flush_data_size +=
-                    (data_sync_vec_ref.empty()
-                         ? 0
-                         : malloc_usable_size(data_sync_vec_ref.data())) +
-                    (archive_vec_ref.empty()
-                         ? 0
-                         : malloc_usable_size(archive_vec_ref.data())) +
-                    (move_base_idx_vec_ref.empty()
-                         ? 0
-                         : malloc_usable_size(move_base_idx_vec_ref.data()));
-#else
-                // When ASan is not enabled, use mimalloc's API
-                flush_data_size +=
-                    (data_sync_vec_ref.empty()
-                         ? 0
-                         : mi_malloc_usable_size(data_sync_vec_ref.data())) +
-                    (archive_vec_ref.empty()
-                         ? 0
-                         : mi_malloc_usable_size(archive_vec_ref.data())) +
-                    (move_base_idx_vec_ref.empty()
-                         ? 0
-                         : mi_malloc_usable_size(move_base_idx_vec_ref.data()));
-#endif
-            }
-#endif
-
-            ChargeFlushMemory(worker_idx, flush_data_size);
-
-            std::unique_lock<std::mutex> heap_lk(hash_partition_ckpt_heap_mux_);
-            mi_threadid_t prev_thd =
-                mi_override_thread(hash_partition_main_thread_id_);
-            mi_heap_t *prev_heap =
-                mi_heap_set_default(hash_partition_ckpt_heap_);
-
-#if defined(WITH_JEMALLOC)
-            uint32_t prev_arena;
-            JemallocArenaSwitcher::ReadCurrentArena(prev_arena);
-            JemallocArenaSwitcher::SwitchToArena(hash_partition_ckpt_arena_id_);
-#endif
-
             data_sync_vec->reserve(scan_cc.accumulated_scan_cnt_);
             for (size_t j = 0; j < scan_cc.accumulated_scan_cnt_; ++j)
             {
-                auto &rec = scan_cc.DataSyncVec()[j];
-                // Note. Clone key instead of move key. The memory of
-                // rec.Key() will be reused to avoid memory allocation.
+                FlushRecord &rec = scan_cc.DataSyncVec()[j];
+                // cce_ is null means the key is already persisted on
+                // kv, so we don't need to put it into the flush vec.
                 if (rec.cce_)
                 {
-                    // cce_ is null means the key is already persisted on
-                    // kv, so we don't need to put it into the flush vec.
-                    int32_t part_id =
-                        Sharder::MapKeyHashToHashPartitionId(rec.Key().Hash());
-                    if (table_name.Engine() == TableEngine::EloqKv)
-                    {
-                        data_sync_vec->emplace_back(
-                            rec.Key().Clone(),
-                            rec.GetNonVersionedPayload(),
-                            rec.payload_status_,
-                            rec.commit_ts_,
-                            rec.cce_,
-                            rec.post_flush_size_,
-                            part_id);
-                    }
-                    else
-                    {
-                        data_sync_vec->emplace_back(
-                            rec.Key().Clone(),
-                            rec.ReleaseVersionedPayload(),
-                            rec.payload_status_,
-                            rec.commit_ts_,
-                            rec.cce_,
-                            rec.post_flush_size_,
-                            part_id);
-                    }
+                    data_sync_vec->emplace_back(std::move(rec));
                 }
             }
 
@@ -5553,16 +5503,6 @@ void LocalCcShards::DataSyncForHashPartition(
                     Sharder::MapKeyHashToHashPartitionId(key_raw.Hash());
                 mv_base_vec->emplace_back(std::move(key_raw), part_id);
             }
-            mi_override_thread(prev_thd);
-            mi_heap_set_default(prev_heap);
-
-#if defined(WITH_JEMALLOC)
-            // override arena id
-            JemallocArenaSwitcher::SwitchToArena(prev_arena);
-#endif
-
-            heap_lk.unlock();
-
             std::move(scan_cc.ArchiveVec().begin(),
                       scan_cc.ArchiveVec().end(),
                       std::back_inserter(*archive_vec));
@@ -5624,29 +5564,8 @@ void LocalCcShards::DataSyncForHashPartition(
 
             vec_mem_usage = 0;
 
-            if (scan_cc.scan_heap_is_full_ == 1)
-            {
-                // Clear the FlushRecords' memory of scan cc since the
-                // DataSyncScan heap is full.
-                auto &data_sync_vec_ref = scan_cc.DataSyncVec();
-                auto &archive_vec_ref = scan_cc.ArchiveVec();
-                ReleaseDataSyncScanHeapCc release_scan_heap_cc(
-                    &data_sync_vec_ref, &archive_vec_ref);
-                EnqueueLowPriorityCcRequestToShard(worker_idx,
-                                                   &release_scan_heap_cc);
-                release_scan_heap_cc.Wait();
-            }
-
             scan_cc.Reset();
         }
-
-        // release scan heap memory after scan finish
-        auto &data_sync_vec_ref = scan_cc.DataSyncVec();
-        auto &archive_vec_ref = scan_cc.ArchiveVec();
-        ReleaseDataSyncScanHeapCc release_scan_heap_cc(&data_sync_vec_ref,
-                                                       &archive_vec_ref);
-        EnqueueLowPriorityCcRequestToShard(worker_idx, &release_scan_heap_cc);
-        release_scan_heap_cc.Wait();
 
         if (!data_sync_vec->empty() || !archive_vec->empty() ||
             !mv_base_vec->empty())
@@ -7394,37 +7313,24 @@ void LocalCcShards::KickoutDataForTest()
     }
 }
 
-void LocalCcShards::ReportHashPartitionCkptHeapUsage()
+void LocalCcShards::ReportCkptHeapUsage(size_t core_idx)
 {
-#if defined(WITH_JEMALLOC)
-    size_t committed = 0;
-    size_t allocated = 0;
-    GetJemallocArenaStat(hash_partition_ckpt_arena_id_, committed, allocated);
-    if (committed != 0)
-    {
-        LOG(INFO) << "ckpt hash partition heap memory usage report, committed "
-                  << committed << ", allocated " << allocated << ", frag ratio "
-                  << std::setprecision(2)
-                  << 100 * (static_cast<float>(committed - allocated) /
-                            static_cast<float>(committed));
-    }
-#else
-    std::unique_lock<std::mutex> heap_lk(hash_partition_ckpt_heap_mux_);
-    mi_threadid_t prev_thd = mi_override_thread(hash_partition_main_thread_id_);
-    mi_heap_t *prev_heap = mi_heap_set_default(hash_partition_ckpt_heap_);
-    int64_t allocated, committed;
-    mi_thread_stats(&allocated, &committed);
-    if (committed != 0)
-    {
-        LOG(INFO) << "ckpt hash partition heap memory usage report, committed "
-                  << committed << ", allocated " << allocated << ", frag ratio "
-                  << std::setprecision(2)
-                  << 100 * (static_cast<float>(committed - allocated) /
-                            static_cast<float>(committed));
-    }
-    mi_override_thread(prev_thd);
-    mi_heap_set_default(prev_heap);
-#endif
+    int64_t allocated = 0;
+    int64_t committed = 0;
+    WaitableCc read_usage(
+        [&allocated, &committed](CcShard &ccs)
+        {
+            CcShardHeap *ckpt_heap = ccs.GetCkptHeap();
+            mi_heap_t *prev_heap = ckpt_heap->SetAsDefaultHeap();
+            ckpt_heap->Full(&allocated, &committed);
+            mi_heap_set_default(prev_heap);
+            return true;
+        });
+    EnqueueLowPriorityCcRequestToShard(core_idx, &read_usage);
+    read_usage.Wait();
+    LOG_IF(INFO, committed > 0)
+        << "checkpoint heap of core " << core_idx << ": committed " << committed
+        << ", allocated " << allocated;
 }
 
 bool LocalCcShards::GetNextRangePartitionId(const TableName &tablename,

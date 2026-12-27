@@ -100,6 +100,29 @@ while earlier buffers of the same worker are being flushed. Buffers of different
 workers are never flushed as one, because a task finishes only when its whole
 flush has, and a core's next checkpoint starts only after its last one.
 
+A scan of a hash-partitioned table allocates the keys and values it exports in
+the core's checkpoint heap (`CcShard::GetCkptHeap()`), and the data sync worker
+passes them on to the flush as they are. Each core has its own heap, because
+only one thread at a time may allocate in one. The core also frees them, a few at
+a time, in the request that marks their entries as saved (`UpdateCceCkptTsCc`).
+Other threads could free them too, but the core's next allocation would then take
+back everything they have freed in one go, which takes about 50 us per MB. The
+memory is charged before it is allocated: a round of the scan exports at most 16 MB, or
+one reservation if that is less, the worker charges this much before the round,
+waiting if it must, and corrects the charge afterwards
+(`DataSyncMemoryController::SettleCharge()`).
+
+Freed memory stays in the process; the allocator does not return it to the kernel
+(`KeepFreedMemory()` in `local_cc_shards.cpp`; the allocator's default is to
+return it after 10 ms). The checkpoint heaps are filled and freed by every
+checkpoint: if they went back to the kernel in between, a core would return up to
+hundreds of MB in one call and fault all pages in again. So the process does not
+shrink when data are deleted, and it holds the largest size that each core's
+checkpoint heap has had. These add up to more than the flush quota, because the
+cores have their peaks at different times. With `enable_heap_defragment` the
+allocator's default stays, because defragmentation counts on freed memory being
+returned.
+
 Flush quota represents resident scan buffers. A written batch releases quota
 only after freeing the key and payload allocations it owns, and only a few
 batches per core are written at a time, so that quota comes back steadily

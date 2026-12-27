@@ -250,28 +250,38 @@ struct PartitionBatchRequest
 /**
  * @brief The records of one write batch: what to free, and which cc entries to
  * mark as saved, once the batch is durable.
+ *
+ * Only this batch refers to the keys and payloads of its records. It has none
+ * if the flush frees its records at its end.
  */
 struct BatchRecords
 {
     /**
-     * @brief Frees the key and payload memory of the records. In a bthread it
-     * frees in slices and yields the worker in between.
+     * @brief Frees the key and payload memory of all records, also of those
+     * that their cores would free. In a bthread it frees in slices and yields
+     * the worker in between.
      *
      * @return The charged bytes that are free now; 0 if they were before.
      */
     uint64_t ReleaseMemory();
 
-    /**
-     * Records whose key and payload only this batch refers to. Empty if the
-     * flush frees its records at its end.
-     */
+    /** @brief Like ReleaseMemory(), but only for records_. */
+    void ReleaseOwnRecords();
+
+    /** @return How many records ReleaseMemory() goes through. */
+    size_t RecordCount() const;
+
+    /** Records that the batch frees itself. */
     std::vector<txservice::FlushRecord *> records_;
     /**
-     * What records_ were charged against the flush memory
+     * What the batch's records were charged against the flush memory
      * (FlushRecord::FlushSize()).
      */
     uint64_t charged_mem_bytes_{0};
-    /** The cc entries of the records, by the cc shard that owns them. */
+    /**
+     * The cc entries of the records, by the cc shard that owns them. The shard
+     * frees the records that they name.
+     */
     absl::flat_hash_map<size_t,
                         std::vector<txservice::UpdateCceCkptTsCc::CkptTsEntry>>
         ckpt_ts_entries_;
@@ -365,12 +375,17 @@ struct PartitionFlushState : public Poolable
      * @param cce The entry.
      * @param commit_ts The version that the batch writes.
      * @param post_flush_size The size of the entry in the store.
+     * @param record If not null, the entry's record, whose key and payload the
+     * core frees when it marks the entry. AddFlushRecord() is not called for it
+     * then. For records in the core's checkpoint heap: the core has to take
+     * back what other threads free there, all of it in one allocation.
      */
     void AddCkptTsEntry(const txservice::DataSyncTask *task,
                         size_t core_idx,
                         txservice::LruEntry *cce,
                         uint64_t commit_ts,
-                        size_t post_flush_size);
+                        size_t post_flush_size,
+                        txservice::FlushRecord *record = nullptr);
 
     /**
      * @brief Prepares the requests that mark the cc entries of the batches as

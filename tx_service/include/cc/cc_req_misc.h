@@ -1283,14 +1283,28 @@ struct UpdateCceCkptTsCc : public CcRequestBase
 {
 public:
     static constexpr size_t SCAN_BATCH_SIZE = 128;
+    /** Entries per slice if their records are freed too: about 10 us. */
+    static constexpr size_t FREE_BATCH_SIZE = 32;
 
+    /** @brief A cc entry whose version has been written. */
     struct CkptTsEntry
     {
         CkptTsEntry() = default;
-        CkptTsEntry(LruEntry *cce, uint64_t commit_ts, size_t post_flush_size)
+
+        /**
+         * @param cce The entry.
+         * @param commit_ts The version that has been written.
+         * @param post_flush_size The size of the entry in the store.
+         * @param record See record_.
+         */
+        CkptTsEntry(LruEntry *cce,
+                    uint64_t commit_ts,
+                    size_t post_flush_size,
+                    FlushRecord *record = nullptr)
             : cce_(cce),
               commit_ts_(commit_ts),
-              post_flush_size_(post_flush_size)
+              post_flush_size_(post_flush_size),
+              record_(record)
 
         {
         }
@@ -1298,6 +1312,12 @@ public:
         LruEntry *cce_;
         uint64_t commit_ts_;
         size_t post_flush_size_;
+        /**
+         * The written record if the core is to free its key and payload, or
+         * null. The core frees them even if the term has changed. Used for
+         * records in the core's checkpoint heap (CcShard::GetCkptHeap()).
+         */
+        FlushRecord *record_{nullptr};
     };
 
     UpdateCceCkptTsCc(

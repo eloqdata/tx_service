@@ -3885,22 +3885,39 @@ public:
 
     ~HashPartitionDataSyncScanCc() = default;
 
+    /**
+     * @brief A checkpoint scan of one core's share of a hash-partitioned table.
+     * @param table_name The table.
+     * @param data_sync_ts The checkpoint's timestamp.
+     * @param node_group_id The node group that owns the data.
+     * @param node_group_term Its term.
+     * @param scan_batch_size The most keys a round exports.
+     * @param round_size A round ends when the exported keys and values have
+     * this many bytes. The last record may exceed it.
+     * @param txn The data sync transaction.
+     * @param include_persisted_data Whether to export saved entries too.
+     * @param previous_ckpt_ts The timestamp of the last checkpoint. Pages
+     * without a later change are skipped.
+     * @param filter Tells by a key's hash whether to export it.
+     * @param schema_version The table's schema version, or 0 for no check.
+     */
     HashPartitionDataSyncScanCc(const TableName &table_name,
                                 uint64_t data_sync_ts,
                                 uint64_t node_group_id,
                                 int64_t node_group_term,
                                 size_t scan_batch_size,
+                                uint64_t round_size,
                                 uint64_t txn,
                                 bool include_persisted_data,
                                 uint64_t previous_ckpt_ts,
                                 std::function<bool(size_t hash_code)> filter,
                                 uint64_t schema_version = 0)
-        : scan_heap_is_full_(false),
-          table_name_(&table_name),
+        : table_name_(&table_name),
           node_group_id_(node_group_id),
           node_group_term_(node_group_term),
           data_sync_ts_(data_sync_ts),
           scan_batch_size_(scan_batch_size),
+          round_size_(round_size),
           err_(CcErrorCode::NO_ERROR),
           finished_(false),
           mux_(),
@@ -4013,14 +4030,7 @@ public:
         accumulated_scan_cnt_ = 0;
         accumulated_flush_data_size_ = 0;
 
-        if (scan_heap_is_full_)
-        {
-            // vec has been cleared during ReleaseDataSyncScanHeapCc,
-            // resize to prepared size
-            data_sync_vec_.resize(scan_batch_size_);
-        }
         err_ = CcErrorCode::NO_ERROR;
-        scan_heap_is_full_ = false;
         op_type_ = op_type;
     }
 
@@ -4096,6 +4106,22 @@ public:
         return op_type_ == OpType::Terminated;
     }
 
+    /** @return Whether the round has exported all it may. */
+    bool IsRoundFull() const
+    {
+        return accumulated_scan_cnt_ >= scan_batch_size_ ||
+               accumulated_flush_data_size_ >= round_size_;
+    }
+
+    /** @return The memory of the round's records in bytes. */
+    uint64_t ExportedMemory() const
+    {
+        return accumulated_flush_data_size_ +
+               (accumulated_scan_cnt_ + archive_vec_.size()) *
+                   sizeof(FlushRecord) +
+               mv_base_idx_vec_.size() * sizeof(std::pair<TxKey, int32_t>);
+    }
+
     uint64_t SchemaVersion() const override
     {
         return schema_version_;
@@ -4103,7 +4129,6 @@ public:
 
     size_t accumulated_scan_cnt_;
     uint64_t accumulated_flush_data_size_{0};
-    bool scan_heap_is_full_{false};
     OpType op_type_{OpType::Normal};
 
     size_t scan_count_{0};
@@ -4125,6 +4150,7 @@ private:
     // though), bool is if this core has finished scanning all keys already.
     std::pair<KeyGapLockAndExtraData *, bool> pause_pos_;
     size_t scan_batch_size_;
+    uint64_t round_size_;  ///< Bytes that end a round (IsRoundFull()).
 
     CcErrorCode err_{CcErrorCode::NO_ERROR};
     bool finished_{false};

@@ -489,29 +489,6 @@ public:
 #endif
     }
 
-    void InitializeHashPartitionCkptHeap()
-    {
-        std::unique_lock<std::mutex> lk(hash_partition_ckpt_heap_mux_);
-        if (!hash_partition_ckpt_heap_)
-        {
-            hash_partition_main_thread_id_ = mi_thread_id();
-            hash_partition_ckpt_heap_ = mi_heap_new();
-        }
-
-#if defined(WITH_JEMALLOC)
-        // create hash partition ckpt arena
-        size_t sz = sizeof(uint32_t);
-        if (mallctl("arenas.create",
-                    &hash_partition_ckpt_arena_id_,
-                    &sz,
-                    NULL,
-                    0) != 0)
-        {
-            LOG(FATAL) << "Failed to create jemalloc arena for hash part heap";
-        }
-#endif
-    }
-
     mi_threadid_t GetTableRangesHeapThreadId() const
     {
         return table_ranges_thread_id_;
@@ -2054,7 +2031,6 @@ private:
 
     void TimerRun();
     void TableRangesHeapThreadRun();
-    void HashPartitionCkptHeapThreadRun();
     // Internal interface that exposes non const return type and does
     // not acquire mutex lock.
     TableRangeEntry *GetTableRangeEntryInternal(
@@ -2194,14 +2170,6 @@ private:
     std::mutex table_ranges_heap_thd_mux_;
     std::condition_variable table_ranges_heap_thd_cv_;
 
-    // Background thread that initializes hash_partition_ckpt_heap. After init,
-    // it sleeps until Shutdown.
-    std::thread hash_partition_ckpt_heap_thd_;
-    bool hash_partition_ckpt_heap_ready_{false};
-    bool hash_partition_ckpt_heap_terminate_{false};
-    std::mutex hash_partition_ckpt_heap_thd_mux_;
-    std::condition_variable hash_partition_ckpt_heap_thd_cv_;
-
     // When ccshard is full and no ccentry can be kicked-out, it will notify
     // checkpointer to do checkpoint and set flag is_wait_ckpt_ to true.
     // Subsequent ccrequest is able to skip checking freeable ccentry when
@@ -2265,7 +2233,6 @@ private:
     mi_threadid_t table_ranges_thread_id_{0};
 
     uint32_t table_ranges_arena_id_{0};
-    uint32_t hash_partition_ckpt_arena_id_{0};
 
     std::atomic_bool buckets_migrating_{false};
 
@@ -2463,6 +2430,12 @@ private:
     {
         /** The most a worker reserves at a time. */
         static constexpr uint64_t MAX_RESERVATION_SIZE = 128ULL << 20;
+        /**
+         * The most bytes that a round of a hash-partitioned table's scan
+         * exports. The size of the largest durable batch: a round must fill no
+         * more than a part of a flush buffer.
+         */
+        static constexpr uint64_t MAX_SCAN_ROUND_SIZE = 16ULL << 20;
         /** Reservations that fill a flush buffer (FlushBufferSize()). */
         static constexpr uint64_t RESERVATIONS_PER_FLUSH_BUFFER = 3;
 
@@ -2497,6 +2470,19 @@ private:
         void WaitAndCharge(size_t worker_id, uint64_t size);
 
         /**
+         * @brief Replaces a charge made in advance by what was really used.
+         *
+         * What was not used goes back to the worker's reservation. What was
+         * used beyond the charge is charged without waiting, even above the
+         * quota, because it is allocated already; the worker's next charge
+         * waits then.
+         * @param worker_id The data sync worker.
+         * @param charged The size charged in advance, in bytes.
+         * @param used The size used, in bytes.
+         */
+        void SettleCharge(size_t worker_id, uint64_t charged, uint64_t used);
+
+        /**
          * @brief Gives back what a worker has reserved and not charged.
          * @param worker_id The data sync worker.
          */
@@ -2519,6 +2505,15 @@ private:
         uint64_t FlushBufferSize() const
         {
             return reservation_size_ * RESERVATIONS_PER_FLUSH_BUFFER;
+        }
+
+        /**
+         * @return The bytes that end a round of a hash-partitioned table's
+         * scan. They are charged before the round.
+         */
+        uint64_t ScanRoundSize() const
+        {
+            return std::min(MAX_SCAN_ROUND_SIZE, reservation_size_);
         }
 
     private:
@@ -2779,11 +2774,15 @@ private:
     size_t DataSyncWorkerToFlushDataWorker(size_t data_sync_worker_id) const;
 
     /**
-     * @brief Charges a scanned batch to the memory for unflushed records
+     * @brief Charges a batch to the memory for unflushed records
      * (data_sync_mem_controller_), and waits if there is none. Hands over the
      * worker's flush buffer if the batch would make it larger than its limit,
      * or before it waits.
-     * @param data_sync_worker_id The worker that has scanned the batch.
+     *
+     * The scan of a hash-partitioned table allocates the records in this
+     * memory, so each of its rounds is charged before it starts and corrected
+     * afterwards (DataSyncMemoryController::SettleCharge()).
+     * @param data_sync_worker_id The worker that scans the batch.
      * @param size Size of the batch in bytes.
      */
     void ChargeFlushMemory(size_t data_sync_worker_id, uint64_t size);
@@ -2877,7 +2876,11 @@ private:
     WorkerThreadContext epoch_worker_ctx_;
 #endif
 
-    void ReportHashPartitionCkptHeapUsage();
+    /**
+     * @brief Logs how much memory a core's checkpoint heap uses.
+     * @param core_idx The core.
+     */
+    void ReportCkptHeapUsage(size_t core_idx);
 
     /**
      * Generate sk from pk
@@ -2919,10 +2922,6 @@ private:
         std::vector<std::atomic<int32_t> *> mux_ptrs_;
         std::shared_mutex &meta_data_mux_;
     } fast_meta_data_mux_;
-
-    mi_heap_t *hash_partition_ckpt_heap_{nullptr};
-    mi_threadid_t hash_partition_main_thread_id_{0};
-    std::mutex hash_partition_ckpt_heap_mux_;
 
     friend class LocalCcHandler;
     friend class remote::RemoteCcHandler;

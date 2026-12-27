@@ -730,7 +730,8 @@ struct CkptTsUpdateGroup
 };
 
 /**
- * @brief Collects deferred ckpt-ts updates for one table bucket.
+ * @brief Collects deferred ckpt-ts updates for one table bucket. If the table
+ * is hash-partitioned, applying them also frees the records' keys and payloads.
  * @param table_entries All entries grouped under one physical kv table.
  * @param newest_terms Batch-wide newest terms returned by FindNewestTerms().
  * @param cc_shard_count Number of local cc shards, used to map range ids.

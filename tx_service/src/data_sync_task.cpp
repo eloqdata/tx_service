@@ -124,8 +124,10 @@ std::vector<CkptTsUpdateGroup> CollectCkptTsUpdateGroups(
 
         const size_t core_idx = task->CheckpointCceOwnerCore(cc_shard_count);
         assert(core_idx < cc_shard_count);
+        // These records are in the core's checkpoint heap.
+        const bool core_frees = task->table_name_.IsHashPartitioned();
 
-        for (const FlushRecord &record : *entry->data_sync_vec_)
+        for (FlushRecord &record : *entry->data_sync_vec_)
         {
             if (record.cce_ == nullptr)
             {
@@ -144,7 +146,10 @@ std::vector<CkptTsUpdateGroup> CollectCkptTsUpdateGroups(
             assert(group.node_group_id_ == task->node_group_id_);
             assert(group.node_group_term_ == task->node_group_term_);
             group.cce_entries_[core_idx].emplace_back(
-                record.cce_, record.commit_ts_, record.post_flush_size_);
+                record.cce_,
+                record.commit_ts_,
+                record.post_flush_size_,
+                core_frees ? &record : nullptr);
         }
     }
 

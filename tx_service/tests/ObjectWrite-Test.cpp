@@ -37,6 +37,7 @@
 #include <map>
 #include <memory>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -423,6 +424,7 @@ public:
                                         kNodeGroup,
                                         kTerm,
                                         /*scan_batch_size=*/1024,
+                                        /*round_size=*/UINT64_MAX,
                                         ++last_txn_,
                                         /*include_persisted_data=*/false,
                                         last_ckpt_ts,
@@ -732,5 +734,139 @@ TEST_CASE("A checkpoint scan finds every change since the last checkpoint",
     changed_page->last_dirty_commit_ts_ = ckpt_ts;
     REQUIRE(node.Scan(map, ckpt_ts) == std::map<int, bool>{{kExpired, false}});
     FLAGS_hash_partition_ckpt_scan_yield_time_us = yield_time;
+}
+
+TEST_CASE("The records of a checkpoint scan stay in the core's checkpoint heap",
+          "[object-write][checkpoint]")
+{
+    const uint32_t yield_time = FLAGS_hash_partition_ckpt_scan_yield_time_us;
+    FLAGS_hash_partition_ckpt_scan_yield_time_us = 60'000'000;
+    LeaderShard node;
+    RegisterMap &map = *node.free_;
+    constexpr int kKeys = 90;
+    uint64_t tx_ts = LocalCcShards::ClockTs() + 3'600'000'000ULL;
+    for (int key = 0; key < kKeys; ++key)
+    {
+        node.Run(map,
+                 Step{key, Op::Set, key * 7, UINT64_MAX, tx_ts += 10, false});
+    }
+
+    // Some ten records end a round.
+    constexpr uint64_t kRoundSize = 200;
+    const TableName table(
+        std::string("registers"), TableType::Primary, TableEngine::EloqKv);
+    HashPartitionDataSyncScanCc scan(table,
+                                     UINT64_MAX - 1,
+                                     kNodeGroup,
+                                     kTerm,
+                                     /*scan_batch_size=*/1024,
+                                     kRoundSize,
+                                     /*txn=*/99,
+                                     /*include_persisted_data=*/false,
+                                     /*previous_ckpt_ts=*/0,
+                                     nullptr);
+    std::vector<FlushRecord> records;
+    size_t rounds = 0;
+    while (!scan.IsDrained())
+    {
+        scan.Reset();
+        static_cast<CcMap &>(map).Execute(scan);
+        REQUIRE_FALSE(scan.IsError());
+        ++rounds;
+        const uint64_t size = scan.accumulated_flush_data_size_;
+        const size_t count = scan.accumulated_scan_cnt_;
+        REQUIRE(scan.ExportedMemory() == size + count * sizeof(FlushRecord));
+        if (!scan.IsDrained())
+        {
+            REQUIRE(scan.IsRoundFull());
+            REQUIRE(size >= kRoundSize);
+            // Without the last record the round was not full.
+            REQUIRE(size - size / count < kRoundSize);
+        }
+        // The data sync worker takes the records over like this. The scan goes
+        // on with empty ones.
+        for (size_t i = 0; i < count; ++i)
+        {
+            records.push_back(std::move(scan.DataSyncVec()[i]));
+        }
+    }
+    REQUIRE(rounds > 5);
+    REQUIRE(records.size() == size_t(kKeys));
+
+    std::set<int> keys;
+    for (const FlushRecord &rec : records)
+    {
+        const TxKey tx_key = rec.Key();
+        const TestKey &key = *tx_key.GetKey<TestKey>();
+        const int id = std::get<0>(key.Tuple());
+        keys.insert(id);
+        const auto &value =
+            static_cast<const BlobTxRecord *>(rec.Payload())->value_;
+        Register reg;
+        size_t offset = 0;
+        reg.Deserialize(value.data(), offset);
+        REQUIRE(reg.value_ == id * 7);
+        REQUIRE(rec.partition_id_ ==
+                Sharder::MapKeyHashToHashPartitionId(key.Hash()));
+#if !defined(WITH_JEMALLOC) && !defined(__SANITIZE_ADDRESS__)
+        mi_heap_t *heap = node.Shard().GetCkptHeap()->Heap();
+        REQUIRE(mi_heap_check_owned(heap, &key));
+        REQUIRE(mi_heap_check_owned(heap, value.data()));
+#endif
+    }
+    REQUIRE(keys.size() == size_t(kKeys));
+    // No round has left a lock on the key it stopped at.
+    for (int key = 0; key < kKeys; ++key)
+    {
+        REQUIRE(LeaderShard::Entry(map, key).first->GetKeyLock() == nullptr);
+    }
+    FLAGS_hash_partition_ckpt_scan_yield_time_us = yield_time;
+
+    // The core frees the written records a few at a time and marks their
+    // entries as saved. If the term has changed, it only frees them. It looks
+    // the map up by the table's name.
+    auto &shard_maps = node.Shard().native_ccms_;
+    shard_maps.try_emplace(table, std::move(node.free_));
+    for (const int64_t term : {kTerm - 1, kTerm})
+    {
+        absl::flat_hash_map<size_t, std::vector<UpdateCceCkptTsCc::CkptTsEntry>>
+            entries;
+        std::vector<UpdateCceCkptTsCc::CkptTsEntry> &core_entries =
+            entries.try_emplace(0).first->second;
+        const size_t half = kKeys / 2;
+        const size_t first = term == kTerm ? half : 0;
+        for (size_t i = first; i < first + half; ++i)
+        {
+            FlushRecord &rec = records[i];
+            core_entries.emplace_back(
+                rec.cce_, rec.commit_ts_, rec.post_flush_size_, &rec);
+        }
+        UpdateCceCkptTsCc saved(kNodeGroup, term, table, entries);
+        node.Shard().Enqueue(&saved);
+        size_t slices = 0;
+        while (!saved.IsFinished())
+        {
+            node.Shard().ProcessRequests();
+            ++slices;
+            const size_t freed =
+                std::count_if(records.begin() + first,
+                              records.begin() + first + half,
+                              [](const FlushRecord &rec)
+                              { return rec.Key().KeyPtr() == nullptr; });
+            REQUIRE(
+                freed ==
+                std::min(half, slices * UpdateCceCkptTsCc::FREE_BATCH_SIZE));
+        }
+        REQUIRE(slices == 2);
+        for (size_t i = first; i < first + half; ++i)
+        {
+            const auto *cce =
+                static_cast<VersionedLruEntry<false, false> *>(records[i].cce_);
+            REQUIRE(cce->IsPersistent() == (term == kTerm));
+        }
+    }
+    node.free_.reset(
+        static_cast<RegisterMap *>(shard_maps.at(table).release()));
+    shard_maps.erase(table);
 }
 }  // namespace txservice

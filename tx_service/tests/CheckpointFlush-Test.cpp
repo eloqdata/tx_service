@@ -2280,6 +2280,37 @@ TEST_CASE("data sync workers reserve memory ahead for what they scan",
         REQUIRE(memory.TryCharge(1, 10));
     }
 
+    SECTION("a charge in advance is corrected to what was used")
+    {
+        Controller memory(/*mem_quota=*/600, /*worker_num=*/2);
+        REQUIRE(memory.ReservationSize() == 100);
+        REQUIRE(memory.ScanRoundSize() == 100);
+        REQUIRE(Controller(6ULL << 30, 14).ScanRoundSize() == 16ULL << 20);
+
+        // What was not used stays reserved for the worker.
+        REQUIRE(memory.TryCharge(0, 100));
+        memory.SettleCharge(0, 100, 30);
+        REQUIRE(memory.mem_usage_ == 100);
+        REQUIRE(memory.holdings_[0].unused_ == 70);
+
+        // What was used beyond the charge comes from the reservation first.
+        REQUIRE(memory.TryCharge(0, 20));
+        memory.SettleCharge(0, 20, 60);
+        REQUIRE(memory.mem_usage_ == 100);
+        REQUIRE(memory.holdings_[0].unused_ == 10);
+
+        // It is charged even if there is no memory left.
+        REQUIRE(memory.TryCharge(1, 500));
+        memory.SettleCharge(1, 500, 700);
+        REQUIRE(memory.mem_usage_ == 800);
+        REQUIRE_FALSE(memory.TryCharge(0, 20));
+
+        memory.Release(1, 700);
+        memory.Release(0, 90);
+        memory.ReturnUnused(0);
+        REQUIRE(memory.mem_usage_ == 0);
+    }
+
     SECTION("a batch larger than the whole quota is let through")
     {
         Controller memory(/*mem_quota=*/600, /*worker_num=*/2);
@@ -2946,6 +2977,42 @@ TEST_CASE("a written batch frees record buffers and returns their charge",
     // and releases no additional quota.
     REQUIRE(batch.ReleaseMemory() == 0);
     REQUIRE(partition.ChargedBytes() == 0);
+}
+
+TEST_CASE("a batch leaves the records of a checkpoint heap to their core",
+          "[checkpoint-flush][partition-memory]")
+{
+    const TableName table{std::string_view("core_frees"),
+                          TableType::Primary,
+                          TableEngine::EloqKv};
+    DataSyncTask task = MakeTask(table, 10);
+    FlushRecord own = MakeObjectRecord(
+        1, "payload-aaaaaaaa", RecordStatus::Normal, 100, UINT64_MAX, 0);
+    FlushRecord of_core = MakeObjectRecord(
+        2, "payload-bbbbbbbb", RecordStatus::Normal, 101, UINT64_MAX, 0);
+    const uint64_t charge = own.FlushSize() + of_core.FlushSize();
+
+    EloqDS::PartitionFlushState partition;
+    partition.Reset(/*pid=*/5, /*is_range_partitioned=*/false);
+    partition.BeginBatchRecords();
+    partition.AddFlushRecord(&own);
+    partition.AddCkptTsEntry(&task, 0, nullptr, 101, 1, &of_core);
+    REQUIRE(partition.ChargedBytes() == charge);
+    EloqDS::BatchRecords &batch = partition.batch_records_[0];
+    REQUIRE(batch.RecordCount() == 2);
+
+    // Written: the entry's request frees the other record.
+    batch.ReleaseOwnRecords();
+    REQUIRE(own.Payload() == nullptr);
+    REQUIRE(of_core.Payload() != nullptr);
+    REQUIRE(batch.ckpt_ts_entries_.at(0)[0].record_ == &of_core);
+    REQUIRE(partition.ChargedBytes() == charge);
+
+    // Not written: no request is sent, so the batch frees all of them.
+    REQUIRE(batch.ReleaseMemory() == charge);
+    REQUIRE(of_core.Payload() == nullptr);
+    REQUIRE(batch.ckpt_ts_entries_.at(0)[0].record_ == nullptr);
+    REQUIRE(batch.ReleaseMemory() == 0);
 }
 
 TEST_CASE(

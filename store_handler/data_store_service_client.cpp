@@ -6315,17 +6315,12 @@ void DataStoreServiceClient::PreparePartitionBatches(
         }
         ++added_recs;
 
-        if (publish_ckpt_ts_on_complete)
-        {
-            // Every view into this record belongs to this batch, so the batch
-            // frees the record's buffers, and returns their charged quota,
-            // when it is written.
-            partition_state.AddFlushRecord(&ckpt_rec);
-        }
-
-        // Remember which cc entry this record came from, so the batch can
-        // advance its ckpt ts as soon as it is durable. A hash-partitioned
-        // task's id is the owning cc shard.
+        // Every view into this record belongs to this batch, so the record's
+        // buffers are freed, and their charged quota is returned, when the
+        // batch is written. The batch also remembers which cc entry the record
+        // came from, to advance its ckpt ts then. A hash-partitioned task's id
+        // is the owning cc shard. It has allocated the buffers, so it frees
+        // them too.
         if (publish_ckpt_ts_on_complete && ckpt_rec.cce_ != nullptr)
         {
             partition_state.AddCkptTsEntry(
@@ -6333,7 +6328,12 @@ void DataStoreServiceClient::PreparePartitionBatches(
                 static_cast<size_t>(flush_entry->data_sync_task_->id_),
                 ckpt_rec.cce_,
                 ckpt_rec.commit_ts_,
-                ckpt_rec.post_flush_size_);
+                ckpt_rec.post_flush_size_,
+                &ckpt_rec);
+        }
+        else if (publish_ckpt_ts_on_complete)
+        {
+            partition_state.AddFlushRecord(&ckpt_rec);
         }
 
         assert(ckpt_rec.payload_status_ == txservice::RecordStatus::Normal ||

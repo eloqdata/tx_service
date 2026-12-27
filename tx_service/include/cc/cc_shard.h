@@ -545,6 +545,12 @@ public:
             shard_data_sync_scan_heap_ =
                 std::make_unique<CcShardHeap>(this, memory_limit_ * 0.1 * 0.25);
         }
+
+        if (!ckpt_heap_)
+        {
+            ckpt_heap_ = std::make_unique<CcShardHeap>(
+                this, std::numeric_limits<int64_t>::max());
+        }
     }
 
     void OverrideHeapThread()
@@ -565,6 +571,23 @@ public:
     CcShardHeap *GetShardDataSyncScanHeap()
     {
         return shard_data_sync_scan_heap_.get();
+    }
+
+    /**
+     * @brief The heap for the records that checkpoint scans of
+     * hash-partitioned tables export on this core.
+     *
+     * Each core has its own, so that a scan can allocate without a lock. The
+     * core also frees the records, when it marks their entries as saved
+     * (UpdateCceCkptTsCc). Other threads may free, but only little: the core's
+     * next allocation takes back all they have freed, about 50 us per MB. The
+     * heap has no limit of its own, LocalCcShards::DataSyncMemoryController
+     * limits what all cores allocate.
+     * @return The heap.
+     */
+    CcShardHeap *GetCkptHeap()
+    {
+        return ckpt_heap_.get();
     }
 
     /**
@@ -1920,6 +1943,7 @@ private:
     std::unique_ptr<CcShardHeap> shard_heap_{nullptr};
     // heap only for data sync scan
     std::unique_ptr<CcShardHeap> shard_data_sync_scan_heap_{nullptr};
+    std::unique_ptr<CcShardHeap> ckpt_heap_{nullptr};  ///< See GetCkptHeap().
     mi_threadid_t shard_heap_thread_id_{0};
     size_t last_failed_collect_ts_{0};
 

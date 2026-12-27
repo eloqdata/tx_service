@@ -1646,16 +1646,21 @@ bool UpdateCceCkptTsCc::Execute(CcShard &ccs)
     int64_t standby_node_term = Sharder::Instance().StandbyNodeTerm();
     int64_t current_term = std::max(ng_leader_term, standby_node_term);
 
-    if (current_term < 0 || current_term != term_)
+    const bool term_changed = current_term < 0 || current_term != term_;
+    const bool free_records = records[index].record_ != nullptr;
+    if (term_changed && !free_records)
     {
         SetFinished();
         return false;
     }
 
-    size_t last_index = std::min(index + SCAN_BATCH_SIZE, records.size());
+    const size_t last_index =
+        std::min(index + (free_records ? FREE_BATCH_SIZE : SCAN_BATCH_SIZE),
+                 records.size());
 
-    CcMap *ccm = ccs.GetCcm(table_name_, node_group_id_);
-    assert(ccm != nullptr);
+    CcMap *ccm =
+        term_changed ? nullptr : ccs.GetCcm(table_name_, node_group_id_);
+    assert(term_changed || ccm != nullptr);
 
     bool range_partitioned = !table_name_.IsHashPartitioned();
     bool versioned_payload = table_name_.Engine() != TableEngine::EloqKv;
@@ -1663,6 +1668,15 @@ bool UpdateCceCkptTsCc::Execute(CcShard &ccs)
     for (; index < last_index; ++index)
     {
         const CkptTsEntry &ref = records[index];
+        if (ref.record_ != nullptr)
+        {
+            ref.record_->ReleaseMemory();
+        }
+        if (term_changed)
+        {
+            // The entry may be gone.
+            continue;
+        }
         if (range_partitioned)
         {
             if (versioned_payload)
@@ -1727,7 +1741,10 @@ bool UpdateCceCkptTsCc::Execute(CcShard &ccs)
         // head. Calling it here, on the shard just updated, keeps the
         // notification in step with the flush instead of waiting for the
         // whole flush task to end.
-        ccs.OnDirtyDataFlushed();
+        if (!term_changed)
+        {
+            ccs.OnDirtyDataFlushed();
+        }
         SetFinished();
     }
     else
