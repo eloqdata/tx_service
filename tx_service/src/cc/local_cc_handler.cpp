@@ -716,10 +716,9 @@ txservice::LocalCcHandler::ReadCatalog(const TableName &table_name,
                                        TxNumber tx_number) const
 {
     CcShard *shard_ = cc_shards_.cc_shards_[thd_id_].get();
-    const TableName &catalog_table_name = txservice::catalog_ccm_name;
-    CcMap *ccm = shard_->GetCcm(catalog_table_name, ng_id);
+    CcMap *ccm = shard_->GetCatalogCcm(ng_id);
     assert(ccm != nullptr);
-    CatalogCcMap *catalog_ccm = reinterpret_cast<CatalogCcMap *>(ccm);
+    CatalogCcMap *catalog_ccm = static_cast<CatalogCcMap *>(ccm);
 
     return catalog_ccm->ReadTable(table_name, ng_id, ng_term, tx_number);
 }
@@ -1480,11 +1479,18 @@ void txservice::LocalCcHandler::UpdateTxnStatus(const TxId &txid,
                                                 TxnStatus status,
                                                 CcHandlerResult<Void> &hres)
 {
+    UpdateTxnStatus(txid, iso_level, status);
+    hres.SetFinished();
+}
+
+void txservice::LocalCcHandler::UpdateTxnStatus(const TxId &txid,
+                                                IsolationLevel iso_level,
+                                                TxnStatus status)
+{
     CcShard &ccs = *(cc_shards_.cc_shards_[thd_id_]);
     TEntry &te = ccs.tx_vec_.at(txid.vec_idx_);
     assert(te.ident_ == txid.ident_);
     te.status_ = status;
-    hres.SetFinished();
 
     // Update active tx info
     if (iso_level == IsolationLevel::Snapshot)

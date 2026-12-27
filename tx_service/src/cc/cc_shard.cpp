@@ -316,9 +316,12 @@ void CcShard::Init()
         tx_vec_.emplace_back(idx);
     }
 
-    native_ccms_.try_emplace(
+    auto [catalog_it, inserted] = native_ccms_.try_emplace(
         catalog_ccm_name,
         std::make_unique<CatalogCcMap>(this, ng_id_, catalog_ccm_name));
+    assert(inserted);
+    (void) inserted;
+    native_catalog_ccm_ = catalog_it->second.get();
 
     // range bucket map is replicated on every core
     native_ccms_.try_emplace(range_bucket_ccm_name,

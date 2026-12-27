@@ -485,6 +485,19 @@ public:
     CcMap *GetCcm(const TableName &table_name, uint32_t node_group);
 
     /**
+     * Returns the same as GetCcm() for the catalog table, without a lookup for
+     * the shard's own cc node group.
+     *
+     * @param node_group The ID of the cc node group.
+     * @return The catalog's cc map.
+     */
+    CcMap *GetCatalogCcm(uint32_t node_group)
+    {
+        return IsNative(node_group) ? native_catalog_ccm_
+                                    : GetCcm(catalog_ccm_name, node_group);
+    }
+
+    /**
      * @brief Starts loading a range's size from the data store
      * (FetchTableRangeSizeCc). If this node does not have the range, loads
      * the table's ranges, which carry its size.
@@ -1932,6 +1945,8 @@ private:
 
     // below are all string owners
     absl::flat_hash_map<TableName, CcMap::uptr> native_ccms_;
+    /** The catalog's map in native_ccms_, which is cleaned but never erased. */
+    CcMap *native_catalog_ccm_{nullptr};
     std::unordered_map<TableName, std::unordered_map<NodeGroupId, CcMap::uptr>>
         failover_ccms_;
 

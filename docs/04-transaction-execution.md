@@ -27,6 +27,14 @@ drives final post-processing; after all CC ownership is released, `Reset()`
 clears transaction-local state and the coordinator returns to its processor's
 reuse pool.
 
+Most Redis commands are a transaction of their own that ran one object command
+and, without the WAL, was committed by it. Such a coordinator clears only what
+the start and that command touch (`ResetSingleCommand()`); `Reset()` clears that
+and everything else. The command identifier tells the two cases apart, because
+every operation advances it. State that a coordinator can gain without an
+operation, as buffered writes are, has to be checked in
+`RanSingleCommandOnly()`.
+
 An object command that resets a live TTL may retain a full-object recovery
 image in its result. Ordinary operation completion preserves that result until
 the final reply and durability consumers have copied it. Terminal transaction

@@ -21,6 +21,7 @@
  */
 #include "tx_execution.h"
 
+#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -122,29 +123,15 @@ TransactionExecution::TransactionExecution(CcHandler *handler,
 
 void TransactionExecution::Reset()
 {
-    // Skip releasing catalogs read if the tx is not started.
-    if (FLAGS_cmd_read_catalog && TxNumber() != UINT64_MAX)
-    {
-        ReleaseCatalogsRead();
-    }
+    ResetSingleCommand();
+
     cache_miss_read_cce_addr_.SetCceLock(0, -1, 0, 0);
-    state_stack_.clear();
-    txid_.Reset();
-    commit_ts_ = UINT64_MAX;
-    commit_ts_bound_ = 0;
     rw_set_.Reset();
     cmd_set_.Reset();
-    // Final replies have copied the command result before terminal reset.
-    // Release its snapshot and stale metadata before the txm returns to its
-    // pool.
-    obj_cmd_.hd_result_.Value().Reset();
     wset_iters_.clear();
     wset_reverse_iters_.clear();
     scans_.clear();
-    tx_number_.store(UINT64_MAX, std::memory_order_release);
-    command_id_.store(0, std::memory_order_release);
     void_resp_ = nullptr;
-    rec_resp_ = nullptr;
     vct_rec_resp_ = nullptr;
     rtp_resp_ = nullptr;
     bool_resp_ = nullptr;
@@ -153,6 +140,32 @@ void TransactionExecution::Reset()
     composite_op_ = std::monostate{};
 
     scan_alias_cnt_ = 0;
+
+    lock_cluster_config_op_.Reset();
+    lock_range_bucket_result_.Reset();
+    lock_range_op_.Reset();
+    lock_bucket_op_.Reset();
+    lock_write_range_buckets_.Reset();
+}
+
+void TransactionExecution::ResetSingleCommand()
+{
+    // Skip releasing catalogs read if the tx is not started.
+    if (FLAGS_cmd_read_catalog && TxNumber() != UINT64_MAX)
+    {
+        ReleaseCatalogsRead();
+    }
+    state_stack_.clear();
+    txid_.Reset();
+    commit_ts_ = UINT64_MAX;
+    commit_ts_bound_ = 0;
+    // Final replies have copied the command result before terminal reset.
+    // Release its snapshot and stale metadata before the txm returns to its
+    // pool.
+    obj_cmd_.hd_result_.Value().Reset();
+    tx_number_.store(UINT64_MAX, std::memory_order_release);
+    command_id_.store(0, std::memory_order_release);
+    rec_resp_ = nullptr;
 
     // drain out tx_req_queue_ (if any request left)
     if (bind_to_ext_proc_)
@@ -173,13 +186,15 @@ void TransactionExecution::Reset()
     }
 
     ClearCachedBucketInfos();
-    lock_cluster_config_op_.Reset();
-    lock_range_bucket_result_.Reset();
-    lock_range_op_.Reset();
-    lock_bucket_op_.Reset();
-    lock_write_range_buckets_.Reset();
-
     tx_term_ = -1;
+}
+
+bool TransactionExecution::RanSingleCommandOnly() const
+{
+    // Every operation advances the command id: init_txn_ to 1, the object
+    // command to 2. Buffered writes are the only state without an operation.
+    return CommandId() == 2 && rw_set_.WriteSetSize() == 0 &&
+           rw_set_.CatalogWriteSetSize() == 0;
 }
 
 void TransactionExecution::Restart(CcHandler *handler,
@@ -265,10 +280,14 @@ bool TransactionExecution::ExternalForward(bool enlist_txm_if_fails)
 
 const BucketInfo *TransactionExecution::FastToGetBucket(uint16_t bucket_id)
 {
-    auto bucket_it = locked_buckets_.find(bucket_id);
-    if (bucket_it != locked_buckets_.end())
+    // Only filled while buckets migrate.
+    if (!locked_buckets_.empty())
     {
-        return bucket_it->second;
+        auto bucket_it = locked_buckets_.find(bucket_id);
+        if (bucket_it != locked_buckets_.end())
+        {
+            return bucket_it->second;
+        }
     }
 
     if (all_bucket_infos_ != nullptr)
@@ -293,7 +312,10 @@ const BucketInfo *TransactionExecution::FastToGetBucket(uint16_t bucket_id)
 
 void TransactionExecution::ClearCachedBucketInfos()
 {
-    locked_buckets_.clear();
+    if (!locked_buckets_.empty())
+    {
+        locked_buckets_.clear();
+    }
     if (all_bucket_infos_ != nullptr)
     {
         CcShard &ccs =
@@ -305,11 +327,17 @@ void TransactionExecution::ClearCachedBucketInfos()
 
 void TransactionExecution::ReleaseCatalogsRead()
 {
+    if (locked_db_bits_ == 0)
+    {
+        return;
+    }
+
     NodeGroupId ng_id = TxCcNodeId();
     if (BAIDU_UNLIKELY(!Sharder::Instance().CheckLeaderTerm(ng_id, TxTerm()) &&
                        Sharder::Instance().StandbyNodeTerm() != TxTerm()))
     {
         locked_db_ = {};
+        locked_db_bits_ = 0;
         return;
     }
 
@@ -317,16 +345,24 @@ void TransactionExecution::ReleaseCatalogsRead()
     // The commit ts, if the tx got one: 0 from its start until then, and
     // UINT64_MAX before its first start.
     const uint64_t commit_ts = commit_ts_ == UINT64_MAX ? 0 : commit_ts_;
-    for (auto &db_idx : locked_db_)
+    LocalCcHandler *local_hd = static_cast<LocalCcHandler *>(cc_handler_);
+    while (locked_db_bits_ != 0)
     {
-        if (db_idx.first != nullptr)
-        {
-            LocalCcHandler *local_hd =
-                static_cast<LocalCcHandler *>(cc_handler_);
-            local_hd->ReleaseCatalogRead(db_idx.first, tx_number, commit_ts);
-        }
+        auto &locked = locked_db_[std::countr_zero(locked_db_bits_)];
+        local_hd->ReleaseCatalogRead(locked.first, tx_number, commit_ts);
+        locked = {};
+        // Clear the lowest bit.
+        locked_db_bits_ &= locked_db_bits_ - 1;
     }
-    locked_db_ = {};
+}
+
+void TransactionExecution::KeepCatalogRead(int db_idx,
+                                           NonBlockingLock *lock,
+                                           uint64_t schema_version)
+{
+    assert(lock != nullptr);
+    locked_db_[db_idx] = {lock, schema_version};
+    locked_db_bits_ |= 1U << db_idx;
 }
 
 bool TransactionExecution::HoldingRangeReadLock() const
@@ -577,11 +613,8 @@ bool TransactionExecution::CommitTx(CommitTxRequest &commit_req)
     // held lets a caller that immediately reopens a tx (a retry loop) keep a
     // catalog entry's reader count non-zero, so a DDL write intent never
     // upgrades.
-    bool holds_catalog_read = rw_set_.MetaDataReadSetSize() > 0;
-    for (const auto &locked : locked_db_)
-    {
-        holds_catalog_read = holds_catalog_read || locked.first != nullptr;
-    }
+    bool holds_catalog_read =
+        rw_set_.MetaDataReadSetSize() > 0 || locked_db_bits_ != 0;
 
     if (rw_set_.DataReadSetSize() == 0 && rw_set_.WriteSetSize() == 0 &&
         !holds_catalog_read && rw_set_.CatalogWriteSetSize() == 0 &&
@@ -6487,8 +6520,7 @@ void TransactionExecution::Process(ObjectCommandOp &obj_cmd_op)
                 {
                     assert(lock_struct != nullptr);
                     assert(schema_version > 0);
-                    locked_db_[db_idx].first = lock_struct;
-                    locked_db_[db_idx].second = schema_version;
+                    KeepCatalogRead(db_idx, lock_struct, schema_version);
                     obj_cmd_op.catalog_read_success_ = true;
                 }
                 else if (err_code == CcErrorCode::READ_CATALOG_FAIL)
@@ -6837,9 +6869,16 @@ void TransactionExecution::PostProcess(ObjectCommandOp &obj_cmd_op)
             assert(rw_set_.WriteSetSize() == 0);
             assert(cmd_set_.ObjectCntWithWriteLock() == 0);
             tx_status_.store(TxnStatus::Finished, std::memory_order_relaxed);
-            cc_handler_->UpdateTxnStatus(
-                txid_, iso_level_, TxnStatus::Finished, update_txn_.hd_result_);
-            Reset();
+            static_cast<LocalCcHandler *>(cc_handler_)
+                ->UpdateTxnStatus(txid_, iso_level_, TxnStatus::Finished);
+            if (RanSingleCommandOnly())
+            {
+                ResetSingleCommand();
+            }
+            else
+            {
+                Reset();
+            }
             return;
         }
 
@@ -6905,8 +6944,7 @@ void TransactionExecution::Process(MultiObjectCommandOp &obj_cmd_op)
                 if (err_code == CcErrorCode::NO_ERROR)
                 {
                     assert(lock_struct != nullptr);
-                    locked_db_[db_idx].first = lock_struct;
-                    locked_db_[db_idx].second = schema_version;
+                    KeepCatalogRead(db_idx, lock_struct, schema_version);
                     obj_cmd_op.catalog_read_success_ = true;
                 }
                 else if (err_code == CcErrorCode::READ_CATALOG_FAIL)

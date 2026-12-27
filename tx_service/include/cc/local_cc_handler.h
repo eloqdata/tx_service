@@ -339,6 +339,18 @@ public:
                          TxnStatus status,
                          CcHandlerResult<Void> &hres) override;
 
+    /**
+     * The same for a caller that does not wait for a result: the status is
+     * updated when the call returns.
+     *
+     * @param txid The tx, started on this handler's shard.
+     * @param iso_level The isolation level of the tx.
+     * @param status The new status.
+     */
+    void UpdateTxnStatus(const TxId &txid,
+                         IsolationLevel iso_level,
+                         TxnStatus status);
+
     void ReloadCache(NodeGroupId ng_id,
                      TxNumber tx_number,
                      int64_t tx_term,

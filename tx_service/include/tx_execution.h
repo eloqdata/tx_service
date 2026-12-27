@@ -575,7 +575,31 @@ private:
 
     void ClearCachedBucketInfos();
 
+    /** Releases the catalog read locks in @c locked_db_. */
     void ReleaseCatalogsRead();
+
+    /**
+     * Keeps a catalog read lock until the tx is reset.
+     *
+     * @param db_idx The database whose catalog entry was read.
+     * @param lock The lock of that entry, held by this tx.
+     * @param schema_version The schema version that was read.
+     */
+    void KeepCatalogRead(int db_idx,
+                         NonBlockingLock *lock,
+                         uint64_t schema_version);
+
+    /**
+     * Resets what the start of a tx and a single object command change. This is
+     * enough to reuse the object if RanSingleCommandOnly() is true.
+     */
+    void ResetSingleCommand();
+
+    /**
+     * @return True if the tx only started and ran one object command, i.e. all
+     * state that ResetSingleCommand() leaves out is still untouched.
+     */
+    bool RanSingleCommandOnly() const;
 
     bool HoldingRangeReadLock() const;
 
@@ -764,6 +788,9 @@ private:
     // All elements are value-initialized to {nullptr,0(schema_version)}
     // TODO: accommodate for EloqSql
     std::array<std::pair<NonBlockingLock *, uint64_t>, RedisDBCnt> locked_db_{};
+    /** Bit i is set if locked_db_[i] holds a lock. */
+    uint32_t locked_db_bits_{0};
+    static_assert(RedisDBCnt <= 32);
 
     // TODO(zkl): allocate these fields on heap since they are rarely used.
     ReadLocalOperation read_catalog_op_;

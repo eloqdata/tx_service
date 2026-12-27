@@ -4546,8 +4546,12 @@ void ObjectCommandOp::Reset(const TableName *table_name,
     hd_result_.Value().Reset();
     auto_commit_ = auto_commit;
     always_redirect_ = always_redirect;
-    lock_bucket_result_->Value().Reset();
-    lock_bucket_result_->Reset();
+    if (lock_bucket_result_->IsFinished())
+    {
+        // An earlier operation of this tx locked a bucket.
+        lock_bucket_result_->Value().Reset();
+        lock_bucket_result_->Reset();
+    }
     forward_key_shard_ = UINT32_MAX;
     catalog_read_success_ = false;
     is_running_ = false;

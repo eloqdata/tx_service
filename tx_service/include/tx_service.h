@@ -1028,7 +1028,10 @@ private:
         active_ext_tx_lock_.Unlock();
         ext_active_tx_cnt_.fetch_sub(1, std::memory_order_relaxed);
 
-        tx_progress_.erase(txm);
+        if (!tx_progress_.empty())
+        {
+            tx_progress_.erase(txm);
+        }
         // The ownership of the tx is passed to the free list.
         free_tx_list_.Add(txm);
     }
