@@ -78,6 +78,20 @@ Clean entries can be evicted after their checkpoint state is published. The NG
 checkpoint timestamp and log-truncation boundary advance only after every
 included task succeeds, independently of earlier entry-level progress.
 
+The scans of a node share the memory for records that are copied and not yet
+flushed (`ckpt_buffer_ratio` of the node's memory,
+`LocalCcShards::DataSyncMemoryController`). Each data sync worker, one per core,
+reserves 128 MB of it at a time, or a third of its even share if that is less,
+and collects its batches in a flush buffer. The buffer is handed over to the
+flush worker when it holds three reservations, when the worker cannot reserve
+more, or when the worker has no task left; the unused part of the reservation is
+returned at once. So a worker that waits for memory holds no records that nobody
+flushes, and a full or cut-off buffer still holds about one reservation or more.
+Freed memory goes to the waiting worker that holds the least. The scan continues
+while earlier buffers of the same worker are being flushed. Buffers of different
+workers are never flushed as one, because a task finishes only when its whole
+flush has, and a core's next checkpoint starts only after its last one.
+
 Flush quota represents resident scan buffers. A completed partition releases
 quota only after freeing the key and payload allocations it owns; shared
 metadata and deferred buffers remain charged until the round releases them.

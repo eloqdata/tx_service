@@ -745,8 +745,14 @@ std::vector<CkptTsUpdateGroup> CollectCkptTsUpdateGroups(
 struct FlushDataTask
 {
 public:
-    FlushDataTask(size_t max_pending_flush_size = 100 * 1024 * 1024)
-        : max_pending_flush_size_(max_pending_flush_size)
+    /**
+     * @param max_pending_flush_size Size in bytes above which it is full.
+     * @param data_sync_worker_id The data sync worker whose entries it holds.
+     */
+    explicit FlushDataTask(size_t max_pending_flush_size = 100 * 1024 * 1024,
+                           size_t data_sync_worker_id = 0)
+        : max_pending_flush_size_(max_pending_flush_size),
+          data_sync_worker_id_(data_sync_worker_id)
     {
     }
     ~FlushDataTask() = default;
@@ -789,73 +795,32 @@ public:
     }
 
     /**
-     * @brief Merge all entries from another FlushDataTask into this one.
-     * @param other The FlushDataTask to merge from. It will be emptied after
-     * merging.
-     * @return true if merge was successful, false if merge would exceed
-     * max_pending_flush_size_
+     * @brief Moves all entries into a new FlushDataTask and leaves this one
+     * empty.
+     * @return The new task, or nullptr if there are no entries.
      */
-    bool MergeFrom(std::unique_ptr<FlushDataTask> &&other)
-    {
-        // Lock both mutexes in consistent order (by address) to avoid deadlock
-        bthread::Mutex *m1 = &flush_task_entries_mux_;
-        bthread::Mutex *m2 = &other->flush_task_entries_mux_;
-        if (m1 > m2)
-        {
-            std::swap(m1, m2);
-        }
-
-        std::lock_guard<bthread::Mutex> lk1(*m1);
-        std::lock_guard<bthread::Mutex> lk2(*m2);
-
-        // Check if merge would exceed max size
-        if (pending_flush_size_ + other->pending_flush_size_ >
-            max_pending_flush_size_)
-        {
-            return false;
-        }
-
-        // Merge entries by table name
-        for (auto &[table_name, entries] : other->flush_task_entries_)
-        {
-            auto table_flush_entries_it =
-                flush_task_entries_.try_emplace(table_name);
-            auto &target_entries = table_flush_entries_it.first->second;
-            target_entries.insert(target_entries.end(),
-                                  std::make_move_iterator(entries.begin()),
-                                  std::make_move_iterator(entries.end()));
-        }
-
-        // Update size
-        pending_flush_size_ += other->pending_flush_size_;
-
-        // Clear the other task
-        other->pending_flush_size_ = 0;
-        other->flush_task_entries_.clear();
-
-        return true;
-    }
-
-    std::unique_ptr<FlushDataTask> MoveFlushData(bool force)
+    std::unique_ptr<FlushDataTask> MoveFlushData()
     {
         std::lock_guard<bthread::Mutex> lk(flush_task_entries_mux_);
-        if ((force && pending_flush_size_ > 0) ||
-            pending_flush_size_ > max_pending_flush_size_)
+        if (pending_flush_size_ == 0)
         {
-            std::unique_ptr<FlushDataTask> ret =
-                std::make_unique<FlushDataTask>(max_pending_flush_size_);
-            ret->pending_flush_size_ = pending_flush_size_;
-            ret->flush_task_entries_ = std::move(flush_task_entries_);
-            pending_flush_size_ = 0;
-            flush_task_entries_.clear();
-            return ret;
+            return nullptr;
         }
-        return nullptr;
+        auto ret = std::make_unique<FlushDataTask>(max_pending_flush_size_,
+                                                   data_sync_worker_id_);
+        ret->pending_flush_size_ = pending_flush_size_;
+        ret->flush_task_entries_ = std::move(flush_task_entries_);
+        pending_flush_size_ = 0;
+        flush_task_entries_.clear();
+        return ret;
     }
 
     FlushTaskEntryMap flush_task_entries_;
     size_t pending_flush_size_{0};
     size_t max_pending_flush_size_{0};
+    /** The data sync worker whose entries it holds, and to which their memory
+     * was charged. */
+    const size_t data_sync_worker_id_{0};
     bthread::Mutex flush_task_entries_mux_;
 };
 

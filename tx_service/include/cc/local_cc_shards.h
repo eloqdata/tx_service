@@ -2445,96 +2445,125 @@ private:
     std::vector<std::deque<std::shared_ptr<DataSyncTask>>>
         data_sync_task_queue_;
 
+    /**
+     * @brief Shares the memory for records that data sync scans have copied and
+     * that are not flushed yet among the data sync workers.
+     *
+     * A worker reserves memory ahead, ReservationSize() bytes at a time, and
+     * charges the batches it scans to its reservation. If it cannot reserve
+     * more, it hands over its flush buffer before it waits
+     * (LocalCcShards::ChargeFlushMemory()). So no worker waits while it holds
+     * records that nobody flushes, and a flush that starts for lack of memory
+     * still holds about one reservation of records.
+     *
+     * Memory that becomes free goes to the waiting worker that holds the least,
+     * so that each worker keeps records under way to the data store.
+     */
     struct DataSyncMemoryController
     {
-        explicit DataSyncMemoryController(uint64_t mem_quota)
-            : flush_data_mem_usage_(0), flush_data_mem_quota_(mem_quota)
-        {
-        }
+        /** The most a worker reserves at a time. */
+        static constexpr uint64_t MAX_RESERVATION_SIZE = 128ULL << 20;
+        /** Reservations that fill a flush buffer (FlushBufferSize()). */
+        static constexpr uint64_t RESERVATIONS_PER_FLUSH_BUFFER = 3;
+
+        /**
+         * @param mem_quota Memory shared by all workers, in bytes.
+         * @param worker_num Number of data sync workers.
+         */
+        DataSyncMemoryController(uint64_t mem_quota, size_t worker_num);
 
         DataSyncMemoryController(const DataSyncMemoryController &rhs) = delete;
-        DataSyncMemoryController(DataSyncMemoryController &&rhs)
-            : flush_data_mem_usage_(rhs.flush_data_mem_usage_),
-              flush_data_mem_quota_(rhs.flush_data_mem_quota_)
+
+        /**
+         * @brief Charges a batch to a worker, and reserves more memory for the
+         * worker if its reservation is too small. Does not wait.
+         * @param worker_id The data sync worker.
+         * @param size Size of the batch in bytes.
+         * @return False if the memory is used up or other workers wait for it.
+         * Nothing is charged then.
+         */
+        bool TryCharge(size_t worker_id, uint64_t size);
+
+        /**
+         * @brief Like TryCharge(), but waits until the memory is available.
+         *
+         * A batch larger than the whole quota is let through when it is the
+         * worker's turn. It could never be flushed otherwise.
+         * @warning The caller must not hold records that are not handed over
+         * for flushing: if all workers did, no memory would become free.
+         * @param worker_id The data sync worker.
+         * @param size Size of the batch in bytes.
+         */
+        void WaitAndCharge(size_t worker_id, uint64_t size);
+
+        /**
+         * @brief Gives back what a worker has reserved and not charged.
+         * @param worker_id The data sync worker.
+         */
+        void ReturnUnused(size_t worker_id);
+
+        /**
+         * @brief Gives back charged memory whose records were freed.
+         * @param worker_id The data sync worker it was charged to.
+         * @param size Size in bytes.
+         */
+        void Release(size_t worker_id, uint64_t size);
+
+        /** @return How much a worker reserves at a time, in bytes. */
+        uint64_t ReservationSize() const
         {
+            return reservation_size_;
         }
 
-        // Function to allocate memory quota
-        uint64_t AllocateFlushDataMemQuota(uint64_t quota)
+        /** @return Size of a full flush buffer in bytes. */
+        uint64_t FlushBufferSize() const
         {
-            std::unique_lock<bthread::Mutex> lk(mem_mutex_);
-
-            // Lambda to check if there's enough available memory
-            auto has_enough_memory = [this, quota]()
-            {
-                // if quota is avaliable
-                if ((flush_data_mem_usage_ + quota) <= flush_data_mem_quota_)
-                {
-                    return true;
-                }
-                // Or a single object quota is bigger than overall quota which
-                // means the object is also bigger than scan heap limit, we have
-                // to allow it to be flushed, otherwise it will block ckpt
-                if (quota > flush_data_mem_quota_)
-                {
-                    LOG(WARNING)
-                        << "Flush object is too large (size: " << quota
-                        << ") which excceds the flush data mem quota (size: "
-                        << flush_data_mem_quota_ << ")";
-                    return true;
-                }
-
-                return false;
-            };
-
-            // Wait until enough memory is available
-            while (!has_enough_memory())
-            {
-                DLOG(INFO) << "Flush data memory quota is full "
-                           << flush_data_mem_usage_
-                           << " ,request quota: " << quota
-                           << " total quota: " << flush_data_mem_quota_;
-                mem_cv_.wait(lk);
-            }
-
-            // Allocate the memory quota
-            uint64_t old_usage = flush_data_mem_usage_;
-            flush_data_mem_usage_ += quota;
-            return old_usage;
-        }
-
-        // return the quota to flush data memory usage pool and notify waiting
-        // data sync thread
-        uint64_t DeallocateFlushMemQuota(uint64_t quota)
-        {
-            std::lock_guard<bthread::Mutex> lock(mem_mutex_);
-
-            assert(quota <= flush_data_mem_usage_);
-
-            // Deallocate the memory quota
-            uint64_t old_usage = flush_data_mem_usage_;
-            flush_data_mem_usage_ -= quota;
-
-            // Notify all waiting threads that memory has been freed
-            mem_cv_.notify_all();
-
-            return old_usage;
-        }
-
-        uint64_t FlushMemoryQuota() const
-        {
-            return flush_data_mem_quota_;
+            return reservation_size_ * RESERVATIONS_PER_FLUSH_BUFFER;
         }
 
     private:
-        // Accumulated pending flush data memory usage for back pressure the
-        // DataSyncScan
-        // Synchronization primitives
+        /** What one data sync worker holds. */
+        struct Holding
+        {
+            /** All its memory: reserved, in its flush buffer, or being flushed.
+             */
+            uint64_t held_{0};
+            /** The part of held_ that no batch is charged to. */
+            uint64_t unused_{0};
+        };
+
+        /** A worker in WaitAndCharge(). */
+        struct Waiter
+        {
+            size_t worker_id_;
+            uint64_t size_;
+            bool charged_{false};
+        };
+
+        /**
+         * @brief Charges a batch if the worker's reservation has room for it or
+         * can be extended. The caller holds mem_mutex_.
+         * @param worker_id The data sync worker.
+         * @param size Size of the batch in bytes.
+         * @return Whether the batch was charged.
+         */
+        bool ChargeLocked(size_t worker_id, uint64_t size);
+
+        /**
+         * @brief Charges the batches of waiting workers while there is memory,
+         * those of the worker that holds the least first, and wakes the
+         * workers. The caller holds mem_mutex_.
+         */
+        void ServeWaitersLocked();
+
         bthread::Mutex mem_mutex_;
         bthread::ConditionVariable mem_cv_;
-        // Memory usage tracking
-        uint64_t flush_data_mem_usage_{0};
-        uint64_t flush_data_mem_quota_{0};
+        const uint64_t mem_quota_;
+        const uint64_t reservation_size_;
+        /** Sum of the workers' held_. */
+        uint64_t mem_usage_{0};
+        std::vector<Holding> holdings_;  ///< Indexed by data sync worker.
+        std::vector<Waiter *> waiters_;  ///< In the order of their arrival.
     };
 
     /**
@@ -2750,23 +2779,55 @@ private:
     size_t DataSyncWorkerToFlushDataWorker(size_t data_sync_worker_id) const;
 
     /**
-     * @brief Add a flush task entry to the flush task. If the there's no
-     * pending flush task, create a new flush task and add the entry to it.
-     * Otherwise, add the entry to the current flush task. If the current flush
-     * task is full, append it to pending_flush_work_ and create a new flush
-     * task.
+     * @brief Charges a scanned batch to the memory for unflushed records
+     * (data_sync_mem_controller_), and waits if there is none. Hands over the
+     * worker's flush buffer if the batch would make it larger than its limit,
+     * or before it waits.
+     * @param data_sync_worker_id The worker that has scanned the batch.
+     * @param size Size of the batch in bytes.
+     */
+    void ChargeFlushMemory(size_t data_sync_worker_id, uint64_t size);
+
+    /**
+     * @brief Adds an entry to the flush buffer of the data sync worker that
+     * runs its task, and hands the buffer over if it is full.
+     * @param entry The entry. Its size was charged with ChargeFlushMemory().
      */
     void AddFlushTaskEntry(std::unique_ptr<FlushTaskEntry> &&entry);
 
+    /**
+     * @brief Moves the contents of a data sync worker's flush buffer into a
+     * flush of their own and queues it for the flush worker. What the worker
+     * has reserved and not used goes back to data_sync_mem_controller_.
+     *
+     * Buffers of different workers are never flushed together: a task finishes
+     * when the whole flush has, so one core would wait for the writes of
+     * another before its next checkpoint can start.
+     * The caller holds flush_data_worker_ctx_.mux_.
+     * @param data_sync_worker_id The data sync worker.
+     * @return False if the buffer was empty.
+     */
+    bool HandOverFlushBufferLocked(size_t data_sync_worker_id);
+
+    /**
+     * @brief Hands over a data sync worker's flush buffer once no task is left
+     * in its queue. The records would otherwise wait until the scans of all
+     * other workers have finished.
+     * @param data_sync_worker_id The data sync worker, which is the caller.
+     * @param task_worker_lk Holds data_sync_worker_ctx_.mux_, which is released
+     * meanwhile.
+     */
+    void HandOverIfIdle(size_t data_sync_worker_id,
+                        std::unique_lock<std::mutex> &task_worker_lk);
+
     WorkerThreadContext flush_data_worker_ctx_;
 
-    // Per-worker flush buffers. Each DataSyncWorker has its own buffer.
-    // New flush task entry will be added to the corresponding buffer. This task
-    // will be appended to pending_flush_work_[worker_idx] when it reaches the
-    // max pending flush size, which will then be processed by the corresponding
-    // flush data worker. Store as pointers because FlushDataTask contains a
-    // bthread::Mutex and is non-movable/non-copyable, which cannot be stored
-    // directly in a vector that may reallocate.
+    // Per-worker flush buffers. Each DataSyncWorker adds its flush task entries
+    // to its own buffer. HandOverFlushBufferLocked() moves the entries to
+    // pending_flush_work_ when the buffer is full, when the worker has to wait
+    // for memory, or when it has no task left. Store as pointers because
+    // FlushDataTask contains a bthread::Mutex and is non-movable/non-copyable,
+    // which cannot be stored directly in a vector that may reallocate.
     std::vector<std::unique_ptr<FlushDataTask>> cur_flush_buffers_;
     // Per-worker flush task queues. Each FlushDataWorker processes its
     // corresponding queue.

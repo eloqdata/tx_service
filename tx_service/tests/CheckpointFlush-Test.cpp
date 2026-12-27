@@ -2204,6 +2204,294 @@ TEST_CASE("waiting for a data sync operation flushes what its scans left",
     REQUIRE_FALSE(returned_early);
 }
 
+TEST_CASE("data sync workers reserve memory ahead for what they scan",
+          "[checkpoint-flush][flush-memory]")
+{
+    using Controller = LocalCcShards::DataSyncMemoryController;
+
+    SECTION("a reservation is at most 128 MB and a third of a worker's share")
+    {
+        Controller large(/*mem_quota=*/6ULL << 30, /*worker_num=*/14);
+        REQUIRE(large.ReservationSize() == 128ULL << 20);
+        REQUIRE(large.FlushBufferSize() == 384ULL << 20);
+
+        Controller small(/*mem_quota=*/1200, /*worker_num=*/4);
+        REQUIRE(small.ReservationSize() == 100);
+        REQUIRE(small.FlushBufferSize() == 300);
+    }
+
+    SECTION("batches use up a reservation before the next one is made")
+    {
+        Controller memory(/*mem_quota=*/600, /*worker_num=*/2);
+        REQUIRE(memory.ReservationSize() == 100);
+
+        REQUIRE(memory.TryCharge(/*worker_id=*/0, 40));
+        REQUIRE(memory.mem_usage_ == 100);
+        REQUIRE(memory.TryCharge(0, 60));
+        REQUIRE(memory.mem_usage_ == 100);
+        REQUIRE(memory.TryCharge(0, 10));
+        REQUIRE(memory.mem_usage_ == 200);
+        // The missing part is larger than one reservation.
+        REQUIRE(memory.TryCharge(0, 250));
+        REQUIRE(memory.mem_usage_ == 360);
+
+        memory.ReturnUnused(0);
+        REQUIRE(memory.mem_usage_ == 360);
+        memory.Release(0, 360);
+        REQUIRE(memory.mem_usage_ == 0);
+    }
+
+    SECTION("a worker keeps the rest of its reservation until it returns it")
+    {
+        Controller memory(/*mem_quota=*/300, /*worker_num=*/1);
+        REQUIRE(memory.TryCharge(0, 30));
+        REQUIRE(memory.mem_usage_ == 100);
+        memory.ReturnUnused(0);
+        REQUIRE(memory.mem_usage_ == 30);
+        memory.Release(0, 30);
+        REQUIRE(memory.mem_usage_ == 0);
+    }
+
+    SECTION("a failed charge takes nothing")
+    {
+        Controller memory(/*mem_quota=*/600, /*worker_num=*/2);
+        REQUIRE(memory.TryCharge(0, 550));
+        REQUIRE_FALSE(memory.TryCharge(1, 10));
+        REQUIRE(memory.mem_usage_ == 550);
+        memory.Release(0, 550);
+        REQUIRE(memory.TryCharge(1, 10));
+    }
+
+    SECTION("a batch larger than the whole quota is let through")
+    {
+        Controller memory(/*mem_quota=*/600, /*worker_num=*/2);
+        REQUIRE(memory.TryCharge(0, 500));
+        memory.WaitAndCharge(1, 601);
+        REQUIRE(memory.mem_usage_ == 1101);
+        memory.Release(1, 601);
+        memory.Release(0, 500);
+        REQUIRE(memory.mem_usage_ == 0);
+    }
+}
+
+TEST_CASE("freed memory goes to the waiting data sync worker with the least",
+          "[checkpoint-flush][flush-memory]")
+{
+    Watchdog watchdog(20s);
+    // Reservations of 100.
+    LocalCcShards::DataSyncMemoryController memory(/*mem_quota=*/900,
+                                                   /*worker_num=*/3);
+    REQUIRE(memory.TryCharge(/*worker_id=*/0, 500));
+    REQUIRE(memory.TryCharge(1, 300));
+    REQUIRE(memory.TryCharge(2, 100));
+
+    std::mutex mux;
+    std::vector<size_t> served;
+    auto wait_for = [&memory](size_t waiters)
+    {
+        while (true)
+        {
+            {
+                std::lock_guard<bthread::Mutex> lk(memory.mem_mutex_);
+                if (memory.waiters_.size() == waiters)
+                {
+                    return;
+                }
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+    };
+    auto served_count = [&mux, &served]
+    {
+        std::lock_guard<std::mutex> lk(mux);
+        return served.size();
+    };
+
+    // The worker that holds the most asks first.
+    std::vector<std::thread> workers;
+    for (size_t worker_id = 0; worker_id < 3; ++worker_id)
+    {
+        workers.emplace_back(
+            [&memory, &mux, &served, worker_id]
+            {
+                memory.WaitAndCharge(worker_id, 100);
+                std::lock_guard<std::mutex> lk(mux);
+                served.push_back(worker_id);
+            });
+        wait_for(worker_id + 1);
+    }
+
+    // Too little for a reservation: nobody is served, and a worker that does
+    // not wait yet cannot take it either.
+    memory.Release(0, 50);
+    REQUIRE_FALSE(memory.TryCharge(0, 10));
+    REQUIRE(served_count() == 0);
+
+    auto held = [&memory](size_t worker_id)
+    {
+        std::lock_guard<bthread::Mutex> lk(memory.mem_mutex_);
+        return memory.holdings_[worker_id].held_;
+    };
+    memory.Release(0, 50);
+    wait_for(2);
+    // Worker 0, which came first, holds 400 and worker 1 holds 300.
+    REQUIRE(held(2) == 200);
+    memory.Release(0, 50);
+    memory.Release(2, 50);
+    wait_for(1);
+    REQUIRE(held(1) == 400);
+    memory.Release(1, 100);
+    wait_for(0);
+    for (std::thread &worker : workers)
+    {
+        worker.join();
+    }
+
+    REQUIRE(served_count() == 3);
+    REQUIRE(held(0) == 450);
+    REQUIRE(held(1) == 300);
+    REQUIRE(held(2) == 150);
+    REQUIRE(memory.mem_usage_ == 900);
+}
+
+TEST_CASE("a data sync worker hands over its flush buffer in time",
+          "[checkpoint-flush][flush-memory]")
+{
+    Watchdog watchdog(20s);
+    std::unordered_map<uint32_t, std::vector<NodeConfig>> ng_configs{
+        {1, {NodeConfig(0, "127.0.0.1", 8600)}}};
+    std::map<std::string, uint32_t> tx_cnf{
+        {"node_memory_limit_mb", 1000},
+        {"enable_key_cache", 0},
+        {"reltime_sampling", 0},
+        {"range_split_worker_num", 1},
+        {"range_slice_memory_limit_percent", 20},
+        {"core_num", 2},
+        {"realtime_sampling", 0},
+        {"checkpointer_interval", 10},
+        {"checkpointer_delay_seconds", 0},
+        {"checkpointer_min_ckpt_request_interval", 5},
+        {"enable_shard_heap_defragment", 0},
+        {"node_log_limit_mb", 1000},
+        {"collect_active_tx_ts_interval_seconds", 2},
+        {"rep_group_cnt", 1}};
+    MockCatalogFactory catalog_factory;
+    CatalogFactory *catalog_factories[NUM_EXTERNAL_ENGINES]{
+        &catalog_factory, &catalog_factory, &catalog_factory};
+    LocalCcShards local_shards(/*node_id=*/0,
+                               /*ng_id=*/1,
+                               tx_cnf,
+                               catalog_factories,
+                               /*system_handler=*/nullptr,
+                               &ng_configs,
+                               /*cluster_config_version=*/2,
+                               /*store_hd=*/nullptr,
+                               /*tx_service=*/nullptr,
+                               /*enable_mvcc=*/false);
+    // No worker runs here: the test looks at the queue the flush worker takes
+    // its work from.
+    LocalCcShards::DataSyncMemoryController &memory =
+        local_shards.data_sync_mem_controller_;
+    const size_t worker_num =
+        static_cast<size_t>(local_shards.data_sync_worker_ctx_.worker_num_);
+    REQUIRE(worker_num == 2);
+    for (size_t i = 0; i < worker_num; ++i)
+    {
+        local_shards.cur_flush_buffers_.push_back(
+            std::make_unique<FlushDataTask>(memory.FlushBufferSize(), i));
+    }
+    local_shards.pending_flush_work_.resize(
+        local_shards.flush_data_worker_ctx_.worker_num_);
+    local_shards.data_sync_task_queue_.resize(worker_num);
+    auto &queue = local_shards.pending_flush_work_[0];
+    const uint64_t piece = memory.ReservationSize();
+    // Stands for a batch in the buffer of a worker.
+    auto scan = [&local_shards](size_t worker_id, uint64_t size)
+    {
+        local_shards.ChargeFlushMemory(worker_id, size);
+        local_shards.cur_flush_buffers_[worker_id]->pending_flush_size_ += size;
+    };
+
+    SECTION("when the buffer is full")
+    {
+        for (size_t i = 0; i < 3; ++i)
+        {
+            scan(/*worker_id=*/0, piece);
+        }
+        REQUIRE(queue.empty());
+        scan(0, piece / 2);
+        REQUIRE(queue.size() == 1);
+        REQUIRE(queue[0]->pending_flush_size_ == 3 * piece);
+        REQUIRE(queue[0]->data_sync_worker_id_ == 0);
+        // The fourth reservation belongs to the next flush.
+        REQUIRE(memory.mem_usage_ == 4 * piece);
+    }
+
+    SECTION("before the worker waits for memory")
+    {
+        // The other worker's flushes hold everything but one reservation.
+        const uint64_t others = memory.mem_quota_ - piece;
+        REQUIRE(memory.TryCharge(/*worker_id=*/1, others));
+        scan(0, piece);
+        REQUIRE(queue.empty());
+
+        std::thread worker([&scan] { scan(0, 10); });
+        while (true)
+        {
+            {
+                std::lock_guard<bthread::Mutex> lk(memory.mem_mutex_);
+                if (!memory.waiters_.empty())
+                {
+                    break;
+                }
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        size_t queued = 0;
+        uint64_t queued_size = 0;
+        {
+            std::lock_guard<std::mutex> lk(
+                local_shards.flush_data_worker_ctx_.mux_);
+            queued = queue.size();
+            queued_size = queued == 0 ? 0 : queue[0]->pending_flush_size_;
+        }
+        // Its own flush is enough to let the worker go on.
+        memory.Release(0, piece);
+        worker.join();
+
+        REQUIRE(queued == 1);
+        REQUIRE(queued_size == piece);
+        REQUIRE(memory.mem_usage_ == memory.mem_quota_);
+    }
+
+    SECTION("when its last scan has ended, but not together with other workers")
+    {
+        scan(0, 10);
+        scan(1, 20);
+        REQUIRE(memory.mem_usage_ == 2 * piece);
+
+        std::unique_lock<std::mutex> lk(
+            local_shards.data_sync_worker_ctx_.mux_);
+        local_shards.data_sync_task_queue_[0].emplace_back();
+        local_shards.HandOverIfIdle(0, lk);
+        REQUIRE(queue.empty());
+
+        local_shards.data_sync_task_queue_[0].clear();
+        local_shards.HandOverIfIdle(0, lk);
+        REQUIRE(lk.owns_lock());
+        REQUIRE(queue.size() == 1);
+        REQUIRE(queue[0]->pending_flush_size_ == 10);
+        // The rest of its reservation is free again.
+        REQUIRE(memory.mem_usage_ == piece + 10);
+
+        local_shards.FlushCurrentFlushBuffer();
+        REQUIRE(queue.size() == 2);
+        REQUIRE(queue[1]->pending_flush_size_ == 20);
+        REQUIRE(queue[1]->data_sync_worker_id_ == 1);
+        REQUIRE(memory.mem_usage_ == 30);
+    }
+}
+
 TEST_CASE("partition callback reports success and failure exactly once",
           "[checkpoint-flush][partition-callback]")
 {

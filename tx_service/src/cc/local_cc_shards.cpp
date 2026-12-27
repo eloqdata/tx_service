@@ -178,8 +178,10 @@ LocalCcShards::LocalCcShards(
 #endif
       // cur_flush_buffers_ will be resized in StartBackgroudWorkers()
       // when worker_num_ is determined
-      data_sync_mem_controller_(static_cast<uint64_t>(
-          MB(conf.at("node_memory_limit_mb")) * FLAGS_ckpt_buffer_ratio)),
+      data_sync_mem_controller_(
+          static_cast<uint64_t>(MB(conf.at("node_memory_limit_mb")) *
+                                FLAGS_ckpt_buffer_ratio),
+          conf.at("core_num")),
       statistics_worker_ctx_(1),
       heartbeat_worker_ctx_(1),
       purge_deleted_worker_ctx_(1),
@@ -393,19 +395,129 @@ LocalCcShards::~LocalCcShards()
     table_ranges_heap_thd_.join();
 }
 
+LocalCcShards::DataSyncMemoryController::DataSyncMemoryController(
+    uint64_t mem_quota, size_t worker_num)
+    : mem_quota_(mem_quota),
+      reservation_size_(std::clamp<uint64_t>(
+          mem_quota /
+              (RESERVATIONS_PER_FLUSH_BUFFER * std::max<size_t>(worker_num, 1)),
+          1,
+          MAX_RESERVATION_SIZE)),
+      holdings_(std::max<size_t>(worker_num, 1))
+{
+}
+
+bool LocalCcShards::DataSyncMemoryController::ChargeLocked(size_t worker_id,
+                                                           uint64_t size)
+{
+    Holding &holding = holdings_[worker_id];
+    if (size > holding.unused_)
+    {
+        const uint64_t missing = size - holding.unused_;
+        const uint64_t reservation = std::max(reservation_size_, missing);
+        if (mem_usage_ + reservation > mem_quota_)
+        {
+            if (missing <= mem_quota_)
+            {
+                return false;
+            }
+            LOG(WARNING) << "A scanned batch of " << size
+                         << " bytes exceeds the memory for unflushed records, "
+                         << mem_quota_ << " bytes";
+        }
+        mem_usage_ += reservation;
+        holding.held_ += reservation;
+        holding.unused_ += reservation;
+    }
+    holding.unused_ -= size;
+    return true;
+}
+
+bool LocalCcShards::DataSyncMemoryController::TryCharge(size_t worker_id,
+                                                        uint64_t size)
+{
+    std::lock_guard<bthread::Mutex> lk(mem_mutex_);
+    if (size > holdings_[worker_id].unused_ && !waiters_.empty())
+    {
+        return false;
+    }
+    return ChargeLocked(worker_id, size);
+}
+
+void LocalCcShards::DataSyncMemoryController::WaitAndCharge(size_t worker_id,
+                                                            uint64_t size)
+{
+    std::unique_lock<bthread::Mutex> lk(mem_mutex_);
+    Waiter waiter{worker_id, size};
+    waiters_.push_back(&waiter);
+    ServeWaitersLocked();
+    while (!waiter.charged_)
+    {
+        mem_cv_.wait(lk);
+    }
+}
+
+void LocalCcShards::DataSyncMemoryController::ServeWaitersLocked()
+{
+    bool charged = false;
+    while (!waiters_.empty())
+    {
+        auto next =
+            std::min_element(waiters_.begin(),
+                             waiters_.end(),
+                             [this](const Waiter *lhs, const Waiter *rhs)
+                             {
+                                 return holdings_[lhs->worker_id_].held_ <
+                                        holdings_[rhs->worker_id_].held_;
+                             });
+        Waiter &waiter = **next;
+        if (!ChargeLocked(waiter.worker_id_, waiter.size_))
+        {
+            break;
+        }
+        waiter.charged_ = true;
+        waiters_.erase(next);
+        charged = true;
+    }
+    if (charged)
+    {
+        mem_cv_.notify_all();
+    }
+}
+
+void LocalCcShards::DataSyncMemoryController::ReturnUnused(size_t worker_id)
+{
+    std::lock_guard<bthread::Mutex> lk(mem_mutex_);
+    Holding &holding = holdings_[worker_id];
+    mem_usage_ -= holding.unused_;
+    holding.held_ -= holding.unused_;
+    holding.unused_ = 0;
+    ServeWaitersLocked();
+}
+
+void LocalCcShards::DataSyncMemoryController::Release(size_t worker_id,
+                                                      uint64_t size)
+{
+    std::lock_guard<bthread::Mutex> lk(mem_mutex_);
+    Holding &holding = holdings_[worker_id];
+    assert(size <= holding.held_ - holding.unused_);
+    mem_usage_ -= size;
+    holding.held_ -= size;
+    ServeWaitersLocked();
+}
+
 void LocalCcShards::StartBackgroudWorkers()
 {
     // cur_flush_buffers_ sized by data_sync_worker_num (one buffer per data
     // sync worker). pending_flush_work_ and resume_queue_ sized by flush worker
     // num.
     const size_t data_sync_worker_num = data_sync_worker_ctx_.worker_num_;
-    const uint64_t buffer_size =
-        data_sync_mem_controller_.FlushMemoryQuota() / data_sync_worker_num;
+    const uint64_t buffer_size = data_sync_mem_controller_.FlushBufferSize();
     cur_flush_buffers_.clear();
     for (size_t i = 0; i < data_sync_worker_num; ++i)
     {
         cur_flush_buffers_.emplace_back(
-            std::make_unique<FlushDataTask>(buffer_size));
+            std::make_unique<FlushDataTask>(buffer_size, i));
     }
     pending_flush_work_.resize(flush_data_worker_ctx_.worker_num_);
     resume_queue_.resize(flush_data_worker_ctx_.worker_num_);
@@ -3295,6 +3407,7 @@ void LocalCcShards::DataSyncWorker(size_t worker_idx)
                 ReportHashPartitionCkptHeapUsage();
             }
             task_worker_lk.lock();
+            HandOverIfIdle(worker_idx, task_worker_lk);
 
             data_sync_done_[worker_idx] = true;
             bool need_notify = false;
@@ -3316,6 +3429,7 @@ void LocalCcShards::DataSyncWorker(size_t worker_idx)
             task_worker_lk.unlock();
             DataSyncForRangePartition(std::move(task), worker_idx);
             task_worker_lk.lock();
+            HandOverIfIdle(worker_idx, task_worker_lk);
         }
     }
 
@@ -3333,6 +3447,7 @@ void LocalCcShards::DataSyncWorker(size_t worker_idx)
             DataSyncForRangePartition(std::move(task), worker_idx);
         }
         task_worker_lk.lock();
+        HandOverIfIdle(worker_idx, task_worker_lk);
     }
 }
 
@@ -4495,19 +4610,7 @@ void LocalCcShards::DataSyncForRangePartition(
 #endif
 #endif
 
-            // This thread will wait in AllocatePendingFlushDataMemQuota if
-            // quota is not available
-            uint64_t old_usage =
-                data_sync_mem_controller_.AllocateFlushDataMemQuota(
-                    flush_data_size);
-
-            DLOG(INFO) << "AllocateFlushDataMemQuota old_usage: " << old_usage
-                       << " new_usage: " << old_usage + flush_data_size
-                       << " quota: "
-                       << data_sync_mem_controller_.FlushMemoryQuota()
-                       << " flight_tasks: " << data_sync_task->flight_task_cnt_
-                       << " of range: " << range_id
-                       << " for table: " << table_name.StringView();
+            ChargeFlushMemory(worker_idx, flush_data_size);
 
             std::unique_ptr<std::vector<FlushRecord>> data_sync_vec =
                 std::make_unique<std::vector<FlushRecord>>();
@@ -4568,8 +4671,7 @@ void LocalCcShards::DataSyncForRangePartition(
                 scan_cc.Reset();
                 // Return the quota to flush data memory usage pool since the
                 // flush data task is not put into flush worker.
-                data_sync_mem_controller_.DeallocateFlushMemQuota(
-                    flush_data_size);
+                data_sync_mem_controller_.Release(worker_idx, flush_data_size);
                 continue;
             }
 
@@ -4620,8 +4722,8 @@ void LocalCcShards::DataSyncForRangePartition(
                     // flush task failed.
                     // Return the quota to flush data memory usage pool since
                     // the flush data task is not put into flush worker.
-                    data_sync_mem_controller_.DeallocateFlushMemQuota(
-                        flush_data_size);
+                    data_sync_mem_controller_.Release(worker_idx,
+                                                      flush_data_size);
                     break;
                 }
 
@@ -5375,15 +5477,7 @@ void LocalCcShards::DataSyncForHashPartition(
             }
 #endif
 
-            uint64_t old_usage =
-                data_sync_mem_controller_.AllocateFlushDataMemQuota(
-                    flush_data_size);
-            DLOG(INFO) << "AllocateFlushDataMemQuota old_usage: " << old_usage
-                       << " new_usage: " << old_usage + flush_data_size
-                       << " quota: "
-                       << data_sync_mem_controller_.FlushMemoryQuota()
-                       << " flight_tasks: " << data_sync_task->flight_task_cnt_
-                       << " record count: " << scan_cc.accumulated_scan_cnt_;
+            ChargeFlushMemory(worker_idx, flush_data_size);
 
             std::unique_lock<std::mutex> heap_lk(hash_partition_ckpt_heap_mux_);
             mi_threadid_t prev_thd =
@@ -5493,8 +5587,8 @@ void LocalCcShards::DataSyncForHashPartition(
                     data_sync_vec->clear();
                     archive_vec->clear();
                     mv_base_vec->clear();
-                    data_sync_mem_controller_.DeallocateFlushMemQuota(
-                        vec_mem_usage);
+                    data_sync_mem_controller_.Release(worker_idx,
+                                                      vec_mem_usage);
                     break;
                 }
 
@@ -5569,8 +5663,7 @@ void LocalCcShards::DataSyncForHashPartition(
                 // There are error during flush, and if we do not put the
                 // current batch data into flush worker, should release the
                 // memory usage.
-                data_sync_mem_controller_.DeallocateFlushMemQuota(
-                    vec_mem_usage);
+                data_sync_mem_controller_.Release(worker_idx, vec_mem_usage);
             }
         }
     }
@@ -6080,92 +6173,85 @@ size_t LocalCcShards::DataSyncWorkerToFlushDataWorker(
     return data_sync_worker_id % flush_data_worker_ctx_.worker_num_;
 }
 
+void LocalCcShards::ChargeFlushMemory(size_t data_sync_worker_id, uint64_t size)
+{
+    FlushDataTask &flush_buffer = *cur_flush_buffers_[data_sync_worker_id];
+    const size_t buffered_size = flush_buffer.GetPendingFlushSize();
+    if (buffered_size == 0 ||
+        buffered_size + size <= flush_buffer.GetFlushBufferSize())
+    {
+        if (data_sync_mem_controller_.TryCharge(data_sync_worker_id, size))
+        {
+            return;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(flush_data_worker_ctx_.mux_);
+        HandOverFlushBufferLocked(data_sync_worker_id);
+    }
+    data_sync_mem_controller_.WaitAndCharge(data_sync_worker_id, size);
+}
+
 void LocalCcShards::AddFlushTaskEntry(std::unique_ptr<FlushTaskEntry> &&entry)
 {
     assert(cur_flush_buffers_.size() ==
            static_cast<size_t>(data_sync_worker_ctx_.worker_num_));
-    assert(pending_flush_work_.size() ==
-           static_cast<size_t>(flush_data_worker_ctx_.worker_num_));
     assert(entry->data_sync_task_ != nullptr);
 
-    const auto &data_sync_task = entry->data_sync_task_;
     const size_t data_sync_worker_id = static_cast<size_t>(
-        data_sync_task->id_ % data_sync_worker_ctx_.worker_num_);
-    const size_t flush_target =
-        DataSyncWorkerToFlushDataWorker(data_sync_worker_id);
+        entry->data_sync_task_->id_ % data_sync_worker_ctx_.worker_num_);
 
-    std::unique_lock<std::mutex> worker_lk(flush_data_worker_ctx_.mux_);
-    auto &cur_flush_buffer = *cur_flush_buffers_[data_sync_worker_id];
+    std::lock_guard<std::mutex> worker_lk(flush_data_worker_ctx_.mux_);
+    FlushDataTask &flush_buffer = *cur_flush_buffers_[data_sync_worker_id];
+    flush_buffer.AddFlushTaskEntry(std::move(entry));
+    if (flush_buffer.IsFull())
+    {
+        HandOverFlushBufferLocked(data_sync_worker_id);
+    }
+}
 
-    cur_flush_buffer.AddFlushTaskEntry(std::move(entry));
+bool LocalCcShards::HandOverFlushBufferLocked(size_t data_sync_worker_id)
+{
+    assert(pending_flush_work_.size() ==
+           static_cast<size_t>(flush_data_worker_ctx_.worker_num_));
 
     std::unique_ptr<FlushDataTask> flush_data_task =
-        cur_flush_buffer.MoveFlushData(false);
-    if (flush_data_task != nullptr)
+        cur_flush_buffers_[data_sync_worker_id]->MoveFlushData();
+    data_sync_mem_controller_.ReturnUnused(data_sync_worker_id);
+    if (flush_data_task == nullptr)
     {
-        auto &pending_flush_work = pending_flush_work_[flush_target];
-
-        // Try to merge with the last task if queue is not empty
-        if (!pending_flush_work.empty())
-        {
-            auto &last_task = pending_flush_work.back();
-            if (last_task->MergeFrom(std::move(flush_data_task)))
-            {
-                // Merge successful, task was merged into last_task
-                flush_data_worker_ctx_.cv_.notify_all();
-                return;
-            }
-        }
-
-        // Could not merge, wait if queue is full
-        /*
-        while (pending_flush_work.size() >= 2)
-        {
-            flush_data_worker_ctx_.cv_.wait(worker_lk);
-        }
-        */
-
-        // Add as new task
-        pending_flush_work.emplace_back(std::move(flush_data_task));
-        flush_data_worker_ctx_.cv_.notify_all();
+        return false;
     }
+
+    pending_flush_work_[DataSyncWorkerToFlushDataWorker(data_sync_worker_id)]
+        .push_back(std::move(flush_data_task));
+    flush_data_worker_ctx_.cv_.notify_all();
+    return true;
+}
+
+void LocalCcShards::HandOverIfIdle(size_t data_sync_worker_id,
+                                   std::unique_lock<std::mutex> &task_worker_lk)
+{
+    if (!data_sync_task_queue_[data_sync_worker_id].empty())
+    {
+        return;
+    }
+
+    task_worker_lk.unlock();
+    {
+        std::lock_guard<std::mutex> lk(flush_data_worker_ctx_.mux_);
+        HandOverFlushBufferLocked(data_sync_worker_id);
+    }
+    task_worker_lk.lock();
 }
 
 void LocalCcShards::FlushCurrentFlushBuffer()
 {
-    assert(cur_flush_buffers_.size() ==
-           static_cast<size_t>(data_sync_worker_ctx_.worker_num_));
-    assert(pending_flush_work_.size() ==
-           static_cast<size_t>(flush_data_worker_ctx_.worker_num_));
-
-    std::unique_lock<std::mutex> worker_lk(flush_data_worker_ctx_.mux_);
-    for (int i = 0; i < data_sync_worker_ctx_.worker_num_; ++i)
+    std::lock_guard<std::mutex> worker_lk(flush_data_worker_ctx_.mux_);
+    for (size_t i = 0; i < cur_flush_buffers_.size(); ++i)
     {
-        auto &cur_flush_buffer = *cur_flush_buffers_[i];
-        size_t flush_target =
-            DataSyncWorkerToFlushDataWorker(static_cast<size_t>(i));
-        auto &pending_flush_work = pending_flush_work_[flush_target];
-
-        std::unique_ptr<FlushDataTask> flush_data_task =
-            cur_flush_buffer.MoveFlushData(true);
-        if (flush_data_task != nullptr)
-        {
-            // Try to merge with the last task if queue is not empty
-            if (!pending_flush_work.empty())
-            {
-                auto &last_task = pending_flush_work.back();
-                if (last_task->MergeFrom(std::move(flush_data_task)))
-                {
-                    // Merge successful, task was merged into last_task
-                    flush_data_worker_ctx_.cv_.notify_all();
-                    continue;
-                }
-            }
-
-            // Add as new task
-            pending_flush_work.emplace_back(std::move(flush_data_task));
-            flush_data_worker_ctx_.cv_.notify_all();
-        }
+        HandOverFlushBufferLocked(i);
     }
 }
 
@@ -6218,7 +6304,7 @@ void LocalCcShards::FlushDataImpl(FlushDataTask *cur_work,
     // Hand this task's flush memory quota back as its partitions land rather
     // than all at once when the task ends. A task holds its whole share for the
     // duration of PutAll, so with several tasks in flight the quota is what
-    // stalls DataSyncScan in AllocateFlushMemQuota.
+    // stalls the scans in ChargeFlushMemory().
     //
     // Quota returned tracks memory actually freed: when a partition
     // completes, the store handler frees the key/payload buffers of the
@@ -6232,7 +6318,7 @@ void LocalCcShards::FlushDataImpl(FlushDataTask *cur_work,
     // charge, so a bookkeeping discrepancy can never release another task's
     // quota; the remainder -- vector footprints, sizes not covered by
     // partition reports, or the whole share when PutAll fails or is skipped
-    // -- is released by the unconditional DeallocateFlushMemQuota below,
+    // -- is released by the unconditional Release() below,
     // whose buffers are freed with the flush task right after. The amounts
     // always sum to exactly what was taken.
     // The state is bundled behind a single captured reference so the lambda
@@ -6241,10 +6327,13 @@ void LocalCcShards::FlushDataImpl(FlushDataTask *cur_work,
     struct FlushQuotaProgress
     {
         DataSyncMemoryController &mem_controller_;
+        const size_t data_sync_worker_id_;
         const uint64_t task_flush_quota_;
         uint64_t released_;
-    } quota_progress{
-        data_sync_mem_controller_, cur_work->pending_flush_size_, 0};
+    } quota_progress{data_sync_mem_controller_,
+                     cur_work->data_sync_worker_id_,
+                     cur_work->pending_flush_size_,
+                     0};
     const std::function<void(uint64_t, uint64_t)> partition_progress_func =
         [&quota_progress](uint64_t freed_bytes, uint64_t total_bytes)
     {
@@ -6253,7 +6342,8 @@ void LocalCcShards::FlushDataImpl(FlushDataTask *cur_work,
             std::min(freed_bytes, quota_progress.task_flush_quota_);
         if (target > quota_progress.released_)
         {
-            quota_progress.mem_controller_.DeallocateFlushMemQuota(
+            quota_progress.mem_controller_.Release(
+                quota_progress.data_sync_worker_id_,
                 target - quota_progress.released_);
             quota_progress.released_ = target;
         }
@@ -6428,15 +6518,9 @@ void LocalCcShards::FlushDataImpl(FlushDataTask *cur_work,
     // notify waiting data sync scan thread
     // Whatever the per-partition reports did not cover -- a failed or skipped
     // PutAll, or integer division remainder.
-    uint64_t old_usage = data_sync_mem_controller_.DeallocateFlushMemQuota(
+    data_sync_mem_controller_.Release(
+        quota_progress.data_sync_worker_id_,
         quota_progress.task_flush_quota_ - quota_progress.released_);
-
-    DLOG(INFO) << "DelocateFlushDataMemQuota old_usage: " << old_usage
-               << " new_usage: "
-               << old_usage - (quota_progress.task_flush_quota_ -
-                               quota_progress.released_)
-               << " released_during_flush: " << quota_progress.released_
-               << " quota: " << data_sync_mem_controller_.FlushMemoryQuota();
 
     PostProcessFlushTaskEntries(
         flush_task_entries, ckpt_err, &yield_fn, &resume_fn, &sync_yield_func);
@@ -6611,21 +6695,9 @@ void LocalCcShards::FlushDataWorker(size_t worker_idx)
                             // data sync might be stuck due to lock conflict
                             // with DDL. Flush buffer to release catalog read
                             // lock held by ongoing data sync tx.
-                            std::unique_ptr<FlushDataTask> flush_data_task =
-                                cur_flush_buffers_[i]->MoveFlushData(true);
-                            if (flush_data_task != nullptr)
+                            if (HandOverFlushBufferLocked(
+                                    static_cast<size_t>(i)))
                             {
-                                if (!pending_flush_work.empty())
-                                {
-                                    auto &last_task = pending_flush_work.back();
-                                    if (last_task->MergeFrom(
-                                            std::move(flush_data_task)))
-                                    {
-                                        return true;
-                                    }
-                                }
-                                pending_flush_work.emplace_back(
-                                    std::move(flush_data_task));
                                 return true;
                             }
                         }
