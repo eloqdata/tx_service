@@ -787,6 +787,28 @@ public:
         assert(false);
     }
 
+    /** @brief Not supported; declared so that an ObjectCcMap compiles. */
+    void KVDeserialize(const char *buf, size_t len)
+    {
+        assert(false);
+    }
+
+    /** @brief Not supported; declared so that an ObjectCcMap compiles. */
+    static bool IsMatch(const char *data,
+                        size_t size,
+                        const std::string_view &pattern)
+    {
+        assert(false);
+        return false;
+    }
+
+    /** @brief Not supported; declared so that an ObjectCcMap compiles. */
+    bool IsMatch(const std::string_view &pattern) const
+    {
+        assert(false);
+        return false;
+    }
+
     const std::tuple<Types...> &Tuple() const
     {
         return fields_;

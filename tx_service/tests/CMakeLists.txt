@@ -78,6 +78,7 @@ set(CATCH_MAIN_TESTS
     RealDataStore-Test
     NonBlockingLock-Test
     AcquireAllError-Test
+    BlockedCommand-Test
     StandbyForward-Test
     StandbyHistory-Test
     ApplyResponseBoundary-Test
