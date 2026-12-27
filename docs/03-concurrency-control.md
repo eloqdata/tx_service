@@ -115,6 +115,13 @@ then release the write lock and wake waiters. Object-command maps use the same
 lock lifecycle but apply and commit engine commands against shard-owned
 objects.
 
+An auto-commit object command that writes no log is executed and committed in
+one `ApplyCc` call, and its shard runs nothing else in between. If the entry has
+no lock object, nobody holds, awaits or watches the key, and the command takes
+no lock (`ObjectCcMap::WriteWithoutLock`). If it has one, for example because of
+a `WATCH`, a parked blocking command or a fetch in progress, the command takes
+the lock and releases it in the same call, which also wakes the waiters.
+
 A snapshot-isolation transaction starts at the later of its node's timestamp
 base and the wall clock, and a newer wall clock advances the base: commits take
 timestamps above their own node's base, so a start taken from another node's

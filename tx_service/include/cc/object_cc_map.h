@@ -559,10 +559,16 @@ public:
                 }
             }
 
-            // For ON_KEY_OBJECT, we add lock regardless of whether the record
-            // is deleted, so just pass RecordStatus::Normal.
             assert(cce != nullptr);
             assert(ccp != nullptr);
+            if (CanWriteWithoutLock(req, *cmd, *cce))
+            {
+                WriteWithoutLock(req, *cmd, cce, ccp, ng_term);
+                return true;
+            }
+
+            // For ON_KEY_OBJECT, we add lock regardless of whether the record
+            // is deleted, so just pass RecordStatus::Normal.
             std::tie(acquired_lock, err_code) =
                 AcquireCceKeyLock(cce,
                                   cce->CommitTs(),
@@ -899,36 +905,10 @@ public:
             forward_entry = cce->ForwardEntry();
             if (!forward_entry)
             {
-                auto forward_entry_ptr = shard_->NewStandbyForwardEntry();
+                auto forward_entry_ptr = NewForwardEntry(req, *cce, ng_term);
                 forward_entry = forward_entry_ptr.get();
-                cce->SetForwardEntry(std::move(forward_entry_ptr));
                 forward_req = &forward_entry->Request();
-                forward_req->set_primary_leader_term(ng_term);
-                forward_req->set_tx_number(req.Txn());
-                const std::string_view table_name = table_name_.StringView();
-                forward_req->set_table_name(table_name.data(),
-                                            table_name.size());
-                forward_req->set_table_type(
-                    remote::ToRemoteType::ConvertTableType(table_name_.Type()));
-                forward_req->set_table_engine(
-                    remote::ToRemoteType::ConvertTableEngine(
-                        table_name_.Engine()));
-                forward_req->set_key_shard_code(req.key_shard_code_);
-                if (cce->PayloadStatus() == RecordStatus::Deleted)
-                {
-                    forward_req->set_has_overwrite(true);
-                }
-
-                if (req.Key() == nullptr)
-                {
-                    assert(req.KeyImage() != nullptr &&
-                           !req.KeyImage()->empty());
-                    forward_req->set_key(*req.KeyImage());
-                }
-                else
-                {
-                    req.Key()->Serialize(*forward_req->mutable_key());
-                }
+                cce->SetForwardEntry(std::move(forward_entry_ptr));
             }
             else
             {
@@ -1257,39 +1237,7 @@ public:
                     shard_->ForwardStandbyMessage(entry_ptr.release());
                 }
 
-                if (last_dirty_commit_ts_ < commit_ts)
-                {
-                    last_dirty_commit_ts_ = commit_ts;
-                }
-                if (commit_ts > ccp->last_dirty_commit_ts_)
-                {
-                    ccp->last_dirty_commit_ts_ = commit_ts;
-                }
-
-                if (ccp->smallest_ttl_ != 0)
-                {
-                    if (status == RecordStatus::Normal)
-                    {
-                        if (cce->payload_.cur_payload_ &&
-                            cce->payload_.cur_payload_->HasTTL() &&
-                            ccp->smallest_ttl_ >
-                                cce->payload_.cur_payload_->GetTTL())
-                        {
-                            ccp->smallest_ttl_ =
-                                cce->payload_.cur_payload_->GetTTL();
-                        }
-                    }
-                    else
-                    {
-                        assert(cce->PayloadStatus() == RecordStatus::Deleted);
-                        ccp->smallest_ttl_ = 0;
-                    }
-                }
-
-                if (shard_->GetCacheEvictPolicy() == CacheEvictPolicy::LO_LRU)
-                {
-                    EnsureLargeObjOccupyPageAlone(ccp, cce);
-                }
+                OnObjectWritten(cce, ccp, s_obj_exist);
             }
             else
             {
@@ -1313,64 +1261,9 @@ public:
                 true,
                 object_modified ? cce->payload_.cur_payload_.get() : nullptr);
             obj_result.lock_acquired_ = LockType::NoLock;
-
-            if (s_obj_exist && cce->PayloadStatus() != RecordStatus::Normal)
-            {
-                TemplateCcMap<KeyT, ValueT, false, false>::normal_obj_sz_--;
-            }
-            else if (!s_obj_exist &&
-                     cce->PayloadStatus() == RecordStatus::Normal)
-            {
-                TemplateCcMap<KeyT, ValueT, false, false>::normal_obj_sz_++;
-            }
         }
 
-        // Updates last_vali_ts after successfully acquiring the write
-        // lock such that it is not smaller than the current time of
-        // the shard. The net effect is that the tx acquiring the write
-        // lock is forced not to commit at a time earlier than the
-        // clock of this cc node, even if the clock of the tx's
-        // coordinator node drifts and falls behind. Checkpointing
-        // relies on this property to avoid picking a checkpoint ts in
-        // this shard that may overlap with the ongoing tx.
-        obj_result.last_vali_ts_ =
-            std::max(shard_->LastReadTs(), shard_->Now());
-
-        if (cce->PayloadStatus() == RecordStatus::Unknown)
-        {
-            // If this command ignores the old kv value, just pass
-            // in as deleted and current ts so that the tx will
-            // commit at a larger commit ts.
-            obj_result.commit_ts_ = 1;
-            obj_result.lock_ts_ = shard_->Now();
-            obj_result.rec_status_ = RecordStatus::Deleted;
-        }
-        else
-        {
-            obj_result.commit_ts_ = cce->CommitTs();
-            obj_result.lock_ts_ = shard_->Now();
-            obj_result.rec_status_ = cce->PayloadStatus();
-        }
-
-        obj_result.ttl_ = ComputeReportedTtl(obj_result.ttl_reset_,
-                                             obj_result.ttl_expired_,
-                                             cmd->IsOverwrite(),
-                                             ttl);
-
-        if (obj_result.ttl_reset_)
-        {
-            // The command resets a live TTL: WAL replay must not depend on a
-            // base object that may be gone, so ship the full-object snapshot
-            // in the result. Single capture point for local and remote
-            // coordinators alike — the coordinator always logs the image from
-            // the result, never from its own (possibly never-executed)
-            // command.
-            TxCommand *recover_cmd = cmd->RecoverTTLObjectCommand();
-            assert(recover_cmd != nullptr);
-            obj_result.recover_cmd_image_.clear();
-            recover_cmd->Serialize(obj_result.recover_cmd_image_);
-        }
-
+        SetWriteResult(obj_result, *cmd, *cce, ttl);
         hd_res->SetFinished();
         return true;
     }
@@ -2858,6 +2751,345 @@ private:
         auto cmd_uptr = table_schema_->CreateTxCommand(cmd_image);
         assert(cmd_uptr != nullptr);
         return cmd_uptr;
+    }
+
+    /**
+     * @brief Tells whether a command may change an entry without its key lock.
+     *
+     * An auto-commit command without a log is executed and committed in one
+     * call on the key's core, and no other request of the core runs in
+     * between. So nobody can see the lock, unless the entry already has a lock
+     * object: it stands for a lock holder, a waiting or blocked request, a
+     * watch, or a record that is being fetched, which must be respected or
+     * woken.
+     * @param req The request.
+     * @param cmd The request's command.
+     * @param cce The key's entry. It must be loaded, unless the command
+     * ignores the old value.
+     * @return true if WriteWithoutLock() may be used.
+     */
+    static bool CanWriteWithoutLock(const ApplyCc &req,
+                                    const TxCommand &cmd,
+                                    CcEntry<KeyT, ValueT, false, false> &cce)
+    {
+        return req.apply_and_commit_ && !cmd.IsReadOnly() &&
+               cce.GetKeyGapLockAndExtraData() == nullptr;
+    }
+
+    /**
+     * @brief Executes and commits a write command without the key's lock.
+     *
+     * Does what Execute(ApplyCc &) does for a command that commits at once.
+     * What that function keeps in the entry's lock object, the new value and
+     * the message to the standby nodes, is held in local variables here. The
+     * request is always finished on return.
+     * @param req The request, for which CanWriteWithoutLock() is true.
+     * @param cmd The request's command.
+     * @param cce The key's entry.
+     * @param ccp The entry's page.
+     * @param ng_term The term of the node group's leader.
+     */
+    void WriteWithoutLock(ApplyCc &req,
+                          TxCommand &cmd,
+                          CcEntry<KeyT, ValueT, false, false> *cce,
+                          CcPage<KeyT, ValueT, false, false> *ccp,
+                          int64_t ng_term)
+    {
+        CcHandlerResult<ObjectCommandResult> *hd_res = req.Result();
+        ObjectCommandResult &obj_result = hd_res->Value();
+        obj_result.lock_acquired_ = LockType::NoLock;
+
+        const bool existed = cce->PayloadStatus() == RecordStatus::Normal;
+        // A command that ignores the old value treats the key as deleted,
+        // whether or not its value has been loaded.
+        bool not_exist = cmd.IgnoreOldValue() ||
+                         cce->PayloadStatus() == RecordStatus::Deleted;
+        assert(existed || not_exist);
+        if (cmd.IgnoreOldValue())
+        {
+            assert(cmd.ProceedOnNonExistentObject() &&
+                   cmd.ProceedOnExistentObject());
+            cce->SetCkptTs(1);
+        }
+
+        uint64_t ttl = UINT64_MAX;
+        std::unique_ptr<ValueT> &payload = cce->payload_.cur_payload_;
+        if (payload != nullptr && payload->HasTTL())
+        {
+            ttl = payload->GetTTL();
+        }
+        obj_result.ttl_expired_ = ttl < shard_->NowInMilliseconds();
+        obj_result.ttl_reset_ = !obj_result.ttl_expired_ && ttl < UINT64_MAX &&
+                                cmd.WillSetTTL() && !cmd.IsOverwrite();
+
+        const bool proceeds = not_exist ? cmd.ProceedOnNonExistentObject()
+                                        : cmd.ProceedOnExistentObject();
+        if (!proceeds && !obj_result.ttl_expired_ && !obj_result.ttl_reset_)
+        {
+            obj_result.rec_status_ =
+                not_exist ? RecordStatus::Deleted : RecordStatus::Normal;
+            obj_result.commit_ts_ = cce->CommitTs();
+            obj_result.lock_ts_ = shard_->Now();
+            obj_result.ttl_ = ttl;
+            hd_res->SetFinished();
+            return;
+        }
+
+        std::unique_ptr<StandbyForwardEntry> forward_entry;
+        if (shard_->HasSubscribedStandby())
+        {
+            forward_entry = NewForwardEntry(req, *cce, ng_term);
+            forward_entry->Request().set_object_version(
+                cce->PayloadStatus() == RecordStatus::Unknown
+                    ? 1
+                    : cce->CommitTs());
+        }
+
+        // Makes the entry's new state visible and sends it to the standbys.
+        auto commit = [&](RecordStatus status)
+        {
+            const uint64_t commit_ts =
+                std::max({cce->CommitTs() + 1, req.TxTs(), shard_->Now()});
+            const bool was_dirty = cce->IsDirty();
+            cce->SetCommitTsPayloadStatus(commit_ts, status);
+            this->OnCommittedUpdate(cce, was_dirty);
+            if (forward_entry != nullptr)
+            {
+                forward_entry->Request().set_commit_ts(commit_ts);
+                forward_entry->Request().set_schema_version(schema_ts_);
+                shard_->ForwardStandbyMessage(forward_entry.release());
+            }
+        };
+
+        if (obj_result.ttl_expired_)
+        {
+            not_exist = true;
+            if (forward_entry != nullptr)
+            {
+                // Clears the expired object on the standbys.
+                auto retire_command = cmd.RetireExpiredTTLObjectCommand();
+                forward_entry->AddOverWriteCommand(retire_command.get());
+            }
+            if (!cmd.ProceedOnNonExistentObject())
+            {
+                // The command needs an object. Only the expired one is removed.
+                if (existed)
+                {
+                    --TemplateCcMap<KeyT, ValueT, false, false>::normal_obj_sz_;
+                }
+                payload = nullptr;
+                commit(RecordStatus::Deleted);
+                obj_result.rec_status_ = RecordStatus::Deleted;
+                obj_result.commit_ts_ = cce->CommitTs();
+                obj_result.lock_ts_ = shard_->Now();
+                obj_result.ttl_ = UINT64_MAX;
+                hd_res->SetFinished();
+                return;
+            }
+        }
+
+        std::unique_ptr<ValueT> new_object;
+        RecordStatus status = RecordStatus::Normal;
+        if (not_exist)
+        {
+            std::tie(new_object, status) = CreateDirtyPayloadFromCommand(&cmd);
+        }
+        const ExecResult exec_rst =
+            cmd.ExecuteOn(not_exist ? *new_object : *payload);
+        assert(exec_rst != ExecResult::Block && exec_rst != ExecResult::Unlock);
+        obj_result.object_deleted_ = exec_rst == ExecResult::Delete;
+        obj_result.object_modified_ =
+            obj_result.object_deleted_ || exec_rst == ExecResult::Write;
+
+        if (obj_result.object_modified_)
+        {
+            if (forward_entry != nullptr)
+            {
+                if (obj_result.ttl_reset_ && !not_exist)
+                {
+                    // A standby may have dropped the object already, because
+                    // its old TTL has passed there.
+                    forward_entry->AddOverWriteCommand(
+                        cmd.RecoverTTLObjectCommand());
+                }
+                if (obj_result.object_deleted_)
+                {
+                    auto retire_command = cmd.RetireExpiredTTLObjectCommand();
+                    forward_entry->AddOverWriteCommand(retire_command.get());
+                }
+                else
+                {
+                    forward_entry->AddTxCommand(req);
+                }
+            }
+
+            if (not_exist)
+            {
+                CommitCommandOnDirtyPayload(new_object, status, cmd);
+                cce->payload_.PassInCurrentPayload(std::move(new_object));
+            }
+            else
+            {
+                CommitCommandOnPayload(payload, status, cmd);
+            }
+            commit(status);
+            OnObjectWritten(cce, ccp, existed);
+        }
+        else
+        {
+            obj_result.ttl_reset_ = false;
+        }
+
+        SetWriteResult(obj_result, cmd, *cce, ttl);
+        hd_res->SetFinished();
+    }
+
+    /**
+     * @brief Creates the message that forwards a write command to the standby
+     * nodes, with everything but the commands, the object's version and the
+     * commit timestamp.
+     * @param req The request that executes the command.
+     * @param cce The key's entry, not yet changed by the command.
+     * @param ng_term The term of the node group's leader.
+     * @return The message.
+     */
+    std::unique_ptr<StandbyForwardEntry> NewForwardEntry(
+        ApplyCc &req,
+        const CcEntry<KeyT, ValueT, false, false> &cce,
+        int64_t ng_term)
+    {
+        auto forward_entry = shard_->NewStandbyForwardEntry();
+        remote::KeyObjectStandbyForwardRequest &forward_req =
+            forward_entry->Request();
+        forward_req.set_primary_leader_term(ng_term);
+        forward_req.set_tx_number(req.Txn());
+        const std::string_view table_name = table_name_.StringView();
+        forward_req.set_table_name(table_name.data(), table_name.size());
+        forward_req.set_table_type(
+            remote::ToRemoteType::ConvertTableType(table_name_.Type()));
+        forward_req.set_table_engine(
+            remote::ToRemoteType::ConvertTableEngine(table_name_.Engine()));
+        forward_req.set_key_shard_code(req.key_shard_code_);
+        if (cce.PayloadStatus() == RecordStatus::Deleted)
+        {
+            forward_req.set_has_overwrite(true);
+        }
+
+        if (req.Key() == nullptr)
+        {
+            assert(req.KeyImage() != nullptr && !req.KeyImage()->empty());
+            forward_req.set_key(*req.KeyImage());
+        }
+        else
+        {
+            req.Key()->Serialize(*forward_req.mutable_key());
+        }
+        return forward_entry;
+    }
+
+    /**
+     * @brief Updates what the map and the page know about an object after a
+     * command has changed and committed it: the newest unsaved change, the
+     * number of objects, the earliest expiry, and the page of a large object.
+     * @param cce The entry, with its new value, status and commit timestamp.
+     * @param ccp The entry's page.
+     * @param existed Whether the object existed before the command.
+     */
+    void OnObjectWritten(CcEntry<KeyT, ValueT, false, false> *cce,
+                         CcPage<KeyT, ValueT, false, false> *ccp,
+                         bool existed)
+    {
+        const uint64_t commit_ts = cce->CommitTs();
+        last_dirty_commit_ts_ = std::max(last_dirty_commit_ts_, commit_ts);
+        ccp->last_dirty_commit_ts_ =
+            std::max(ccp->last_dirty_commit_ts_, commit_ts);
+
+        const bool exists = cce->PayloadStatus() == RecordStatus::Normal;
+        if (existed != exists)
+        {
+            TemplateCcMap<KeyT, ValueT, false, false>::normal_obj_sz_ +=
+                exists ? 1 : -1;
+        }
+
+        if (ccp->smallest_ttl_ != 0)
+        {
+            if (!exists)
+            {
+                assert(cce->PayloadStatus() == RecordStatus::Deleted);
+                ccp->smallest_ttl_ = 0;
+            }
+            else if (cce->payload_.cur_payload_ &&
+                     cce->payload_.cur_payload_->HasTTL())
+            {
+                ccp->smallest_ttl_ = std::min(
+                    ccp->smallest_ttl_, cce->payload_.cur_payload_->GetTTL());
+            }
+        }
+
+        if (shard_->GetCacheEvictPolicy() == CacheEvictPolicy::LO_LRU)
+        {
+            EnsureLargeObjOccupyPageAlone(ccp, cce);
+        }
+    }
+
+    /**
+     * @brief Fills in the result of an executed write command.
+     * @param[in,out] obj_result The result. The flags on the object and its
+     * TTL are already set.
+     * @param cmd The command.
+     * @param cce The key's entry.
+     * @param ttl The object's expiry before the command, or UINT64_MAX.
+     */
+    void SetWriteResult(ObjectCommandResult &obj_result,
+                        TxCommand &cmd,
+                        const CcEntry<KeyT, ValueT, false, false> &cce,
+                        uint64_t ttl)
+    {
+        // Updates last_vali_ts after successfully acquiring the write
+        // lock such that it is not smaller than the current time of
+        // the shard. The net effect is that the tx acquiring the write
+        // lock is forced not to commit at a time earlier than the
+        // clock of this cc node, even if the clock of the tx's
+        // coordinator node drifts and falls behind. Checkpointing
+        // relies on this property to avoid picking a checkpoint ts in
+        // this shard that may overlap with the ongoing tx.
+        obj_result.last_vali_ts_ =
+            std::max(shard_->LastReadTs(), shard_->Now());
+
+        if (cce.PayloadStatus() == RecordStatus::Unknown)
+        {
+            // If this command ignores the old kv value, just pass
+            // in as deleted and current ts so that the tx will
+            // commit at a larger commit ts.
+            obj_result.commit_ts_ = 1;
+            obj_result.lock_ts_ = shard_->Now();
+            obj_result.rec_status_ = RecordStatus::Deleted;
+        }
+        else
+        {
+            obj_result.commit_ts_ = cce.CommitTs();
+            obj_result.lock_ts_ = shard_->Now();
+            obj_result.rec_status_ = cce.PayloadStatus();
+        }
+
+        obj_result.ttl_ = ComputeReportedTtl(obj_result.ttl_reset_,
+                                             obj_result.ttl_expired_,
+                                             cmd.IsOverwrite(),
+                                             ttl);
+
+        if (obj_result.ttl_reset_)
+        {
+            // The command resets a live TTL: WAL replay must not depend on a
+            // base object that may be gone, so ship the full-object snapshot
+            // in the result. Single capture point for local and remote
+            // coordinators alike — the coordinator always logs the image from
+            // the result, never from its own (possibly never-executed)
+            // command.
+            TxCommand *recover_cmd = cmd.RecoverTTLObjectCommand();
+            assert(recover_cmd != nullptr);
+            obj_result.recover_cmd_image_.clear();
+            recover_cmd->Serialize(obj_result.recover_cmd_image_);
+        }
     }
 
     std::pair<std::unique_ptr<ValueT>, RecordStatus>

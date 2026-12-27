@@ -1,0 +1,644 @@
+/**
+ *    Copyright (C) 2025 EloqData Inc.
+ *
+ *    This program is free software: you can redistribute it and/or  modify
+ *    it under either of the following two licenses:
+ *    1. GNU Affero General Public License, version 3, as published by the Free
+ *    Software Foundation.
+ *    2. GNU General Public License as published by the Free Software
+ *    Foundation; version 2 of the License.
+ *
+ *    This program is distributed in the hope that it will be useful,
+ *    but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *    GNU Affero General Public License or GNU General Public License for more
+ *    details.
+ *
+ *    You should have received a copy of the GNU Affero General Public License
+ *    and GNU General Public License V2 along with this program.  If not, see
+ *    <http://www.gnu.org/licenses/>.
+ *
+ */
+
+/**
+ * @file Write commands that commit at once, with and without the key's lock.
+ *
+ * ObjectCcMap skips the lock if nobody else uses the entry. That must be a
+ * shortcut only: the tests run the same random commands on two maps, one of
+ * which has a watched key, so that its writes take the lock. The results, the
+ * entries, the bookkeeping of the maps and the messages to a standby must be
+ * the same after every command.
+ */
+#include <algorithm>
+#include <array>
+#include <catch2/catch_all.hpp>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <random>
+#include <sstream>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#define protected public
+#define private public
+#include "cc/cc_entry.h"
+#include "cc/cc_request.h"
+#include "cc/cc_shard.h"
+#include "cc/local_cc_shards.h"
+#include "cc/object_cc_map.h"
+#include "include/mock/mock_catalog_factory.h"
+#include "sharder.h"
+#include "standby.h"
+#include "tx_command.h"
+#include "tx_key.h"
+#include "tx_object.h"
+#include "tx_service_common.h"
+#undef private
+#undef protected
+
+namespace txservice
+{
+namespace
+{
+constexpr NodeGroupId kNodeGroup = 0;
+constexpr int64_t kTerm = 5;         ///< The leader term of the node group.
+constexpr TxNumber kWatcher = 4711;  ///< The transaction that watches keys.
+
+/** The test's object type: one integer, with an optional TTL. */
+struct Register : public TxObject
+{
+    Register() = default;
+
+    Register(int64_t value, uint64_t ttl) : value_(value), ttl_(ttl)
+    {
+    }
+
+    bool HasTTL() const override
+    {
+        return ttl_ != UINT64_MAX;
+    }
+
+    uint64_t GetTTL() const override
+    {
+        return ttl_;
+    }
+
+    void Serialize(std::vector<char> &buf, size_t &offset) const override
+    {
+        std::string image;
+        Serialize(image);
+        buf.insert(buf.end(), image.begin(), image.end());
+        offset += image.size();
+    }
+
+    void Serialize(std::string &str) const override
+    {
+        str.append(reinterpret_cast<const char *>(&value_), sizeof(value_));
+        str.append(reinterpret_cast<const char *>(&ttl_), sizeof(ttl_));
+    }
+
+    void Deserialize(const char *buf, size_t &offset) override
+    {
+        std::copy_n(
+            buf + offset, sizeof(value_), reinterpret_cast<char *>(&value_));
+        offset += sizeof(value_);
+        std::copy_n(
+            buf + offset, sizeof(ttl_), reinterpret_cast<char *>(&ttl_));
+        offset += sizeof(ttl_);
+    }
+
+    TxRecord::Uptr DeserializeObject(const char *buf,
+                                     size_t &offset) const override
+    {
+        auto obj = std::make_unique<Register>();
+        obj->Deserialize(buf, offset);
+        return obj;
+    }
+
+    TxRecord::Uptr Clone() const override
+    {
+        return std::make_unique<Register>(value_, ttl_);
+    }
+
+    void Copy(const TxRecord &rhs) override
+    {
+        value_ = static_cast<const Register &>(rhs).value_;
+        ttl_ = static_cast<const Register &>(rhs).ttl_;
+    }
+
+    std::string ToString() const override
+    {
+        return std::to_string(value_);
+    }
+
+    /** @return Whether a scan for objects of type @p type returns this one. */
+    bool IsMatchType(int32_t type) const
+    {
+        return type < 0 || type == GetObjectType();
+    }
+
+    /** @return The object's type; there is only one. */
+    int32_t GetObjectType() const
+    {
+        return 0;
+    }
+
+    int64_t value_{0};          ///< The register's value.
+    uint64_t ttl_{UINT64_MAX};  ///< When it expires; UINT64_MAX for never.
+};
+
+/** The kinds of write commands, named after a Redis command of that kind. */
+enum class Op : char
+{
+    Set,     ///< Replaces the object without looking at the old one.
+    SetEx,   ///< Set with a TTL.
+    Incr,    ///< Changes the object, or creates it.
+    RPushX,  ///< Changes the object if it exists.
+    SetNx,   ///< Creates the object if it does not exist.
+    Expire,  ///< Sets the TTL of an existing object.
+    Del,     ///< Deletes an existing object.
+    LPop,    ///< Leaves an existing object empty, which deletes it.
+    Refuse,  ///< Runs, but changes nothing, such as HINCRBY on a bad value.
+};
+constexpr int kOps = 9;  ///< The number of operations.
+
+/** A command on a Register. */
+struct RegisterCommand : public TxCommand
+{
+    RegisterCommand(Op op, int64_t operand, uint64_t ttl)
+        : op_(op), operand_(operand), ttl_(ttl)
+    {
+    }
+
+    /** @return Whether the command is one of @p ops. */
+    bool Is(std::initializer_list<Op> ops) const
+    {
+        return std::find(ops.begin(), ops.end(), op_) != ops.end();
+    }
+
+    void Serialize(std::string &str) const override
+    {
+        str.push_back(static_cast<char>(op_));
+        str.append(reinterpret_cast<const char *>(&operand_), sizeof(operand_));
+        str.append(reinterpret_cast<const char *>(&ttl_), sizeof(ttl_));
+    }
+
+    void Deserialize(std::string_view image) override
+    {
+        op_ = static_cast<Op>(image[0]);
+        std::copy_n(image.data() + 1,
+                    sizeof(operand_),
+                    reinterpret_cast<char *>(&operand_));
+        std::copy_n(image.data() + 1 + sizeof(operand_),
+                    sizeof(ttl_),
+                    reinterpret_cast<char *>(&ttl_));
+    }
+
+    std::unique_ptr<TxCommand> Clone() override
+    {
+        return std::make_unique<RegisterCommand>(op_, operand_, ttl_);
+    }
+
+    bool IsReadOnly() const override
+    {
+        return false;
+    }
+
+    bool IsOverwrite() const override
+    {
+        return Is({Op::Set, Op::SetEx, Op::Del});
+    }
+
+    bool IgnoreOldValue() const override
+    {
+        return Is({Op::Set, Op::SetEx});
+    }
+
+    bool IsDelete() const override
+    {
+        return op_ == Op::Del;
+    }
+
+    bool WillSetTTL() const override
+    {
+        return Is({Op::SetEx, Op::Expire});
+    }
+
+    bool ProceedOnNonExistentObject() const override
+    {
+        return Is({Op::Set, Op::SetEx, Op::Incr, Op::SetNx, Op::Refuse});
+    }
+
+    bool ProceedOnExistentObject() const override
+    {
+        return op_ != Op::SetNx;
+    }
+
+    std::unique_ptr<TxRecord> CreateObject(const std::string *) const override
+    {
+        return std::make_unique<Register>();
+    }
+
+    ExecResult ExecuteOn(const TxObject &object) override
+    {
+        const auto &reg = static_cast<const Register &>(object);
+        seen_ = std::to_string(reg.value_);
+        recover_ = std::make_unique<RegisterCommand>(
+            Op::SetEx, reg.value_, WillSetTTL() ? ttl_ : reg.ttl_);
+        return Is({Op::Del, Op::LPop}) ? ExecResult::Delete
+               : op_ == Op::Refuse     ? ExecResult::Fail
+                                       : ExecResult::Write;
+    }
+
+    TxObject *CommitOn(TxObject *obj) override
+    {
+        auto *reg = static_cast<Register *>(obj);
+        if (Is({Op::Del, Op::LPop}))
+        {
+            return nullptr;
+        }
+        if (op_ != Op::Expire)
+        {
+            reg->value_ =
+                Is({Op::Incr, Op::RPushX}) ? reg->value_ + operand_ : operand_;
+        }
+        if (IsOverwrite() || WillSetTTL())
+        {
+            reg->ttl_ = WillSetTTL() ? ttl_ : UINT64_MAX;
+        }
+        return reg;
+    }
+
+    std::unique_ptr<TxCommand> RetireExpiredTTLObjectCommand() const override
+    {
+        return std::make_unique<RegisterCommand>(Op::Del, 0, UINT64_MAX);
+    }
+
+    TxCommand *RecoverTTLObjectCommand() override
+    {
+        return recover_.get();
+    }
+
+    std::unique_ptr<TxCommandResult> CreateCommandResult() const override
+    {
+        return nullptr;
+    }
+
+    TxCommandResult *GetResult() override
+    {
+        return nullptr;
+    }
+
+    bool IsVolatile() override
+    {
+        return false;
+    }
+
+    void SetVolatile() override
+    {
+    }
+
+    Op op_;                 ///< What to do.
+    int64_t operand_;       ///< The value to set or add.
+    uint64_t ttl_;          ///< The TTL of the commands that set one.
+    std::string seen_{"-"}; /**< The value the command was executed on, or "-"
+                               if it was not executed. */
+    std::unique_ptr<RegisterCommand> recover_;  ///< The object's snapshot.
+};
+
+/** The mock table schema, able to parse RegisterCommand images. */
+struct RegisterSchema : public MockTableSchema
+{
+    using MockTableSchema::MockTableSchema;
+
+    std::unique_ptr<TxCommand> CreateTxCommand(
+        std::string_view image) const override
+    {
+        auto cmd = std::make_unique<RegisterCommand>(Op::Set, 0, UINT64_MAX);
+        cmd->Deserialize(image);
+        return cmd;
+    }
+};
+
+using TestKey = CompositeKey<int>;
+using RegisterMap = ObjectCcMap<TestKey, Register>;
+using RegisterEntry = CcEntry<TestKey, Register, false, false>;
+using RegisterPage = CcPage<TestKey, Register, false, false>;
+
+/** One command, as it is sent to a key. */
+struct Step
+{
+    int key_;          ///< The key.
+    Op op_;            ///< The command.
+    int64_t operand_;  ///< The command's operand.
+    uint64_t ttl_;     ///< The command's TTL.
+    uint64_t tx_ts_;   ///< The transaction's timestamp.
+    bool remote_;      ///< Whether it comes from another node, serialized.
+};
+
+/** A leader's shard with a standby and two maps, one with watched keys. */
+class LeaderShard
+{
+public:
+    LeaderShard()
+        : table_(std::string("registers"),
+                 TableType::Primary,
+                 TableEngine::EloqKv),
+          schema_(table_, "", 1)
+    {
+        txservice_skip_kv = true;
+        Sharder &sharder = Sharder::Instance();
+        sharder.leader_term_cache_[kNodeGroup] = kTerm;
+        sharder.standby_node_term_cache_ = -1;
+        sharder.cc_nodes_init_ = true;
+        shards_ = std::make_unique<LocalCcShards>(0,
+                                                  kNodeGroup,
+                                                  config_,
+                                                  factories_.data(),
+                                                  nullptr,
+                                                  &nodes_,
+                                                  1,
+                                                  nullptr,
+                                                  nullptr,
+                                                  true);
+        sharder.local_shards_ = shards_.get();
+        shards_->BindThreadToFastMetaDataShard(0);
+        Shard().Init();
+        free_ = std::make_unique<RegisterMap>(
+            &Shard(), kNodeGroup, table_, 1, &schema_);
+        watched_ = std::make_unique<RegisterMap>(
+            &Shard(), kNodeGroup, table_, 1, &schema_);
+    }
+
+    ~LeaderShard()
+    {
+        free_ = nullptr;
+        watched_ = nullptr;
+        Sharder &sharder = Sharder::Instance();
+        sharder.cc_nodes_init_ = false;
+        sharder.local_shards_ = nullptr;
+        sharder.leader_term_cache_[kNodeGroup] = -1;
+        txservice_skip_kv = false;
+    }
+
+    CcShard &Shard()
+    {
+        return *shards_->GetCcShard(0);
+    }
+
+    /** @return The key's entry and page, created if missing. */
+    static std::pair<RegisterEntry *, RegisterPage *> Entry(RegisterMap &map,
+                                                            int key)
+    {
+        auto it = map.FindEmplace(TestKey(int(key)), false, false);
+        REQUIRE(it->second != nullptr);
+        return {it->second, it.GetPage()};
+    }
+
+    /** Has another transaction watch the key, as WATCH does. */
+    void Watch(int key)
+    {
+        auto [cce, ccp] = Entry(*watched_, key);
+        if (cce->GetKeyLock() == nullptr)
+        {
+            watched_->AcquireReadIntent(cce, ccp, kWatcher, kTerm);
+        }
+    }
+
+    /** Marks the key's value as saved in the store. */
+    static void Save(RegisterMap &map, int key)
+    {
+        RegisterEntry *cce = Entry(map, key).first;
+        if (cce->PayloadStatus() != RecordStatus::Unknown)
+        {
+            const bool was_dirty = cce->IsDirty();
+            cce->SetCkptTs(cce->CommitTs());
+            map.OnEntryFlushed(was_dirty, cce->IsPersistent());
+        }
+    }
+
+    /**
+     * @brief Runs a command that commits at once.
+     * @return All that the command's client, later commands, a checkpoint and
+     * a standby can see of it.
+     */
+    std::string Run(RegisterMap &map, const Step &step)
+    {
+        const TestKey key(int(step.key_));
+        const TxKey tx_key(&key);
+        RegisterCommand cmd(step.op_, step.operand_, step.ttl_);
+        std::string key_image;
+        std::string cmd_image;
+        key.Serialize(key_image);
+        cmd.Serialize(cmd_image);
+
+        CcHandlerResult<ObjectCommandResult> hd_res(nullptr);
+        hd_res.Value().Reset();
+        ApplyCc req(!step.remote_);
+        const TxNumber txn = ++last_txn_;
+        if (step.remote_)
+        {
+            req.Reset(&table_,
+                      0,
+                      &key_image,
+                      0,
+                      &cmd_image,
+                      txn,
+                      kTerm,
+                      step.tx_ts_,
+                      &hd_res,
+                      CcProtocol::OccRead,
+                      IsolationLevel::ReadCommitted,
+                      /*commit=*/true,
+                      /*abort_if_oom=*/false);
+        }
+        else
+        {
+            req.Reset(&table_,
+                      0,
+                      &tx_key,
+                      0,
+                      &cmd,
+                      nullptr,
+                      txn,
+                      kTerm,
+                      step.tx_ts_,
+                      &hd_res,
+                      CcProtocol::OccRead,
+                      IsolationLevel::ReadCommitted,
+                      /*commit=*/true,
+                      /*abort_if_oom=*/false);
+        }
+        REQUIRE(map.Execute(req));
+        REQUIRE(hd_res.IsFinished());
+        REQUIRE_FALSE(hd_res.IsError());
+
+        const ObjectCommandResult &result = hd_res.Value();
+        auto [cce, ccp] = Entry(map, step.key_);
+        // No lock is left behind, by either way.
+        REQUIRE(result.lock_acquired_ == LockType::NoLock);
+        const NonBlockingLock *lock = cce->GetKeyLock();
+        REQUIRE((lock == nullptr ||
+                 lock->write_lk_type_ ==
+                     NonBlockingLock::WriteLockType::NoWritelock));
+        REQUIRE_FALSE(Shard().lock_holding_txs_[kNodeGroup].contains(txn));
+
+        std::ostringstream os;
+        os << "result: status " << int(result.rec_status_) << ", version "
+           << result.commit_ts_ << ", ttl " << result.ttl_ << ", expired "
+           << result.ttl_expired_ << ", ttl reset " << result.ttl_reset_
+           << ", modified " << result.object_modified_ << ", deleted "
+           << result.object_deleted_ << ", snapshot "
+           << Hex(result.recover_cmd_image_) << ", executed on "
+           << static_cast<RegisterCommand *>(req.GetCommand())->seen_;
+        os << "\nentry: status " << int(cce->PayloadStatus()) << ", version "
+           << cce->CommitTs() << ", dirty " << cce->IsDirty() << ", saved "
+           << cce->IsPersistent();
+        if (cce->PayloadStatus() == RecordStatus::Normal)
+        {
+            os << ", value " << cce->payload_.cur_payload_->value_ << ", ttl "
+               << cce->payload_.cur_payload_->ttl_;
+        }
+        else
+        {
+            os << ", object left " << (cce->payload_.cur_payload_ != nullptr);
+        }
+        os << "\nmap: objects " << map.NormalObjectSize() << ", unsaved up to "
+           << map.last_dirty_commit_ts_ << ", page unsaved up to "
+           << ccp->last_dirty_commit_ts_ << ", earliest TTL "
+           << ccp->smallest_ttl_;
+        for (const std::string &message : TakeStandbyMessages())
+        {
+            os << "\nstandby: " << message;
+        }
+        return os.str();
+    }
+
+    std::unique_ptr<RegisterMap> free_;     ///< Nobody else uses its keys.
+    std::unique_ptr<RegisterMap> watched_;  ///< Watch() its keys before use.
+
+private:
+    static std::string Hex(std::string_view bytes)
+    {
+        std::ostringstream os;
+        for (const unsigned char c : bytes)
+        {
+            os << std::hex << int(c) << ".";
+        }
+        return os.str();
+    }
+
+    /** @return The messages collected for the standby, which are dropped. */
+    std::vector<std::string> TakeStandbyMessages()
+    {
+        std::vector<std::string> messages;
+        if (Shard().pending_standby_batch_.Empty())
+        {
+            return messages;
+        }
+        butil::IOBuf batch;
+        batch.append(Shard().pending_standby_batch_.Data());
+        StandbyForwardBatch::Header header;
+        REQUIRE(StandbyForwardBatch::ReadHeader(batch, &header));
+        StandbyForwardBatch::ForEachWrite(
+            batch.to_string(),
+            [&messages](std::string_view write)
+            {
+                remote::CcMessage msg;
+                REQUIRE(msg.ParseFromArray(write.data(),
+                                           static_cast<int>(write.size())));
+                auto *req = msg.mutable_key_obj_standby_forward_req();
+                // These two are never the same for two commands.
+                req->clear_forward_seq_id();
+                req->clear_tx_number();
+                messages.push_back(msg.ShortDebugString());
+            });
+        Shard().pending_standby_batch_.Clear();
+        return messages;
+    }
+
+    MockCatalogFactory factory_;
+    std::array<CatalogFactory *, 5> factories_{
+        &factory_, &factory_, &factory_, &factory_, &factory_};
+    std::unordered_map<uint32_t, std::vector<NodeConfig>> nodes_{
+        {0, {NodeConfig(0, "127.0.0.1", 8600)}}};
+    std::map<std::string, uint32_t> config_{
+        {"node_memory_limit_mb", 128},
+        {"range_slice_memory_limit_percent", 20},
+        {"realtime_sampling", 0},
+        {"range_split_worker_num", 1},
+        {"core_num", 1},
+        {"enable_key_cache", 0},
+        {"enable_shard_heap_defragment", 0}};
+    std::unique_ptr<LocalCcShards> shards_;
+    TableName table_;
+    RegisterSchema schema_;
+    TxNumber last_txn_{100000};
+};
+}  // namespace
+
+TEST_CASE("A write without the key's lock does the same as one with it",
+          "[object-write]")
+{
+    const bool with_standby = GENERATE(false, true);
+    LeaderShard node;
+    if (with_standby)
+    {
+        node.Shard().AddSubscribedStandby(
+            1, node.Shard().NextStandbyMessageSequence(), 1);
+    }
+
+    std::mt19937_64 rng(20261226);
+    const auto pick = [&rng](int n) { return static_cast<int>(rng() % n); };
+    // Transaction times ahead of the clock make the commit timestamps the same
+    // in both maps.
+    uint64_t tx_ts = LocalCcShards::ClockTs() + 3'600'000'000ULL;
+    std::map<Op, int> modified;
+    int expired = 0;
+    for (int i = 0; i < 20000; ++i)
+    {
+        const uint64_t now_ms = LocalCcShards::ClockTsInMillseconds();
+        const uint64_t ttl =
+            pick(3) == 0 ? now_ms - 1000 : now_ms + 3'600'000 + pick(1000);
+        tx_ts += 10;
+        const Step step{pick(40),
+                        static_cast<Op>(pick(kOps)),
+                        pick(1000),
+                        ttl,
+                        tx_ts,
+                        pick(4) == 0};
+        node.Watch(step.key_);
+        RegisterEntry *free_entry =
+            LeaderShard::Entry(*node.free_, step.key_).first;
+        REQUIRE(free_entry->GetKeyGapLockAndExtraData() == nullptr);
+
+        const std::string without = node.Run(*node.free_, step);
+        const std::string with = node.Run(*node.watched_, step);
+        INFO("step " << i << ", key " << step.key_ << ", command "
+                     << int(step.op_) << ", remote " << step.remote_);
+        REQUIRE(without == with);
+        REQUIRE(free_entry->GetKeyGapLockAndExtraData() == nullptr);
+
+        if (without.find(", modified 1") != std::string::npos)
+        {
+            ++modified.try_emplace(step.op_, 0).first->second;
+        }
+        expired += without.find(", expired 1") != std::string::npos;
+        REQUIRE(
+            (without.find("standby: ") == std::string::npos || with_standby));
+        if (pick(5) == 0)
+        {
+            const int key = pick(40);
+            LeaderShard::Save(*node.free_, key);
+            LeaderShard::Save(*node.watched_, key);
+        }
+    }
+    // Every command but the one that changes nothing has changed something.
+    REQUIRE(modified.size() == kOps - 1);
+    REQUIRE(expired > 100);
+}
+}  // namespace txservice

@@ -75,6 +75,7 @@ set(CATCH_MAIN_TESTS
     CheckpointFlush-Test
     FetchRecordCc-Test
     RecoveryReplay-Test
+    ObjectWrite-Test
     ExpiryClock-Test
     RangeSplitCheckpoint-Test
     RangeSplitWrite-Test

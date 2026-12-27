@@ -7343,9 +7343,11 @@ public:
     // the cc entry.
     LruEntry *cce_ptr_{};
 
-    // Execute the command and directly commit it on the object, skipping
-    // acquiring lock and writing log. If false, just execute the command to
-    // get the result.
+    /**
+     * Whether the command is also committed on the object, in the same call and
+     * without a log. The key's lock is then only taken if somebody else uses
+     * the entry. If false, the command is just executed to get its result.
+     */
     bool apply_and_commit_{};
 
     enum struct ApplyBlockType
