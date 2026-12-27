@@ -16,6 +16,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <map>
@@ -35,6 +36,7 @@
 #define private public
 #include "cc/local_cc_shards.h"
 #undef private
+#include "batch_write_line.h"
 #include "cc/template_cc_map.h"
 #include "checkpointer.h"
 #include "data_store_service_client_closure.h"
@@ -50,6 +52,11 @@
 #include "include/mock/mock_catalog_factory.h"
 
 DECLARE_uint64(shard_clean_release_kb);
+
+namespace EloqDS
+{
+DECLARE_uint32(ckpt_batch_writes_per_core);
+}
 
 using namespace std::chrono_literals;
 using namespace txservice;
@@ -1562,7 +1569,7 @@ TEST_CASE("SyncPutAllData releases progress per completion and wakes once",
     Watchdog watchdog(20s);
     EloqDS::SyncPutAllData sync;
     sync.Reset();
-    sync.total_partitions_ = 3;
+    sync.total_batches_ = 4;
     sync.total_bytes_ = 60;
 
     std::mutex scheduler_mutex;
@@ -1591,7 +1598,7 @@ TEST_CASE("SyncPutAllData releases progress per completion and wakes once",
     sync.SetCoroCallbacks(&yield, &resume);
     sync.SetProgressCallback(&report);
 
-    // The quota release runs inside OnPartitionCompleted on the completing
+    // The quota release runs inside OnBatchesCompleted on the completing
     // thread; the waiter is only woken by the final completion. Progress must
     // therefore accumulate without any intermediate waiter wake-ups.
     std::thread completions(
@@ -1601,9 +1608,9 @@ TEST_CASE("SyncPutAllData releases progress per completion and wakes once",
                 std::unique_lock lk(scheduler_mutex);
                 scheduler_cv.wait(lk, [&] { return yield_count >= 1; });
             }
-            sync.OnPartitionCompleted(10);
-            sync.OnPartitionCompleted(20);
-            sync.OnPartitionCompleted(30);
+            sync.OnBatchesCompleted(1, 10);
+            sync.OnBatchesCompleted(2, 20);
+            sync.OnBatchesCompleted(1, 30);
         });
 
     sync.Wait(&yield, &resume);
@@ -1646,23 +1653,34 @@ TEST_CASE("one partition combines checkpoint entries from one term",
 
     EloqDS::PartitionFlushState partition;
     partition.Reset(/*pid=*/7, /*is_range_partitioned=*/false);
-    partition.charged_mem_bytes_ = 99;
+    partition.BeginBatchRecords();
+    partition.batch_records_[0].charged_mem_bytes_ = 99;
     partition.AddCkptTsEntry(&first_task, 0, nullptr, 100, 1);
     partition.AddCkptTsEntry(&first_task, 0, nullptr, 101, 2);
     partition.AddCkptTsEntry(&second_task, 0, nullptr, 102, 3);
+    // A second batch has entries, and a request, of its own.
+    partition.BeginBatchRecords();
+    partition.batch_records_[1].charged_mem_bytes_ = 1;
+    partition.AddCkptTsEntry(&second_task, 0, nullptr, 103, 4);
+    REQUIRE(partition.ChargedBytes() == 100);
 
     EloqDS::SyncPutAllData sync;
     sync.Reset();
-    sync.total_partitions_ = 1;
-    sync.total_bytes_ = 99;
-    partition.ArmCkptTsUpdate(&sync);
+    sync.total_batches_ = 2;
+    sync.total_bytes_ = 100;
+    partition.ArmCkptTsUpdates(&sync);
 
     REQUIRE(partition.ckpt_ts_task_ == &first_task);
-    REQUIRE(partition.ckpt_ts_entries_.at(0).size() == 3);
-    REQUIRE(partition.ckpt_ts_update_.has_value());
-    partition.ckpt_ts_update_->SetFinished();
-    REQUIRE(sync.completed_partitions_ == 1);
+    REQUIRE(partition.batch_records_[0].ckpt_ts_entries_.at(0).size() == 3);
+    REQUIRE(partition.batch_records_[1].ckpt_ts_entries_.at(0).size() == 1);
+    REQUIRE(partition.batch_records_[0].ckpt_ts_update_.has_value());
+    REQUIRE(partition.batch_records_[1].ckpt_ts_update_.has_value());
+    partition.batch_records_[0].ckpt_ts_update_->SetFinished();
+    REQUIRE(sync.completed_batches_ == 1);
     REQUIRE(sync.completed_bytes_ == 99);
+    partition.batch_records_[1].ckpt_ts_update_->SetFinished();
+    REQUIRE(sync.completed_batches_ == 2);
+    REQUIRE(sync.completed_bytes_ == 100);
 }
 
 TEST_CASE("deferred checkpoint publication aggregates only newest-term entries",
@@ -2492,6 +2510,252 @@ TEST_CASE("a data sync worker hands over its flush buffer in time",
     }
 }
 
+/** Sets ckpt_batch_writes_per_core and puts it back when the test ends. */
+struct BatchWriteLimit
+{
+    explicit BatchWriteLimit(uint32_t limit)
+    {
+        EloqDS::FLAGS_ckpt_batch_writes_per_core = limit;
+    }
+    ~BatchWriteLimit()
+    {
+        EloqDS::FLAGS_ckpt_batch_writes_per_core = previous_;
+    }
+
+    const uint32_t previous_ =
+        EloqDS::FLAGS_ckpt_batch_writes_per_core;  ///< Saved value.
+};
+
+TEST_CASE("the partitions of a core write in turn, flush by flush",
+          "[checkpoint-flush][write-line]")
+{
+    std::deque<EloqDS::PartitionCallbackData *> sent;
+    EloqDS::BatchWriteLine line([&](EloqDS::PartitionCallbackData *partition)
+                                { sent.push_back(partition); });
+    EloqDS::SyncPutAllData flush1;
+    EloqDS::SyncPutAllData flush2;
+    EloqDS::PartitionCallbackData a;
+    EloqDS::PartitionCallbackData b;
+    EloqDS::PartitionCallbackData c;
+    EloqDS::PartitionFlushState states[3];
+    for (int32_t i = 0; i < 3; ++i)
+    {
+        states[i].Reset(/*pid=*/i, /*is_range_partitioned=*/false);
+    }
+    a.Reset(&states[0], &flush1, "table");
+    b.Reset(&states[1], &flush1, "table");
+    c.Reset(&states[2], &flush2, "table");
+    using Sent = std::deque<EloqDS::PartitionCallbackData *>;
+
+    SECTION("one batch at a time")
+    {
+        BatchWriteLimit limit(1);
+        line.Submit(&a);
+        line.Submit(&b);
+        line.Submit(&c);
+        REQUIRE(sent == Sent{&a});
+
+        // The first flush takes turns between its partitions and goes on until
+        // it has nothing more to send, though the second one waits as well.
+        line.Finish(&a, true);
+        REQUIRE(sent == Sent{&a, &b});
+        line.Finish(&b, true);
+        line.Finish(&a, true);
+        REQUIRE(sent == Sent{&a, &b, &a, &b});
+        line.Finish(&b, false);
+        REQUIRE(sent.back() == &a);
+        line.Finish(&a, true);
+        REQUIRE(sent.back() == &a);
+        line.Finish(&a, false);
+        REQUIRE(sent.back() == &c);
+        line.Finish(&c, false);
+        REQUIRE(sent.size() == 7);
+
+        // The line is free again.
+        line.Submit(&b);
+        REQUIRE(sent.back() == &b);
+        line.Finish(&b, false);
+    }
+
+    SECTION("two batches at a time")
+    {
+        BatchWriteLimit limit(2);
+        line.Submit(&a);
+        line.Submit(&b);
+        line.Submit(&c);
+        REQUIRE(sent == Sent{&a, &b});
+        // a goes on before c, whose flush came later.
+        line.Finish(&a, true);
+        REQUIRE(sent == Sent{&a, &b, &a});
+        line.Finish(&b, false);
+        REQUIRE(sent == Sent{&a, &b, &a, &c});
+        line.Finish(&a, false);
+        line.Finish(&c, false);
+        REQUIRE(sent.size() == 4);
+    }
+
+    SECTION("a partition that is being written is passed over")
+    {
+        BatchWriteLimit limit(2);
+        // The same partition as a, in the next flush.
+        EloqDS::PartitionFlushState later_state;
+        later_state.Reset(/*pid=*/0, /*is_range_partitioned=*/false);
+        EloqDS::PartitionCallbackData later_a;
+        later_a.Reset(&later_state, &flush2, "table");
+        // A partition with the same number in another table is not the same.
+        EloqDS::PartitionCallbackData other_table;
+        other_table.Reset(&later_state, &flush2, "other_table");
+
+        line.Submit(&a);
+        line.Submit(&later_a);
+        REQUIRE(sent == Sent{&a});
+        line.Submit(&c);
+        line.Submit(&other_table);
+        REQUIRE(sent == Sent{&a, &c});
+
+        // The others go on for as long as the write of a takes.
+        line.Finish(&c, true);
+        line.Finish(&other_table, true);
+        line.Finish(&c, false);
+        REQUIRE(sent == Sent{&a, &c, &other_table, &c, &other_table});
+        line.Finish(&other_table, false);
+        REQUIRE(sent.size() == 5);
+
+        // Its next flush follows as soon as a has nothing more to send.
+        line.Finish(&a, true);
+        REQUIRE(sent.size() == 6);
+        REQUIRE(sent.back() == &a);
+        line.Finish(&a, false);
+        REQUIRE(sent.size() == 7);
+        REQUIRE(sent.back() == &later_a);
+        line.Finish(&later_a, false);
+        REQUIRE(sent.size() == 7);
+    }
+}
+
+TEST_CASE("a line of batches that end at once does not recurse",
+          "[checkpoint-flush][write-line]")
+{
+    BatchWriteLimit limit(1);
+    constexpr size_t kBatches = 1000;
+    size_t sent = 0;
+    size_t depth = 0;
+    size_t max_depth = 0;
+    EloqDS::BatchWriteLine *line_ptr = nullptr;
+    EloqDS::BatchWriteLine line(
+        [&](EloqDS::PartitionCallbackData *partition)
+        {
+            ++sent;
+            max_depth = std::max(max_depth, ++depth);
+            line_ptr->Finish(partition, sent < kBatches);
+            --depth;
+        });
+    line_ptr = &line;
+    EloqDS::SyncPutAllData flush;
+    EloqDS::PartitionCallbackData partition;
+    EloqDS::PartitionFlushState state;
+    state.Reset(/*pid=*/0, /*is_range_partitioned=*/false);
+    partition.Reset(&state, &flush, "table");
+    line.Submit(&partition);
+    REQUIRE(sent == kBatches);
+    REQUIRE(max_depth == 1);
+}
+
+TEST_CASE("a line sends every batch when they end on other threads",
+          "[checkpoint-flush][write-line]")
+{
+    Watchdog watchdog(60s);
+    const uint32_t max_writes = GENERATE(1, 3);
+    BatchWriteLimit limit(max_writes);
+    constexpr size_t kPartitions = 16;
+    constexpr size_t kBatches = 200;
+
+    std::mutex mux;
+    std::condition_variable cv;
+    std::deque<EloqDS::PartitionCallbackData *> in_flight;
+    size_t most_in_flight = 0;
+    // By the partition's number: whether a batch of it is being written.
+    std::vector<std::atomic<bool>> writing(kPartitions / 2);
+    std::atomic<bool> written_twice{false};
+    EloqDS::BatchWriteLine line(
+        [&](EloqDS::PartitionCallbackData *partition)
+        {
+            if (writing[partition->partition_state->partition_id].exchange(
+                    true))
+            {
+                written_twice = true;
+            }
+            std::lock_guard lk(mux);
+            in_flight.push_back(partition);
+            most_in_flight = std::max(most_in_flight, in_flight.size());
+            cv.notify_one();
+        });
+
+    EloqDS::SyncPutAllData flushes[2];
+    // Each partition is in both flushes.
+    std::vector<EloqDS::PartitionFlushState> states(kPartitions);
+    std::vector<EloqDS::PartitionCallbackData> partitions(kPartitions);
+    std::vector<std::atomic<size_t>> written(kPartitions);
+    for (size_t i = 0; i < kPartitions; ++i)
+    {
+        states[i].Reset(static_cast<int32_t>(i / 2),
+                        /*is_range_partitioned=*/false);
+        partitions[i].Reset(&states[i], &flushes[i % 2], "table");
+    }
+
+    std::atomic<size_t> total{0};
+    std::vector<std::thread> store;
+    for (size_t t = 0; t < 4; ++t)
+    {
+        store.emplace_back(
+            [&]
+            {
+                while (true)
+                {
+                    EloqDS::PartitionCallbackData *partition = nullptr;
+                    {
+                        std::unique_lock lk(mux);
+                        cv.wait(lk,
+                                [&] {
+                                    return !in_flight.empty() ||
+                                           total == kPartitions * kBatches;
+                                });
+                        if (in_flight.empty())
+                        {
+                            return;
+                        }
+                        partition = in_flight.front();
+                        in_flight.pop_front();
+                    }
+                    const size_t idx = partition - partitions.data();
+                    const bool more = ++written[idx] < kBatches;
+                    writing[idx / 2] = false;
+                    line.Finish(partition, more);
+                    if (++total == kPartitions * kBatches)
+                    {
+                        std::lock_guard lk(mux);
+                        cv.notify_all();
+                    }
+                }
+            });
+    }
+    for (EloqDS::PartitionCallbackData &partition : partitions)
+    {
+        line.Submit(&partition);
+    }
+    for (std::thread &thread : store)
+    {
+        thread.join();
+    }
+
+    REQUIRE(most_in_flight <= max_writes);
+    REQUIRE_FALSE(written_twice);
+    for (const std::atomic<size_t> &cnt : written)
+    {
+        REQUIRE(cnt == kBatches);
+    }
+}
+
 TEST_CASE("partition callback reports success and failure exactly once",
           "[checkpoint-flush][partition-callback]")
 {
@@ -2510,9 +2774,10 @@ TEST_CASE("partition callback reports success and failure exactly once",
     SECTION("successful partition with no checkpoint entries")
     {
         partition.Reset(/*pid=*/3, /*is_range_partitioned=*/false);
-        partition.charged_mem_bytes_ = 17;
+        partition.BeginBatchRecords();
+        partition.batch_records_[0].charged_mem_bytes_ = 17;
         sync.Reset();
-        sync.total_partitions_ = 1;
+        sync.total_batches_ = 1;
         sync.total_bytes_ = 17;
         callback.Reset(&partition, &sync, "table");
         result.set_error_code(EloqDS::remote::DataStoreError::NO_ERROR);
@@ -2520,7 +2785,7 @@ TEST_CASE("partition callback reports success and failure exactly once",
         EloqDS::PartitionBatchCallback(&callback, nullptr, client, result);
 
         REQUIRE_FALSE(partition.IsFailed());
-        REQUIRE(sync.completed_partitions_ == 1);
+        REQUIRE(sync.completed_batches_ == 1);
         REQUIRE(sync.completed_bytes_ == 17);
     }
 
@@ -2529,10 +2794,18 @@ TEST_CASE("partition callback reports success and failure exactly once",
         partition.Reset(/*pid=*/4, /*is_range_partitioned=*/false);
         FlushRecord failed_record = MakeObjectRecord(
             9, "failed-payload", RecordStatus::Normal, 109, UINT64_MAX, 0);
-        const uint64_t failed_charge = failed_record.FlushSize();
+        FlushRecord unsent_record = MakeObjectRecord(
+            10, "unsent-payload", RecordStatus::Normal, 110, UINT64_MAX, 0);
+        const uint64_t failed_charge =
+            failed_record.FlushSize() + unsent_record.FlushSize();
+        partition.BeginBatchRecords();
         partition.AddFlushRecord(&failed_record);
+        // A batch that is not sent any more.
+        partition.BeginBatchRecords();
+        partition.AddFlushRecord(&unsent_record);
+        partition.AddBatch(EloqDS::PartitionBatchRequest());
         sync.Reset();
-        sync.total_partitions_ = 1;
+        sync.total_batches_ = 2;
         sync.total_bytes_ = failed_charge;
         callback.Reset(&partition, &sync, "table");
         result.set_error_code(EloqDS::remote::DataStoreError::WRITE_FAILED);
@@ -2543,10 +2816,11 @@ TEST_CASE("partition callback reports success and failure exactly once",
         REQUIRE(partition.IsFailed());
         REQUIRE(partition.result.error_code() ==
                 EloqDS::remote::DataStoreError::WRITE_FAILED);
-        REQUIRE(sync.completed_partitions_ == 1);
+        REQUIRE(sync.completed_batches_ == 2);
         REQUIRE(sync.completed_bytes_ == failed_charge);
         REQUIRE(failed_record.Payload() == nullptr);
         REQUIRE(failed_record.Key().KeyPtr() == nullptr);
+        REQUIRE(unsent_record.Payload() == nullptr);
     }
 }
 
@@ -2564,6 +2838,7 @@ TEST_CASE("partition callback on a worker frees every record before it reports",
     records.reserve(kRecordCnt);
     EloqDS::PartitionFlushState partition;
     partition.Reset(/*pid=*/6, /*is_range_partitioned=*/false);
+    partition.BeginBatchRecords();
     for (size_t i = 0; i < kRecordCnt; ++i)
     {
         records.push_back(MakeObjectRecord(static_cast<int>(i),
@@ -2574,12 +2849,12 @@ TEST_CASE("partition callback on a worker frees every record before it reports",
                                            /*partition_id=*/6));
         partition.AddFlushRecord(&records.back());
     }
-    const uint64_t charge = partition.charged_mem_bytes_;
+    const uint64_t charge = partition.ChargedBytes();
     REQUIRE(charge > 0);
 
     EloqDS::SyncPutAllData sync;
     sync.Reset();
-    sync.total_partitions_ = 1;
+    sync.total_batches_ = 1;
     sync.total_bytes_ = charge;
     EloqDS::PartitionCallbackData callback;
     callback.Reset(&partition, &sync, "table");
@@ -2614,11 +2889,11 @@ TEST_CASE("partition callback on a worker frees every record before it reports",
 
     REQUIRE(still_held == 0);
     REQUIRE(partition.IsFailed() == failed);
-    REQUIRE(sync.completed_partitions_ == 1);
+    REQUIRE(sync.completed_batches_ == 1);
     REQUIRE(sync.completed_bytes_ == charge);
 }
 
-TEST_CASE("partition completion frees record buffers and returns their charge",
+TEST_CASE("a written batch frees record buffers and returns their charge",
           "[checkpoint-flush][partition-memory]")
 {
     FlushRecord rec_a = MakeObjectRecord(
@@ -2648,13 +2923,15 @@ TEST_CASE("partition completion frees record buffers and returns their charge",
     const uint64_t expected_charge =
         rec_a.FlushSize() + rec_b.FlushSize() + rec_c.FlushSize();
     REQUIRE(expected_charge > 0);
+    partition.BeginBatchRecords();
     partition.AddFlushRecord(&rec_a);
     partition.AddFlushRecord(&rec_b);
     partition.AddFlushRecord(&rec_c);
-    REQUIRE(partition.charged_mem_bytes_ == expected_charge);
+    REQUIRE(partition.ChargedBytes() == expected_charge);
 
     // Completion frees the key/payload buffers and returns the exact charge.
-    REQUIRE(partition.ReleaseFlushRecordsMemory() == expected_charge);
+    EloqDS::BatchRecords &batch = partition.batch_records_[0];
+    REQUIRE(batch.ReleaseMemory() == expected_charge);
     REQUIRE(rec_a.Payload() == nullptr);
     REQUIRE(rec_b.Payload() == nullptr);
     REQUIRE(rec_c.Payload() == nullptr);
@@ -2667,8 +2944,8 @@ TEST_CASE("partition completion frees record buffers and returns their charge",
 
     // Idempotent: a failure report after a success path frees nothing more
     // and releases no additional quota.
-    REQUIRE(partition.ReleaseFlushRecordsMemory() == 0);
-    REQUIRE(partition.charged_mem_bytes_ == 0);
+    REQUIRE(batch.ReleaseMemory() == 0);
+    REQUIRE(partition.ChargedBytes() == 0);
 }
 
 TEST_CASE(
@@ -2732,6 +3009,81 @@ TEST_CASE(
                 std::vector<std::pair<uint64_t, uint64_t>>{{charge, charge}});
         REQUIRE(record->Payload() == nullptr);
         REQUIRE(record->Key().KeyPtr() == nullptr);
+    }
+}
+
+TEST_CASE("PutAll frees a large partition batch by batch",
+          "[checkpoint-flush][partition-memory][put-all]")
+{
+    PutAllFixture fixture;
+    if (fixture.Client().NeedPersistKV())
+    {
+        SKIP("the store does not make batches durable by themselves");
+    }
+    const uint32_t max_writes = GENERATE(0, 1, 2);
+    BatchWriteLimit limit(max_writes);
+
+    // Partition 0 has 40 MB, which is three batches of up to 16 MB, partitions
+    // 1 and 2 have one small batch each.
+    constexpr size_t kValueSize = 1 << 20;
+    constexpr int kLargeRecords = 40;
+    const TableName table{std::string_view("batch_memory"),
+                          TableType::Primary,
+                          TableEngine::EloqKv};
+    std::unordered_map<std::string_view,
+                       std::vector<std::unique_ptr<FlushTaskEntry>>>
+        flush_task;
+    std::vector<FlushRecord *> all_records;
+    uint64_t charge = 0;
+    for (int partition_id = 0; partition_id < 3; ++partition_id)
+    {
+        auto records = std::make_unique<std::vector<FlushRecord>>();
+        for (int i = 0; i < (partition_id == 0 ? kLargeRecords : 1); ++i)
+        {
+            const int key = partition_id * 100 + i;
+            records->push_back(MakeObjectRecord(
+                key,
+                std::string(kValueSize, static_cast<char>('a' + i % 26)),
+                RecordStatus::Normal,
+                /*commit_ts=*/300,
+                /*ttl=*/UINT64_MAX,
+                partition_id));
+        }
+        for (FlushRecord &record : *records)
+        {
+            all_records.push_back(&record);
+            charge += record.FlushSize();
+        }
+        flush_task["eloqkv_batch_memory"].push_back(
+            MakeFlushEntry(MakeTaskPtr(table, /*term=*/1), std::move(records)));
+    }
+
+    std::vector<uint64_t> freed;
+    const std::function<void(uint64_t, uint64_t)> report_progress =
+        [&](uint64_t done, uint64_t total)
+    {
+        REQUIRE(total == charge);
+        freed.push_back(done);
+    };
+    REQUIRE(fixture.Client().PutAll(flush_task,
+                                    /*yield_fptr=*/nullptr,
+                                    /*resume_fptr=*/nullptr,
+                                    /*sync_yield_fptr=*/nullptr,
+                                    &report_progress));
+
+    REQUIRE(freed.size() == 5);
+    REQUIRE(freed.back() == charge);
+    uint64_t before = 0;
+    for (uint64_t done : freed)
+    {
+        REQUIRE(done > before);
+        // A batch ends with the record that brings it to 16 MB.
+        REQUIRE(done - before < 18 * kValueSize);
+        before = done;
+    }
+    for (const FlushRecord *record : all_records)
+    {
+        REQUIRE(record->Payload() == nullptr);
     }
 }
 
@@ -3451,13 +3803,19 @@ TEST_CASE("live shard dispatch covers checkpoint and intrusive wait lists",
                                     TableType::Primary,
                                     TableEngine::InternalRange};
         auto range_records = std::make_unique<std::vector<FlushRecord>>();
-        range_records->push_back(MakeSerializedRecord(/*key=*/91,
-                                                      "range",
-                                                      RecordStatus::Normal,
-                                                      /*commit_ts=*/591,
-                                                      /*partition_id=*/1));
-        range_records->back().cce_ = sentinel_cce;
-        range_records->back().post_flush_size_ = 12;
+        // 40 MB: more than one batch on EloqStore, each with a request of its
+        // own for its cc entries.
+        for (int i = 0; i < 40; ++i)
+        {
+            range_records->push_back(
+                MakeSerializedRecord(/*key=*/100 + i,
+                                     std::string(1 << 20, 'r'),
+                                     RecordStatus::Normal,
+                                     /*commit_ts=*/591,
+                                     /*partition_id=*/1));
+            range_records->back().cce_ = sentinel_cce;
+            range_records->back().post_flush_size_ = 12;
+        }
 
         std::unordered_map<std::string_view,
                            std::vector<std::unique_ptr<FlushTaskEntry>>>
@@ -3466,14 +3824,29 @@ TEST_CASE("live shard dispatch covers checkpoint and intrusive wait lists",
             MakeTaskPtr(hash_table, /*term=*/999), std::move(hash_records)));
         flush_task["irange_collect_range"].push_back(MakeFlushEntry(
             MakeTaskPtr(range_table, /*term=*/999), std::move(range_records)));
+        std::vector<uint64_t> freed;
+        uint64_t charge = 0;
         const std::function<void(uint64_t, uint64_t)> report_progress =
-            [](uint64_t, uint64_t) {};
+            [&](uint64_t done, uint64_t total)
+        {
+            freed.push_back(done);
+            charge = total;
+        };
 
         REQUIRE(fixture.Client().PutAll(flush_task,
                                         /*yield_fptr=*/nullptr,
                                         /*resume_fptr=*/nullptr,
                                         /*sync_yield_fptr=*/nullptr,
                                         &report_progress));
+        if (!fixture.Client().NeedPersistKV())
+        {
+            // The hash partition's batch and three of the range.
+            REQUIRE(freed.size() == 4);
+            REQUIRE(freed[0] < freed[1]);
+            REQUIRE(freed[1] < freed[2]);
+            REQUIRE(freed[2] < freed[3]);
+            REQUIRE(freed[3] == charge);
+        }
     }
 
     const TableName table{
@@ -3482,7 +3855,8 @@ TEST_CASE("live shard dispatch covers checkpoint and intrusive wait lists",
 
     EloqDS::PartitionFlushState partition;
     partition.Reset(/*pid=*/0, /*is_range_partitioned=*/false);
-    partition.charged_mem_bytes_ = 31;
+    partition.BeginBatchRecords();
+    partition.batch_records_[0].charged_mem_bytes_ = 31;
     partition.AddCkptTsEntry(
         &stale_task, /*core_idx=*/0, nullptr, /*commit_ts=*/10, 0);
     partition.AddCkptTsEntry(
@@ -3490,9 +3864,9 @@ TEST_CASE("live shard dispatch covers checkpoint and intrusive wait lists",
 
     EloqDS::SyncPutAllData sync;
     sync.Reset();
-    sync.total_partitions_ = 1;
+    sync.total_batches_ = 1;
     sync.total_bytes_ = 31;
-    partition.ArmCkptTsUpdate(&sync);
+    partition.ArmCkptTsUpdates(&sync);
 
     EloqDS::PartitionCallbackData callback;
     callback.Reset(&partition, &sync, "eloqkv_dispatch");
@@ -3508,8 +3882,8 @@ TEST_CASE("live shard dispatch covers checkpoint and intrusive wait lists",
     EloqDS::PartitionBatchCallback(&callback, nullptr, client, result);
 
     sync.Wait();
-    REQUIRE(partition.ckpt_ts_update_->IsFinished());
-    REQUIRE(sync.completed_partitions_ == 1);
+    REQUIRE(partition.batch_records_[0].ckpt_ts_update_->IsFinished());
+    REQUIRE(sync.completed_batches_ == 1);
     REQUIRE(sync.completed_bytes_ == 31);
 
     auto *shards = Sharder::Instance().GetLocalCcShards();

@@ -1341,7 +1341,7 @@ public:
      * of waking a thread parked in Wait().
      *
      * For callers that cannot block: the flush path installs a continuation
-     * that reports its partition complete, which keeps "PutAll has returned"
+     * that reports its write batch complete, which keeps "PutAll has returned"
      * meaning "every ckpt ts is published" even though nothing waits for it.
      *
      * @p on_finished runs on a cc shard and may destroy this request's owner,
@@ -1362,9 +1362,9 @@ public:
      *
      * The three actions are mutually exclusive completion modes, not stages:
      * exactly one fires, selected by what the creator installed. The
-     * continuation mode (SetOnFinished; the per-partition flush) returns
+     * continuation mode (SetOnFinished; a flush's write batches) returns
      * without touching the wake machinery -- its consumer reports the
-     * partition complete and wakes the PutAll waiter itself. The resume and
+     * batch complete and wakes the PutAll waiter itself. The resume and
      * notify modes serve a caller blocked in this request's own Wait() (the
      * deferred publication path). A request never has more than one waiter.
      *

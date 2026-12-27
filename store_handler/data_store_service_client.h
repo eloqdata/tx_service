@@ -31,6 +31,7 @@
 #include <utility>
 #include <vector>
 
+#include "batch_write_line.h"
 #include "eloq_data_store_service/data_store_service.h"
 #include "eloq_data_store_service/ds_request.pb.h"
 #include "eloq_data_store_service/thread_worker_pool.h"
@@ -785,18 +786,38 @@ private:
     void BatchWriteRecordsInternal(BatchWriteRecordsClosure *closure);
 
     /**
+     * @brief Sends the next batch of a partition in a PutAll.
+     *
+     * @param partition The partition. It has a batch to send and none in
+     * flight. PartitionBatchCallback() is called once the batch is written.
+     */
+    void SendNextBatch(PartitionCallbackData *partition);
+
+    /**
+     * @brief The line of the core that writes a partition.
+     *
+     * Assumes that each data shard has as many cores as this node, which is so
+     * if they are co-located.
+     *
+     * @param data_shard_id The data shard that holds the partition.
+     * @param partition_id The partition.
+     * @return The line. It lives as long as this client.
+     */
+    BatchWriteLine &WriteLineOf(uint32_t data_shard_id, int32_t partition_id);
+
+    /**
      * @brief Fully sets up one hash partition of a concurrent PutAll: builds
-     * its write batches, accumulates its serialized byte weight and ckpt-ts
-     * entries, and arms its ckpt-ts update request when there is anything to
-     * publish.
+     * its write batches, assigns each its records and cc entries, and arms the
+     * ckpt-ts update requests of the batches.
      *
      * @param partition_state The partition to set up.
-     * @param sync_putall The PutAll coordinator the armed request's completion
-     * hook reports to.
-     * @param publish_ckpt_ts_on_complete Whether the partition may publish its
-     * cc entries' ckpt ts as soon as its own writes complete. False for stores
-     * whose writes only become durable in PersistKV; no entries are collected
-     * and no request is armed, and FlushDataImpl publishes after PersistKV.
+     * @param sync_putall The PutAll coordinator the armed requests' completion
+     * hooks report to.
+     * @param publish_ckpt_ts_on_complete Whether a batch may publish its cc
+     * entries' ckpt ts, and free its records, as soon as it is written. False
+     * for stores whose writes only become durable in PersistKV; no entries are
+     * collected and no request is armed, and FlushDataImpl publishes after
+     * PersistKV.
      * @param flush_recs (entry index, record index) pairs selecting this
      * partition's records within @p entries.
      */
@@ -1141,6 +1162,13 @@ private:
     std::unordered_map<txservice::TableName, std::string>
         pre_built_table_names_;
     ThreadWorkerPool upsert_table_worker_{"dss_up_tb", 1};
+
+    bthread::Mutex write_lines_mux_;
+    /**
+     * Where the batches of checkpoints wait for their turn, by data shard and
+     * core. Guarded by write_lines_mux_; a line stays where it is.
+     */
+    std::map<std::pair<uint32_t, uint32_t>, BatchWriteLine> write_lines_;
 
     friend class ReadClosure;
     friend class BatchWriteRecordsClosure;

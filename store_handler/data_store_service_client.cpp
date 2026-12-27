@@ -68,6 +68,7 @@ DECLARE_string(eloq_store_data_path_list);
 
 namespace EloqDS
 {
+DECLARE_uint32(ckpt_batch_writes_per_core);
 
 thread_local ObjectPool<BatchWriteRecordsClosure> batch_write_closure_pool_;
 thread_local ObjectPool<FlushDataClosure> flush_data_closure_pool_;
@@ -96,6 +97,12 @@ thread_local ObjectPool<PartitionFlushState> partition_flush_state_pool_;
 thread_local ObjectPool<PartitionCallbackData> partition_callback_data_pool_;
 
 static const uint64_t MAX_WRITE_BATCH_SIZE = 64 * 1024 * 1024;  // 64MB
+/**
+ * The size of a batch in PutAll if the store makes each batch durable by
+ * itself. Smaller, because the records of a batch turn evictable, and their
+ * copies are freed, only when all of it is written.
+ */
+static const uint64_t MAX_DURABLE_BATCH_SIZE = 16 * 1024 * 1024;
 
 static const std::string_view kv_table_catalogs_name("table_catalogs");
 static const std::string_view kv_database_catalogs_name("db_catalogs");
@@ -304,6 +311,13 @@ void DataStoreServiceClient::ScheduleTimerTasks()
  * - Chained callbacks within each partition for sequential processing
  * - Global coordination to wait for all partitions to complete
  *
+ * If the store makes each batch durable by itself (partition_progress_fptr is
+ * set and NeedPersistKV() is false), batches are smaller
+ * (MAX_DURABLE_BATCH_SIZE), and each frees its records and marks their cc
+ * entries as saved once it is written. Only a few batches per core of the
+ * store are in flight then (ckpt_batch_writes_per_core), so that they end one
+ * after another and memory becomes free steadily.
+ *
  * The function distinguishes hash- and range-partitioned tables, computes
  * per-partition batches, and updates per-record timestamps/TTLs and operation
  * types. On any partition-level error, the function logs the failure and
@@ -354,8 +368,8 @@ bool DataStoreServiceClient::PutAllImpl(
     const txservice::NewestTermByNodeGroup newest_terms =
         txservice::FindNewestTerms(flush_task);
 
-    // Whether a partition may publish its cc entries' ckpt ts the moment its
-    // own writes complete. Only sound when the store guarantees durability on
+    // Whether a batch may publish its cc entries' ckpt ts the moment it is
+    // written. Only sound when the store guarantees durability on
     // BatchWriteRecords return (EloqStore). Stores that defer durability to
     // PersistKV (RocksDB-backed) must not mark entries clean that early: a
     // later PersistKV failure would leave un-persisted records already marked
@@ -363,11 +377,14 @@ bool DataStoreServiceClient::PutAllImpl(
     // collected and no request is armed here; FlushDataImpl publishes the
     // ckpt ts after PersistKV succeeds.
     // The caller only installs a progress callback when the rest of this
-    // flush becomes durable together with each base partition. MVCC archives
+    // flush becomes durable together with each base batch. MVCC archives
     // are written after PutAll, so even EloqStore must defer publication in
     // that mode until PutArchivesAll succeeds.
-    const bool ckpt_ts_on_partition_complete =
+    const bool ckpt_ts_on_batch_complete =
         !NeedPersistKV() && partition_progress_fptr != nullptr;
+    // Only batches that free memory are worth waiting for.
+    const bool in_line =
+        ckpt_ts_on_batch_complete && FLAGS_ckpt_batch_writes_per_core > 0;
 
     // Process each table
     for (auto &[kv_table_name, entries] : flush_task)
@@ -453,7 +470,7 @@ bool DataStoreServiceClient::PutAllImpl(
             // Prepare batches for this partition
             PreparePartitionBatches(*partition_state,
                                     sync_putall,
-                                    ckpt_ts_on_partition_complete,
+                                    ckpt_ts_on_batch_complete,
                                     flush_recs,
                                     entries,
                                     table_name,
@@ -478,7 +495,7 @@ bool DataStoreServiceClient::PutAllImpl(
             // Prepare batches for this partition
             PrepareRangePartitionBatches(*partition_state,
                                          sync_putall,
-                                         ckpt_ts_on_partition_complete,
+                                         ckpt_ts_on_batch_complete,
                                          flush_recs,
                                          entries,
                                          table_name,
@@ -494,11 +511,10 @@ bool DataStoreServiceClient::PutAllImpl(
     }
 
     // Set up global coordinator
-    sync_putall->total_partitions_ = sync_putall->partition_states_.size();
-    sync_putall->total_bytes_ = 0;
     for (const auto *ps : sync_putall->partition_states_)
     {
-        sync_putall->total_bytes_ += ps->charged_mem_bytes_;
+        sync_putall->total_batches_ += ps->PendingBatchCount();
+        sync_putall->total_bytes_ += ps->ChargedBytes();
     }
 
     // Install coroutine callbacks before starting async writes: a local
@@ -514,46 +530,35 @@ bool DataStoreServiceClient::PutAllImpl(
     constexpr size_t MAX_BATCH_WRITES_WITHOUT_YIELD = 10;
     size_t batch_writes_since_yield = 0;
 
-    for (size_t i = 0; i < callback_data_list.size(); ++i)
+    for (PartitionCallbackData *callback_data : callback_data_list)
     {
-        auto *partition_state = sync_putall->partition_states_[i];
-        auto *callback_data = callback_data_list[i];
-
-        // Start the first batch for this partition
-        auto &first_batch = callback_data->inflight_batch;
-        if (partition_state->GetNextBatch(first_batch))
+        const PartitionFlushState *partition_state =
+            callback_data->partition_state;
+        // A partition is only created for records, so it has a batch.
+        assert(partition_state->PendingBatchCount() > 0);
+        callback_data->data_shard_id_ =
+            GetShardIdByPartitionId(partition_state->partition_id,
+                                    partition_state->is_range_partitioned);
+        if (in_line)
         {
-            BatchWriteRecords(
-                callback_data->table_name,
-                partition_state->partition_id,
-                GetShardIdByPartitionId(partition_state->partition_id,
-                                        partition_state->is_range_partitioned),
-                std::move(first_batch.key_parts),
-                std::move(first_batch.record_parts),
-                std::move(first_batch.records_ts),
-                std::move(first_batch.records_ttl),
-                std::move(first_batch.op_types),
-                true,  // skip_wal
-                callback_data,
-                PartitionBatchCallback,
-                first_batch.parts_cnt_per_key,
-                first_batch.parts_cnt_per_record);
-            batch_writes_since_yield++;
-            if (sync_yield_fptr != nullptr &&
-                batch_writes_since_yield >= MAX_BATCH_WRITES_WITHOUT_YIELD)
-            {
-                (*sync_yield_fptr)();
-                batch_writes_since_yield = 0;
-            }
+            callback_data->write_line_ = &WriteLineOf(
+                callback_data->data_shard_id_, partition_state->partition_id);
+            callback_data->write_line_->Submit(callback_data);
         }
         else
         {
-            // No batches for this partition, mark as completed
-            sync_putall->OnPartitionCompleted(
-                partition_state->ReleaseFlushRecordsMemory());
+            SendNextBatch(callback_data);
+        }
+
+        batch_writes_since_yield++;
+        if (sync_yield_fptr != nullptr &&
+            batch_writes_since_yield >= MAX_BATCH_WRITES_WITHOUT_YIELD)
+        {
+            (*sync_yield_fptr)();
+            batch_writes_since_yield = 0;
         }
     }
-    // Wait for all partitions to complete
+    // Wait for all batches to complete
     if (yield_fptr != nullptr && resume_fptr != nullptr)
     {
         sync_putall->Wait(yield_fptr, resume_fptr);
@@ -5649,6 +5654,46 @@ void DataStoreServiceClient::BatchWriteRecordsInternal(
     }
 }
 
+void DataStoreServiceClient::SendNextBatch(PartitionCallbackData *partition)
+{
+    PartitionBatchRequest &batch = partition->inflight_batch;
+    const bool has_batch = partition->partition_state->GetNextBatch(batch);
+    assert(has_batch);
+    (void) has_batch;
+    BatchWriteRecords(partition->table_name,
+                      partition->partition_state->partition_id,
+                      partition->data_shard_id_,
+                      std::move(batch.key_parts),
+                      std::move(batch.record_parts),
+                      std::move(batch.records_ts),
+                      std::move(batch.records_ttl),
+                      std::move(batch.op_types),
+                      true,  // skip_wal
+                      partition,
+                      PartitionBatchCallback,
+                      batch.parts_cnt_per_key,
+                      batch.parts_cnt_per_record);
+}
+
+BatchWriteLine &DataStoreServiceClient::WriteLineOf(uint32_t data_shard_id,
+                                                    int32_t partition_id)
+{
+    const auto *local_shards =
+        txservice::Sharder::Instance().GetLocalCcShards();
+    const uint32_t core_cnt =
+        local_shards == nullptr ? 1
+                                : static_cast<uint32_t>(local_shards->Count());
+    // EloqStore assigns partitions to its cores in the same way
+    // (TableIdent::ShardIndex).
+    const uint32_t core = static_cast<uint32_t>(partition_id) % core_cnt;
+    std::lock_guard<bthread::Mutex> lk(write_lines_mux_);
+    return write_lines_
+        .try_emplace(std::pair{data_shard_id, core},
+                     [this](PartitionCallbackData *partition)
+                     { SendNextBatch(partition); })
+        .first->second;
+}
+
 std::string DataStoreServiceClient::SerializeTxRecord(
     bool is_deleted, const txservice::TxRecord *rec)
 {
@@ -6107,6 +6152,18 @@ bool DataStoreServiceClient::DeleteCatalog(
     return true;
 }
 
+/**
+ * @brief For how many records to reserve space in a partition's next batch.
+ *
+ * @param last_batch_recs How many records the batch before it holds.
+ * @param remaining_recs How many records of the partition are left; at least 1.
+ * @return The number of records.
+ */
+static size_t NextBatchCapacity(size_t last_batch_recs, size_t remaining_recs)
+{
+    return std::min(last_batch_recs + last_batch_recs / 4 + 1, remaining_recs);
+}
+
 void DataStoreServiceClient::PreparePartitionBatches(
     EloqDS::PartitionFlushState &partition_state,
     EloqDS::SyncPutAllData *sync_putall,
@@ -6218,6 +6275,15 @@ void DataStoreServiceClient::PreparePartitionBatches(
         batch_size += sizeof(uint64_t);
     };
 
+    const uint64_t max_batch_size = publish_ckpt_ts_on_complete
+                                        ? MAX_DURABLE_BATCH_SIZE
+                                        : MAX_WRITE_BATCH_SIZE;
+    if (publish_ckpt_ts_on_complete)
+    {
+        partition_state.BeginBatchRecords();
+    }
+    size_t added_recs = 0;
+
     // Process records and create batches
     for (auto idx : flush_recs)
     {
@@ -6225,15 +6291,39 @@ void DataStoreServiceClient::PreparePartitionBatches(
         txservice::FlushRecord &ckpt_rec =
             flush_entry->data_sync_vec_->at(idx.second);
 
+        // Start a new batch if size limit reached
+        // or the record_tmp_mem_area is full. Since the record_parts is a
+        // vector of string_view that references the record_tmp_mem_area, we
+        // cannot allow the record_tmp_mem_area to be resized which will cause
+        // the record_parts to be invalid.
+        if (write_batch_size >= max_batch_size ||
+            batch_request.record_tmp_mem_area.size() ==
+                batch_request.record_tmp_mem_area.capacity())
+        {
+            const size_t batch_recs = batch_request.records_ts.size();
+            partition_state.AddBatch(std::move(batch_request));
+
+            batch_request.Reset(
+                parts_cnt_per_key,
+                parts_cnt_per_record,
+                NextBatchCapacity(batch_recs, flush_recs.size() - added_recs));
+            write_batch_size = 0;
+            if (publish_ckpt_ts_on_complete)
+            {
+                partition_state.BeginBatchRecords();
+            }
+        }
+        ++added_recs;
+
         if (publish_ckpt_ts_on_complete)
         {
-            // Every batch view into this record belongs to this partition,
-            // so the partition frees the record's buffers -- and returns
-            // their charged quota -- when it completes.
+            // Every view into this record belongs to this batch, so the batch
+            // frees the record's buffers, and returns their charged quota,
+            // when it is written.
             partition_state.AddFlushRecord(&ckpt_rec);
         }
 
-        // Remember which cc entry this record came from, so the partition can
+        // Remember which cc entry this record came from, so the batch can
         // advance its ckpt ts as soon as it is durable. A hash-partitioned
         // task's id is the owning cc shard.
         if (publish_ckpt_ts_on_complete && ckpt_rec.cce_ != nullptr)
@@ -6244,22 +6334,6 @@ void DataStoreServiceClient::PreparePartitionBatches(
                 ckpt_rec.cce_,
                 ckpt_rec.commit_ts_,
                 ckpt_rec.post_flush_size_);
-        }
-
-        // Start a new batch if size limit reached
-        // or the record_tmp_mem_area is full. Since the record_parts is a
-        // vector of string_view that references the record_tmp_mem_area, we
-        // cannot allow the record_tmp_mem_area to be resized which will cause
-        // the record_parts to be invalid.
-        if (write_batch_size >= MAX_WRITE_BATCH_SIZE ||
-            batch_request.record_tmp_mem_area.size() ==
-                batch_request.record_tmp_mem_area.capacity())
-        {
-            partition_state.AddBatch(std::move(batch_request));
-
-            batch_request.Reset(
-                parts_cnt_per_key, parts_cnt_per_record, flush_recs.size());
-            write_batch_size = 0;
         }
 
         assert(ckpt_rec.payload_status_ == txservice::RecordStatus::Normal ||
@@ -6285,7 +6359,7 @@ void DataStoreServiceClient::PreparePartitionBatches(
         partition_state.AddBatch(std::move(batch_request));
     }
 
-    partition_state.ArmCkptTsUpdate(sync_putall);
+    partition_state.ArmCkptTsUpdates(sync_putall);
 }
 
 void DataStoreServiceClient::PrepareRangePartitionBatches(
@@ -6360,6 +6434,15 @@ void DataStoreServiceClient::PrepareRangePartitionBatches(
     }
     batch_request.Reset(parts_cnt_per_key, parts_cnt_per_record, rec_cnt);
 
+    const uint64_t max_batch_size = publish_ckpt_ts_on_complete
+                                        ? MAX_DURABLE_BATCH_SIZE
+                                        : MAX_WRITE_BATCH_SIZE;
+    if (publish_ckpt_ts_on_complete)
+    {
+        partition_state.BeginBatchRecords();
+    }
+    size_t added_recs = 0;
+
     // Process records and create batches
     for (auto idx : flush_recs)
     {
@@ -6378,11 +6461,35 @@ void DataStoreServiceClient::PrepareRangePartitionBatches(
 
         for (auto &ckpt_rec : *flush_entry->data_sync_vec_)
         {
+            // Start a new batch if size limit reached
+            // or the record_tmp_mem_area is full. Since the record_parts is a
+            // vector of string_view that references the record_tmp_mem_area, we
+            // cannot allow the record_tmp_mem_area to be resized which will
+            // cause the record_parts to be invalid.
+            if (write_batch_size >= max_batch_size ||
+                batch_request.record_tmp_mem_area.size() ==
+                    batch_request.record_tmp_mem_area.capacity())
+            {
+                const size_t batch_recs = batch_request.records_ts.size();
+                partition_state.AddBatch(std::move(batch_request));
+
+                batch_request.Reset(
+                    parts_cnt_per_key,
+                    parts_cnt_per_record,
+                    NextBatchCapacity(batch_recs, rec_cnt - added_recs));
+                write_batch_size = 0;
+                if (collect_ckpt_ts)
+                {
+                    partition_state.BeginBatchRecords();
+                }
+            }
+            ++added_recs;
+
             if (collect_ckpt_ts)
             {
-                // Every batch view into this record belongs to this
-                // partition, so the partition frees the record's buffers --
-                // and returns their charged quota -- when it completes.
+                // Every view into this record belongs to this batch, so the
+                // batch frees the record's buffers, and returns their charged
+                // quota, when it is written.
                 partition_state.AddFlushRecord(&ckpt_rec);
             }
 
@@ -6394,22 +6501,6 @@ void DataStoreServiceClient::PrepareRangePartitionBatches(
                     ckpt_rec.cce_,
                     ckpt_rec.commit_ts_,
                     ckpt_rec.post_flush_size_);
-            }
-
-            // Start a new batch if size limit reached
-            // or the record_tmp_mem_area is full. Since the record_parts is a
-            // vector of string_view that references the record_tmp_mem_area, we
-            // cannot allow the record_tmp_mem_area to be resized which will
-            // cause the record_parts to be invalid.
-            if (write_batch_size >= MAX_WRITE_BATCH_SIZE ||
-                batch_request.record_tmp_mem_area.size() ==
-                    batch_request.record_tmp_mem_area.capacity())
-            {
-                partition_state.AddBatch(std::move(batch_request));
-
-                batch_request.Reset(
-                    parts_cnt_per_key, parts_cnt_per_record, rec_cnt);
-                write_batch_size = 0;
             }
 
             assert(
@@ -6427,7 +6518,7 @@ void DataStoreServiceClient::PrepareRangePartitionBatches(
         partition_state.AddBatch(std::move(batch_request));
     }
 
-    partition_state.ArmCkptTsUpdate(sync_putall);
+    partition_state.ArmCkptTsUpdates(sync_putall);
 }
 
 }  // namespace EloqDS

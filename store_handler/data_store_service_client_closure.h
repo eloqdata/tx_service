@@ -26,6 +26,7 @@
 #include <bthread/mutex.h>
 
 #include <atomic>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -34,6 +35,7 @@
 #include <utility>
 #include <vector>
 
+#include "batch_write_line.h"
 #include "data_store_service_client.h"
 #include "eloq_data_store_service/data_store_service.h"
 #include "eloq_data_store_service/object_pool.h"
@@ -177,7 +179,112 @@ private:
 };
 
 /**
- * @brief Per-partition state management for concurrent flushing.
+ * @brief Represents a single batch request for a partition
+ */
+struct PartitionBatchRequest
+{
+    std::vector<std::string_view> key_parts;
+    std::vector<std::string_view> record_parts;
+    std::vector<uint64_t> records_ts;
+    std::vector<uint64_t> records_ttl;
+    std::vector<size_t> record_tmp_mem_area;
+    std::vector<WriteOpType> op_types;
+    uint16_t parts_cnt_per_key;
+    uint16_t parts_cnt_per_record;
+
+    PartitionBatchRequest() = default;
+
+    PartitionBatchRequest(std::vector<std::string_view> &&keys,
+                          std::vector<std::string_view> &&records,
+                          std::vector<uint64_t> &&ts,
+                          std::vector<uint64_t> &&ttl,
+                          std::vector<size_t> &&record_tmp_mem_area,
+                          std::vector<WriteOpType> &&ops,
+                          uint16_t key_parts_count,
+                          uint16_t record_parts_count)
+        : key_parts(std::move(keys)),
+          record_parts(std::move(records)),
+          records_ts(std::move(ts)),
+          records_ttl(std::move(ttl)),
+          record_tmp_mem_area(std::move(record_tmp_mem_area)),
+          op_types(std::move(ops)),
+          parts_cnt_per_key(key_parts_count),
+          parts_cnt_per_record(record_parts_count)
+    {
+    }
+
+    void Clear()
+    {
+        key_parts.clear();
+        key_parts.shrink_to_fit();
+        record_parts.clear();
+        record_parts.shrink_to_fit();
+        records_ts.clear();
+        records_ts.shrink_to_fit();
+        records_ttl.clear();
+        records_ttl.shrink_to_fit();
+        record_tmp_mem_area.clear();
+        record_tmp_mem_area.shrink_to_fit();
+        op_types.clear();
+        op_types.shrink_to_fit();
+        parts_cnt_per_key = 1;
+        parts_cnt_per_record = 1;
+    }
+
+    void Reset(uint16_t key_parts_count,
+               uint16_t record_parts_count,
+               size_t record_cnt)
+    {
+        Clear();
+        parts_cnt_per_key = key_parts_count;
+        parts_cnt_per_record = record_parts_count;
+        key_parts.reserve(key_parts_count * record_cnt);
+        record_parts.reserve(record_parts_count * record_cnt);
+        records_ts.reserve(record_cnt);
+        records_ttl.reserve(record_cnt);
+        record_tmp_mem_area.reserve(record_cnt * 2);
+        op_types.reserve(record_cnt);
+    }
+};
+
+/**
+ * @brief The records of one write batch: what to free, and which cc entries to
+ * mark as saved, once the batch is durable.
+ */
+struct BatchRecords
+{
+    /**
+     * @brief Frees the key and payload memory of the records. In a bthread it
+     * frees in slices and yields the worker in between.
+     *
+     * @return The charged bytes that are free now; 0 if they were before.
+     */
+    uint64_t ReleaseMemory();
+
+    /**
+     * Records whose key and payload only this batch refers to. Empty if the
+     * flush frees its records at its end.
+     */
+    std::vector<txservice::FlushRecord *> records_;
+    /**
+     * What records_ were charged against the flush memory
+     * (FlushRecord::FlushSize()).
+     */
+    uint64_t charged_mem_bytes_{0};
+    /** The cc entries of the records, by the cc shard that owns them. */
+    absl::flat_hash_map<size_t,
+                        std::vector<txservice::UpdateCceCkptTsCc::CkptTsEntry>>
+        ckpt_ts_entries_;
+    /**
+     * Marks ckpt_ts_entries_ as saved. Declared after them, so that it is
+     * destroyed first: it refers to them for its entire lifetime.
+     */
+    std::optional<txservice::UpdateCceCkptTsCc> ckpt_ts_update_;
+};
+
+/**
+ * @brief What one flush writes to one partition: batches that are sent one
+ * after another.
  */
 struct PartitionFlushState : public Poolable
 {
@@ -188,27 +295,19 @@ struct PartitionFlushState : public Poolable
     remote::CommonResult result;
     mutable bthread::Mutex mux;
 
-    // Records whose key/payload buffers this partition references
-    // exclusively -- every batch view into them belongs to this partition --
-    // together with their charged flush-memory bytes
-    // (FlushRecord::FlushSize(), the unit DataSyncScan charged against the
-    // flush memory quota). When the partition completes,
-    // ReleaseFlushRecordsMemory() frees these buffers, and the completion
-    // report returns charged_mem_bytes_ of quota: what is released is what
-    // has actually been freed.
-    std::vector<txservice::FlushRecord *> flush_records_;
-    uint64_t charged_mem_bytes_{0};
+    /**
+     * The records of each batch, in the order the batches are sent; empty if
+     * the flush frees its records and marks its cc entries at its end. A deque,
+     * because a batch's records are still in use while later batches are sent.
+     */
+    std::deque<BatchRecords> batch_records_;
+    /** How many batches have been written. Only one is in flight. */
+    size_t written_batches_{0};
 
     // PutAll discards lower-term tasks per node group before partition
     // grouping. All entries retained in one kv partition therefore share one
-    // node-group term and can be published by one request after durability.
+    // node-group term, which is the term of all its batches.
     const txservice::DataSyncTask *ckpt_ts_task_{nullptr};
-    absl::flat_hash_map<size_t,
-                        std::vector<txservice::UpdateCceCkptTsCc::CkptTsEntry>>
-        ckpt_ts_entries_;
-    // Declared after ckpt_ts_entries_ so it is destroyed first; the request
-    // retains a reference to the entries for its entire lifetime.
-    std::optional<txservice::UpdateCceCkptTsCc> ckpt_ts_update_;
 
     PartitionFlushState() : partition_id(0)
     {
@@ -217,19 +316,11 @@ struct PartitionFlushState : public Poolable
 
     void Reset(int32_t pid, bool is_range_partitioned)
     {
+        Clear();
         partition_id = pid;
         this->is_range_partitioned = is_range_partitioned;
-        while (!pending_batches.empty())
-        {
-            pending_batches.pop();
-        }
         failed = false;
         result.Clear();
-        flush_records_.clear();
-        charged_mem_bytes_ = 0;
-        ckpt_ts_update_.reset();
-        ckpt_ts_entries_.clear();
-        ckpt_ts_task_ = nullptr;
     }
 
     void Clear() override
@@ -239,37 +330,41 @@ struct PartitionFlushState : public Poolable
         {
             pending_batches.pop();
         }
-        flush_records_.clear();
-        charged_mem_bytes_ = 0;
-        ckpt_ts_update_.reset();
-        ckpt_ts_entries_.clear();
+        batch_records_.clear();
+        written_batches_ = 0;
         ckpt_ts_task_ = nullptr;
     }
 
     /**
-     * @brief Takes ownership of a record's key/payload buffers for release
-     * when this partition completes, charging its FlushSize() to the
-     * partition.
+     * @brief Starts the records of the next batch. Called before the first
+     * record of every batch if the batches free their records.
      */
-    void AddFlushRecord(txservice::FlushRecord *rec)
+    void BeginBatchRecords()
     {
-        flush_records_.push_back(rec);
-        charged_mem_bytes_ += rec->FlushSize();
+        batch_records_.emplace_back();
     }
 
     /**
-     * @brief Frees the key/payload memory of every record this partition
-     * carried and returns the charged bytes now actually free. Idempotent:
-     * the list is cleared, so a second call returns 0 and frees nothing. In a
-     * bthread it frees in slices and yields the worker in between.
+     * @brief Hands a record's key and payload memory to the current batch,
+     * which frees it once it is written.
+     *
+     * @param rec The record. It outlives the partition's flush.
      */
-    uint64_t ReleaseFlushRecordsMemory();
+    void AddFlushRecord(txservice::FlushRecord *rec)
+    {
+        BatchRecords &batch = batch_records_.back();
+        batch.records_.push_back(rec);
+        batch.charged_mem_bytes_ += rec->FlushSize();
+    }
 
     /**
-     * @brief Records a cc entry made durable by this partition.
+     * @brief Records a cc entry that the current batch makes durable.
      *
      * @param task The newest-term data-sync task selected for the partition.
      * @param core_idx The cc shard that owns the entry.
+     * @param cce The entry.
+     * @param commit_ts The version that the batch writes.
+     * @param post_flush_size The size of the entry in the store.
      */
     void AddCkptTsEntry(const txservice::DataSyncTask *task,
                         size_t core_idx,
@@ -277,8 +372,18 @@ struct PartitionFlushState : public Poolable
                         uint64_t commit_ts,
                         size_t post_flush_size);
 
-    /** Arms the partition's single ckpt-ts update after setup is complete. */
-    void ArmCkptTsUpdate(SyncPutAllData *sync_putall);
+    /**
+     * @brief Prepares the requests that mark the cc entries of the batches as
+     * saved. Called once all batches are complete.
+     *
+     * @param sync_putall Where each batch is reported once its cc entries are
+     * marked.
+     */
+    void ArmCkptTsUpdates(SyncPutAllData *sync_putall);
+
+    /** @return The charged bytes of all batches' records. */
+    uint64_t ChargedBytes() const;
+
     bool IsFailed() const
     {
         std::unique_lock<bthread::Mutex> lk(mux);
@@ -295,6 +400,13 @@ struct PartitionFlushState : public Poolable
 
     bool GetNextBatch(PartitionBatchRequest &batch);
 
+    /** @return How many batches have not been sent yet. */
+    size_t PendingBatchCount() const
+    {
+        std::unique_lock<bthread::Mutex> lk(mux);
+        return pending_batches.size();
+    }
+
     void AddBatch(PartitionBatchRequest &&batch)
     {
         std::unique_lock<bthread::Mutex> lk(mux);
@@ -303,35 +415,20 @@ struct PartitionFlushState : public Poolable
 };
 
 /**
- * Coordination helper for concurrent partition-based put-all operations.
+ * @brief Coordinates the batches of one PutAll.
  *
- * This structure manages the coordination of multiple partitions that can
- * process concurrently, with each partition maintaining serialization (only one
- * request in-flight per partition). It tracks partition completion and provides
- * global coordination for the entire PutAll operation.
- *
- * Key components:
- * - partition_states_: vector of PartitionFlushState objects, one per partition
- * - completed_partitions_: count of partitions that have finished processing
- * - total_partitions_: total number of partitions to process
- * - OnPartitionCompleted(): called when a partition finishes (success or
- * failure)
- *
- * The structure waits for all partitions to complete before the PutAll
- * operation can finish. If any partition fails, the entire operation is
- * considered failed.
+ * Partitions are written independently of each other, the batches of one
+ * partition one after another. Every batch is reported here exactly once,
+ * written or not, and PutAll waits until all have been. If any partition
+ * failed, the whole operation has.
  */
-
 struct SyncPutAllData : public Poolable
 {
-    static constexpr int32_t max_flying_write_count = 32;
-
     void Reset()
     {
-        // Clear partition states if using new concurrent approach
         partition_states_.clear();
-        completed_partitions_ = 0;
-        total_partitions_ = 0;
+        completed_batches_ = 0;
+        total_batches_ = 0;
         completed_bytes_ = 0;
         total_bytes_ = 0;
         waiting_.store(false);
@@ -342,20 +439,12 @@ struct SyncPutAllData : public Poolable
 
     virtual void Clear() override
     {
-        completed_partitions_ = 0;
-        total_partitions_ = 0;
-        completed_bytes_ = 0;
-        total_bytes_ = 0;
-        waiting_.store(false);
-        yield_fn_ = nullptr;
-        resume_fn_ = nullptr;
-        progress_fn_ = nullptr;
         for (auto *partition_state : partition_states_)
         {
             partition_state->Clear();
             partition_state->Free();
         }
-        partition_states_.clear();
+        Reset();
     }
 
     void SetCoroCallbacks(const std::function<void()> *yield_fn,
@@ -367,11 +456,11 @@ struct SyncPutAllData : public Poolable
 
     /**
      * @brief Installs the flush-progress consumer, invoked directly from
-     * OnPartitionCompleted() on whichever thread completes a partition, with
-     * the cumulative charged flush-memory bytes whose buffers the finished
-     * partitions have actually freed, and the flush's total charge. The
-     * caller returns exactly that much flush memory quota: release equals
-     * what has been freed.
+     * OnBatchesCompleted() on whichever thread completes a batch, with the
+     * cumulative charged flush-memory bytes whose buffers the finished batches
+     * have actually freed, and the flush's total charge. The caller returns
+     * exactly that much flush memory quota: release equals what has been
+     * freed.
      *
      * The callback must be safe to run from any completion context (a
      * storage callback thread, the flush coroutine, or a cc shard via the
@@ -390,10 +479,10 @@ struct SyncPutAllData : public Poolable
               const std::function<void()> *resume_fn);
 
     /**
-     * @brief The single completion call for one partition (success or
-     * failure): folds its byte weight into the flush's progress, hands the
-     * corresponding memory quota back through the progress callback, and
-     * wakes the PutAll waiter when the last partition lands.
+     * @brief The single completion call for a batch (written or not): adds its
+     * bytes to the flush's progress, hands the corresponding memory quota back
+     * through the progress callback, and wakes the PutAll waiter after the
+     * last batch.
      *
      * The quota is released here, on the completing thread, rather than by
      * waking the waiter to do it: mux_ serializes concurrent completions
@@ -405,18 +494,20 @@ struct SyncPutAllData : public Poolable
      * which lives on the waiter's frame, is still alive whenever the
      * callback runs.
      *
-     * @param done_bytes The serialized bytes the partition carried.
+     * @param batches How many batches are complete: more than one if a
+     * partition gives up those it has not sent.
+     * @param freed_bytes The charged bytes that they have freed.
      */
-    void OnPartitionCompleted(uint64_t done_bytes)
+    void OnBatchesCompleted(size_t batches, uint64_t freed_bytes)
     {
         std::unique_lock<bthread::Mutex> lk(mux_);
-        completed_partitions_++;
-        completed_bytes_ += done_bytes;
+        completed_batches_ += batches;
+        completed_bytes_ += freed_bytes;
         if (progress_fn_ != nullptr)
         {
             (*progress_fn_)(completed_bytes_, total_bytes_);
         }
-        if (completed_partitions_ >= total_partitions_)
+        if (completed_batches_ >= total_batches_)
         {
             if (resume_fn_ && waiting_.load(std::memory_order_acquire))
             {
@@ -438,14 +529,15 @@ struct SyncPutAllData : public Poolable
     mutable bthread::Mutex mux_;
     bthread::ConditionVariable cv_;
 
-    // fields for per-partition coordination
     std::vector<PartitionFlushState *> partition_states_;
-    int32_t completed_partitions_{0};
-    int32_t total_partitions_{0};
-    // Serialized-byte progress mirror of the two counters above, passed to
-    // progress_fn_ as the weights for proportional quota release. Guarded by
-    // mux_ like the partition counters. total_bytes_ is written once before
-    // the sends start and is immutable while anyone waits.
+    /** Batches reported so far. Guarded by mux_. */
+    size_t completed_batches_{0};
+    /** Batches of all partitions. Set before the first one is sent. */
+    size_t total_batches_{0};
+    // Progress in charged bytes, passed to progress_fn_ for the proportional
+    // release of the quota. completed_bytes_ is guarded by mux_; total_bytes_
+    // is written once before the sends start and is immutable while anyone
+    // waits.
     uint64_t completed_bytes_{0};
     uint64_t total_bytes_{0};
 
@@ -551,75 +643,8 @@ struct SyncConcurrentRequest : public Poolable
 };
 
 /**
- * @brief Represents a single batch request for a partition
- */
-struct PartitionBatchRequest
-{
-    std::vector<std::string_view> key_parts;
-    std::vector<std::string_view> record_parts;
-    std::vector<uint64_t> records_ts;
-    std::vector<uint64_t> records_ttl;
-    std::vector<size_t> record_tmp_mem_area;
-    std::vector<WriteOpType> op_types;
-    uint16_t parts_cnt_per_key;
-    uint16_t parts_cnt_per_record;
-
-    PartitionBatchRequest() = default;
-
-    PartitionBatchRequest(std::vector<std::string_view> &&keys,
-                          std::vector<std::string_view> &&records,
-                          std::vector<uint64_t> &&ts,
-                          std::vector<uint64_t> &&ttl,
-                          std::vector<size_t> &&record_tmp_mem_area,
-                          std::vector<WriteOpType> &&ops,
-                          uint16_t key_parts_count,
-                          uint16_t record_parts_count)
-        : key_parts(std::move(keys)),
-          record_parts(std::move(records)),
-          records_ts(std::move(ts)),
-          records_ttl(std::move(ttl)),
-          record_tmp_mem_area(std::move(record_tmp_mem_area)),
-          op_types(std::move(ops)),
-          parts_cnt_per_key(key_parts_count),
-          parts_cnt_per_record(record_parts_count)
-    {
-    }
-
-    void Clear()
-    {
-        key_parts.clear();
-        key_parts.shrink_to_fit();
-        record_parts.clear();
-        record_parts.shrink_to_fit();
-        records_ts.clear();
-        records_ts.shrink_to_fit();
-        records_ttl.clear();
-        records_ttl.shrink_to_fit();
-        record_tmp_mem_area.clear();
-        record_tmp_mem_area.shrink_to_fit();
-        op_types.clear();
-        op_types.shrink_to_fit();
-        parts_cnt_per_key = 1;
-        parts_cnt_per_record = 1;
-    }
-
-    void Reset(uint16_t key_parts_count,
-               uint16_t record_parts_count,
-               size_t record_cnt)
-    {
-        Clear();
-        parts_cnt_per_key = key_parts_count;
-        parts_cnt_per_record = record_parts_count;
-        key_parts.reserve(key_parts_count * record_cnt);
-        record_parts.reserve(record_parts_count * record_cnt);
-        records_ts.reserve(record_cnt);
-        records_ttl.reserve(record_cnt);
-        record_tmp_mem_area.reserve(record_cnt * 2);
-        op_types.reserve(record_cnt);
-    }
-};
-/**
- * @brief Wrapper for partition callback data that includes global coordinator
+ * @brief What the completion of a partition's batch needs to know. One per
+ * partition and flush; it serves the batches in turn.
  */
 struct PartitionCallbackData : public Poolable
 {
@@ -627,6 +652,13 @@ struct PartitionCallbackData : public Poolable
     SyncPutAllData *global_coordinator;
     std::string_view table_name;
     PartitionBatchRequest inflight_batch;
+    /** The data shard that holds the partition. */
+    uint32_t data_shard_id_{UINT32_MAX};
+    /**
+     * Where the partition waits for its turn before each batch; null if it
+     * sends the next batch as soon as the one before is written.
+     */
+    BatchWriteLine *write_line_{nullptr};
 
     PartitionCallbackData()
         : partition_state(nullptr), global_coordinator(nullptr), table_name("")
@@ -640,15 +672,16 @@ struct PartitionCallbackData : public Poolable
         partition_state = ps;
         global_coordinator = gc;
         table_name = tn;
+        data_shard_id_ = UINT32_MAX;
+        write_line_ = nullptr;
     }
 
     void Clear() override
     {
-        partition_state = nullptr;
-        global_coordinator = nullptr;
-        table_name = "";
+        Reset(nullptr, nullptr, "");
     }
 };
+
 /**
  * Generic synchronous callback adapter invoked by closures to signal
  * completion.
@@ -3050,8 +3083,9 @@ void SyncConcurrentRequestCallback(void *data,
 /**
  * Callback for per-partition batch operations in concurrent PutAll.
  *
- * Handles the completion of a single batch for a partition and chains
- * to the next batch if available, or marks the partition as completed.
+ * Handles the completion of a single batch of a partition: lets the next batch
+ * go out, then frees the records of this one and marks their cc entries as
+ * saved. After a failure the partition sends nothing more.
  */
 void PartitionBatchCallback(void *data,
                             ::google::protobuf::Closure *closure,

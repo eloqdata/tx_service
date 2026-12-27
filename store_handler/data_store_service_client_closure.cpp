@@ -522,7 +522,7 @@ void SyncConcurrentRequestCallback(void *data,
 void SyncPutAllData::Wait()
 {
     std::unique_lock<bthread::Mutex> lk(mux_);
-    while (completed_partitions_ < total_partitions_)
+    while (completed_batches_ < total_batches_)
     {
         cv_.wait(lk);
     }
@@ -537,7 +537,7 @@ void SyncPutAllData::Wait(const std::function<void()> *yield_fn,
         return;
     }
     std::unique_lock<bthread::Mutex> lk(mux_);
-    while (completed_partitions_ < total_partitions_)
+    while (completed_batches_ < total_batches_)
     {
         waiting_.store(true, std::memory_order_release);
         lk.unlock();
@@ -590,51 +590,51 @@ void SyncConcurrentRequest::WaitForAll()
 }
 
 /**
- * @brief Ends a partition's flush after its last write, whether the writes
- * succeeded or not: frees its records and then reports it complete, so that the
- * flush memory quota it returns is memory that is already free.
+ * @brief Ends a batch that has been written: frees its records, marks their cc
+ * entries as saved and then reports the batch complete, so that the flush
+ * memory quota it returns is memory that is already free.
  *
  * On a worker thread this goes on after the call has returned.
  *
- * @param partition_state The partition. PutAll may reuse it as soon as it is
- * reported complete.
- * @param global_coordinator Where the partition is reported complete.
+ * @param batch The batch's records; null if the flush frees them at its end.
+ * @param global_coordinator Where the batch is reported. PutAll may reuse the
+ * batch's partition as soon as all batches have been.
  */
-static void FinishPartition(PartitionFlushState *partition_state,
-                            SyncPutAllData *global_coordinator)
+static void FinishBatch(BatchRecords *batch, SyncPutAllData *global_coordinator)
 {
-    auto finish = [partition_state, global_coordinator]
+    if (batch == nullptr)
     {
-        const uint64_t freed_bytes =
-            partition_state->ReleaseFlushRecordsMemory();
-        if (partition_state->IsFailed() ||
-            !partition_state->ckpt_ts_update_.has_value())
+        global_coordinator->OnBatchesCompleted(1, 0);
+        return;
+    }
+
+    auto finish = [batch, global_coordinator]
+    {
+        const uint64_t freed_bytes = batch->ReleaseMemory();
+        if (!batch->ckpt_ts_update_.has_value())
         {
-            // Nothing to publish: no cc entries were collected, or their
-            // values are not durable.
-            global_coordinator->OnPartitionCompleted(freed_bytes);
+            global_coordinator->OnBatchesCompleted(1, freed_bytes);
             return;
         }
 
-        // Publish the ckpt ts of the cc entries it carried before reporting
-        // completion, so those entries become evictable now instead of when the
-        // slowest sibling partition in the same flush task lands. The request
+        // Publish the ckpt ts of the batch's cc entries, so that they become
+        // evictable now instead of when the whole flush is written. The request
         // was constructed and its completion hook armed when the partition was
         // set up; this only hands it to the shards, chained rather than waited
         // on because this may run on a storage completion thread, which must
-        // not block on cc shards. The hook reports the partition complete once
+        // not block on cc shards. The hook reports the batch complete once
         // every shard has applied.
         auto *local_shards = txservice::Sharder::Instance().GetLocalCcShards();
 
-        auto *update = &partition_state->ckpt_ts_update_.value();
-        auto it = partition_state->ckpt_ts_entries_.begin();
-        const auto end = partition_state->ckpt_ts_entries_.end();
+        auto *update = &batch->ckpt_ts_update_.value();
+        auto it = batch->ckpt_ts_entries_.begin();
+        const auto end = batch->ckpt_ts_entries_.end();
         while (it != end)
         {
             const uint16_t core_id = static_cast<uint16_t>(it->first);
             // Advance before publishing: the final shard may complete the
-            // request immediately and wake PutAll, which can recycle
-            // partition_state while EnqueueToCcShard returns.
+            // request immediately and wake PutAll, which can recycle the
+            // partition while EnqueueToCcShard returns.
             const bool is_last = ++it == end;
             local_shards->EnqueueToCcShard(core_id, update);
             if (is_last)
@@ -643,7 +643,45 @@ static void FinishPartition(PartitionFlushState *partition_state,
             }
         }
     };
-    RunInSlices(partition_state->flush_records_.size(), std::move(finish));
+    RunInSlices(batch->records_.size(), std::move(finish));
+}
+
+/**
+ * @brief Ends a partition after a batch has failed: frees the records of that
+ * batch and of those that will not be sent any more, and reports them all
+ * complete. Their cc entries stay unsaved.
+ *
+ * On a worker thread this goes on after the call has returned.
+ *
+ * @param partition_state The partition. No batch of it is in flight, and no
+ * further one is sent.
+ * @param global_coordinator Where the batches are reported.
+ */
+static void AbandonPartition(PartitionFlushState *partition_state,
+                             SyncPutAllData *global_coordinator)
+{
+    const size_t batch_cnt = 1 + partition_state->PendingBatchCount();
+    size_t record_cnt = 0;
+    for (size_t i = partition_state->written_batches_;
+         i < partition_state->batch_records_.size();
+         ++i)
+    {
+        record_cnt += partition_state->batch_records_[i].records_.size();
+    }
+    RunInSlices(record_cnt,
+                [partition_state, global_coordinator, batch_cnt]
+                {
+                    uint64_t freed_bytes = 0;
+                    for (size_t i = partition_state->written_batches_;
+                         i < partition_state->batch_records_.size();
+                         ++i)
+                    {
+                        freed_bytes +=
+                            partition_state->batch_records_[i].ReleaseMemory();
+                    }
+                    global_coordinator->OnBatchesCompleted(batch_cnt,
+                                                           freed_bytes);
+                });
 }
 
 void PartitionBatchCallback(void *data,
@@ -654,43 +692,44 @@ void PartitionBatchCallback(void *data,
     auto *callback_data = reinterpret_cast<PartitionCallbackData *>(data);
     auto *partition_state = callback_data->partition_state;
     auto *global_coordinator = callback_data->global_coordinator;
+    BatchWriteLine *line = callback_data->write_line_;
 
     // Check if the batch failed
     if (result.error_code() != remote::DataStoreError::NO_ERROR)
     {
         partition_state->MarkFailed(result);
+        if (line != nullptr)
+        {
+            line->Finish(callback_data, /*has_more=*/false);
+        }
         // The partition sends nothing more, no matter how many batches never
         // went out.
-        FinishPartition(partition_state, global_coordinator);
+        AbandonPartition(partition_state, global_coordinator);
         return;
     }
 
-    // Try to get the next batch for this partition
-    PartitionBatchRequest &next_batch = callback_data->inflight_batch;
-    if (partition_state->GetNextBatch(next_batch))
+    BatchRecords *written = nullptr;
+    if (!partition_state->batch_records_.empty())
     {
-        // Send the next batch
-        BatchWriteRecordsClosure *batch_closure =
-            static_cast<BatchWriteRecordsClosure *>(closure);
-        uint32_t data_shard_id = batch_closure->ShardId();
-        client.BatchWriteRecords(callback_data->table_name,
-                                 partition_state->partition_id,
-                                 data_shard_id,
-                                 std::move(next_batch.key_parts),
-                                 std::move(next_batch.record_parts),
-                                 std::move(next_batch.records_ts),
-                                 std::move(next_batch.records_ttl),
-                                 std::move(next_batch.op_types),
-                                 true,  // skip_wal
-                                 callback_data,
-                                 PartitionBatchCallback,
-                                 next_batch.parts_cnt_per_key,
-                                 next_batch.parts_cnt_per_record);
+        written =
+            &partition_state->batch_records_[partition_state->written_batches_];
     }
-    else
+    ++partition_state->written_batches_;
+
+    // The next write starts first, so that the store has work while this batch
+    // is being freed. PutAll cannot end meanwhile, since this batch has not
+    // been reported yet.
+    const bool has_more = partition_state->PendingBatchCount() > 0;
+    if (line != nullptr)
     {
-        FinishPartition(partition_state, global_coordinator);
+        line->Finish(callback_data, has_more);
     }
+    else if (has_more)
+    {
+        client.SendNextBatch(callback_data);
+    }
+
+    FinishBatch(written, global_coordinator);
 }
 
 void FetchDatabaseCallback(void *data,
@@ -1896,40 +1935,53 @@ void PartitionFlushState::AddCkptTsEntry(const txservice::DataSyncTask *task,
         assert(ckpt_ts_task_->node_group_term_ == task->node_group_term_);
         assert(ckpt_ts_task_->table_name_ == task->table_name_);
     }
-    ckpt_ts_entries_[core_idx].emplace_back(cce, commit_ts, post_flush_size);
+    batch_records_.back().ckpt_ts_entries_[core_idx].emplace_back(
+        cce, commit_ts, post_flush_size);
 }
 
-void PartitionFlushState::ArmCkptTsUpdate(SyncPutAllData *sync_putall)
+void PartitionFlushState::ArmCkptTsUpdates(SyncPutAllData *sync_putall)
 {
     assert(sync_putall != nullptr);
-    if (ckpt_ts_entries_.empty())
+    for (BatchRecords &batch : batch_records_)
     {
-        assert(ckpt_ts_task_ == nullptr);
-        return;
+        if (batch.ckpt_ts_entries_.empty())
+        {
+            continue;
+        }
+        assert(ckpt_ts_task_ != nullptr);
+        batch.ckpt_ts_update_.emplace(ckpt_ts_task_->node_group_id_,
+                                      ckpt_ts_task_->node_group_term_,
+                                      ckpt_ts_task_->table_name_,
+                                      batch.ckpt_ts_entries_);
+        // The armed hook runs after the batch's buffers were freed
+        // (FinishBatch frees before enqueueing this request), so reporting the
+        // batch's full charge is accurate.
+        const uint64_t freed_bytes = batch.charged_mem_bytes_;
+        batch.ckpt_ts_update_->SetOnFinished(
+            [sync_putall, freed_bytes]
+            { sync_putall->OnBatchesCompleted(1, freed_bytes); });
     }
-    assert(ckpt_ts_task_ != nullptr);
-    ckpt_ts_update_.emplace(ckpt_ts_task_->node_group_id_,
-                            ckpt_ts_task_->node_group_term_,
-                            ckpt_ts_task_->table_name_,
-                            ckpt_ts_entries_);
-    // The armed hook runs after the partition's buffers were freed
-    // (FinishPartition frees before enqueueing this request), so reporting the
-    // partition's full charge is accurate.
-    const uint64_t done_bytes = charged_mem_bytes_;
-    ckpt_ts_update_->SetOnFinished(
-        [sync_putall, done_bytes]
-        { sync_putall->OnPartitionCompleted(done_bytes); });
 }
 
-uint64_t PartitionFlushState::ReleaseFlushRecordsMemory()
+uint64_t PartitionFlushState::ChargedBytes() const
+{
+    uint64_t bytes = 0;
+    for (const BatchRecords &batch : batch_records_)
+    {
+        bytes += batch.charged_mem_bytes_;
+    }
+    return bytes;
+}
+
+uint64_t BatchRecords::ReleaseMemory()
 {
     size_t released = 0;
-    for (txservice::FlushRecord *rec : flush_records_)
+    for (txservice::FlushRecord *rec : records_)
     {
         rec->ReleaseMemory();
         EndFreeSlice(++released);
     }
-    flush_records_.clear();
+    records_.clear();
     const uint64_t freed = charged_mem_bytes_;
     charged_mem_bytes_ = 0;
     return freed;

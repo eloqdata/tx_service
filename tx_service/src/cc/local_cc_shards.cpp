@@ -6349,7 +6349,7 @@ void LocalCcShards::FlushDataImpl(FlushDataTask *cur_work,
         }
     };
 
-    // Progressive quota release pairs with per-partition ckpt-ts publication:
+    // Progressive quota release pairs with per-batch ckpt-ts publication:
     // it only makes sense when partial-batch progress is actionable. For
     // stores that defer durability to PersistKV, or MVCC flushes whose archive
     // writes follow PutAll, nothing downstream can act on base-partition
@@ -6485,7 +6485,7 @@ void LocalCcShards::FlushDataImpl(FlushDataTask *cur_work,
         }
     }
 
-    // Non-MVCC EloqStore publishes ckpt ts per partition from
+    // Non-MVCC EloqStore publishes ckpt ts per write batch from
     // PartitionBatchCallback. Stores requiring PersistKV, and all MVCC
     // flushes, publish in the deferred block above after the full durability
     // boundary. In either path, UpdateCceCkptTsCc tells each affected shard's
@@ -6496,11 +6496,11 @@ void LocalCcShards::FlushDataImpl(FlushDataTask *cur_work,
 
     // Free every remaining flush buffer before returning the remainder of the
     // quota, so the release below never precedes the memory it stands for:
-    // the interleaving vectors (holding the husks of records the partitions
-    // already freed), the records the per-partition path did not cover --
+    // the interleaving vectors (holding the husks of records the batches
+    // already freed), the records the per-batch path did not cover --
     // lower-term discards, deferred and failed shares -- and the archive and
     // move-base vectors. This matters most for stores that defer publication
-    // to PersistKV, where no per-partition release happened and the remainder
+    // to PersistKV, where no per-batch release happened and the remainder
     // is the task's whole share. Nothing past this point reads the vectors:
     // the deferred publication block and the MarkDataStoreWrite scan above
     // are their last readers, and PostProcessFlushTaskEntries and task
@@ -6516,7 +6516,7 @@ void LocalCcShards::FlushDataImpl(FlushDataTask *cur_work,
     }
 
     // notify waiting data sync scan thread
-    // Whatever the per-partition reports did not cover -- a failed or skipped
+    // Whatever the per-batch reports did not cover -- a failed or skipped
     // PutAll, or integer division remainder.
     data_sync_mem_controller_.Release(
         quota_progress.data_sync_worker_id_,

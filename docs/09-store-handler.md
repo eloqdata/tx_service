@@ -123,11 +123,11 @@ them through `PutAll`. Some backends stage these batches without making them
 independently durable. When `NeedPersistKV` is true, `PersistKV` is the required
 barrier after all batches for the checkpoint have completed.
 
-EloqStore batch completion establishes durability, so non-MVCC flushes may
-publish entry checkpoint timestamps per completed partition. RocksDB-backed
-batches require `PersistKV`; MVCC also requires archive writes before entries
-count as flushed and become evictable. Lower-term tasks in a merged flush are excluded
-from both datastore work and checkpoint publication. NG checkpoint timestamps
+EloqStore batch completion establishes durability, so non-MVCC flushes publish
+entry checkpoint timestamps per written batch. RocksDB-backed batches require
+`PersistKV`; MVCC also requires archive writes before entries count as flushed
+and become evictable. Lower-term tasks in a merged flush are excluded from both
+datastore work and checkpoint publication. NG checkpoint timestamps
 and WAL truncation still wait for the entire included round to succeed.
 
 A flush during leader recovery stores a deleted object with the delete's commit
@@ -160,17 +160,38 @@ This distinction between entry-level progress and the NG-wide truncation
 boundary is the central contract between `DataStoreHandler` and the durability
 layer.
 
-Each completed partition relinquishes its record buffers before reporting the
-freed memory to data-sync admission. Buffers still needed by the flush round
-retain their quota until their consumers finish, including on failure paths.
+If batches are durable by themselves, each relinquishes its record buffers
+before reporting the freed memory to data-sync admission. Buffers still needed
+by the flush round retain their quota until their consumers finish, including on
+failure paths. After a failed batch its partition sends nothing more, and frees
+the records of the batches that were not sent.
+
+A core of the store has a fixed share of the disk, so partitions written at the
+same time would all end late and at about the same time, and nothing would become
+evictable until then. Two rules keep memory coming back steadily, whether a core
+has few large partitions or many small ones:
+
+- Such a batch holds up to 16 MB instead of 64 MB.
+- Two batches per core of the store are in flight at a time
+  (`ckpt_batch_writes_per_core`; 0 turns the limit off). The other partitions
+  wait in a line (`BatchWriteLine`), first those of the flush that came first;
+  partitions of one flush take turns.
+
+It is two batches, of different partitions, because the store does not write a
+partition while it compacts it, which can take many seconds. EloqStore compacts
+one partition per core at a time, so the second batch still gets through.
+
+Flushes whose entries can only be published at their end (RocksDB, MVCC) have
+nothing to gain from this: they send one batch of up to 64 MB per partition at
+once.
 
 EloqStore reports finished writes on the bthread workers, which serve requests
 too, and copying or freeing a write's records takes milliseconds: up to 60 ms to
-copy a batch of 64 MB. A partition's first batch is copied by the checkpoint
-thread, every further one by a worker, since it is sent when the one before has
+copy a batch of 64 MB. A batch that goes out at once is copied by the checkpoint
+thread, every other one by a worker, since it is sent when the one before has
 been reported. On a worker the records of a write are therefore copied and freed
 by a bthread of their own, in slices with other work in between (`RunInSlices`).
-Other threads do it at once. The partition is reported complete once its record
+Other threads do it at once. The batch is reported complete once its record
 buffers are free; the copy that EloqStore made of them may be freed a little
 later.
 
@@ -235,7 +256,8 @@ term writable again.
 | Requests for a `Starting` shard wait on its waiting list | `store_handler/eloq_data_store_service/data_store_service.h`; `store_handler/eloq_data_store_service/data_store_service.cpp` |
 | The client retries at once only when the shard is reachable, and binds data shards to NG leaders by term | `store_handler/data_store_service_client.h`; `store_handler/data_store_service_client.cpp`; `store_handler/data_store_service_client_closure.h`; `store_handler/eloq_data_store_service/data_store_service_config.cpp` |
 | One EloqStore hosts every data shard the node leads, and sweeps only the partitions of the shard a request names | `store_handler/eloq_data_store_service/eloq_store_data_store_factory.h`; `store_handler/eloq_data_store_service/eloq_store_data_store.h`; `store_handler/eloq_data_store_service/eloq_store_data_store.cpp`; `store_handler/eloq_data_store_service/data_store.h` |
-| A write's records are copied and freed in slices on a worker, a partition's record buffers before it is reported complete | `store_handler/eloq_data_store_service/sliced_work.h`; `store_handler/data_store_service_client_closure.cpp`; `store_handler/eloq_data_store_service/eloq_store_data_store.cpp`; `tx_service/tests/CheckpointFlush-Test.cpp` |
+| Batches that are durable by themselves free their records one after another, a few per core of the store at a time | `store_handler/batch_write_line.h`; `store_handler/batch_write_line.cpp`; `store_handler/data_store_service_client.cpp` (`PutAllImpl`); `store_handler/data_store_service_client_closure.cpp` (`PartitionBatchCallback`); `tx_service/tests/CheckpointFlush-Test.cpp` |
+| A write's records are copied and freed in slices on a worker, a batch's record buffers before it is reported complete | `store_handler/eloq_data_store_service/sliced_work.h`; `store_handler/data_store_service_client_closure.cpp`; `store_handler/eloq_data_store_service/eloq_store_data_store.cpp`; `tx_service/tests/CheckpointFlush-Test.cpp` |
 | Embedded RocksDB implements the same handler contract without DSS transport | `store_handler/rocksdb_handler.h`; `store_handler/rocksdb_handler.cpp` |
 | Checkpoint data sync depends on `PutAll` and the optional persistence barrier | `tx_service/src/cc/local_cc_shards.cpp`; `tx_service/include/data_sync_task.h`; `tx_service/src/data_sync_task.cpp`; `tx_service/src/checkpointer.cpp` |
 | Cache-miss requests are coalesced, retained across retry, and safely recycled or destroyed | `tx_service/include/cc/cc_req_misc.h`; `tx_service/src/cc/cc_req_misc.cpp`; `tx_service/include/cc/cc_shard.h`; `tx_service/src/cc/cc_shard.cpp` |

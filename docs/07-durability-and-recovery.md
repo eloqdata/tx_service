@@ -68,11 +68,11 @@ non-truncatable task prevents the affected checkpoint round from advancing the
 log-truncation boundary.
 
 Entry checkpoint timestamps advance at the complete backend durability
-boundary. Non-MVCC EloqStore flushes publish each durable partition; RocksDB
-backends wait for `PersistKV`, and MVCC also waits for archive writes. A merged
-flush retains only the newest represented term for each NG, so discarded
-lower-term writes cannot publish checkpoint state. Split-child flushes update
-entries on their source range's owning shard.
+boundary. Non-MVCC EloqStore flushes publish each write batch, since the store
+makes it durable by itself; RocksDB backends wait for `PersistKV`, and MVCC also
+waits for archive writes. A merged flush retains only the newest represented
+term for each NG, so discarded lower-term writes cannot publish checkpoint
+state. Split-child flushes update entries on their source range's owning shard.
 
 Clean entries can be evicted after their checkpoint state is published. The NG
 checkpoint timestamp and log-truncation boundary advance only after every
@@ -92,8 +92,10 @@ while earlier buffers of the same worker are being flushed. Buffers of different
 workers are never flushed as one, because a task finishes only when its whole
 flush has, and a core's next checkpoint starts only after its last one.
 
-Flush quota represents resident scan buffers. A completed partition releases
-quota only after freeing the key and payload allocations it owns; shared
+Flush quota represents resident scan buffers. A written batch releases quota
+only after freeing the key and payload allocations it owns, and only a few
+batches per core are written at a time, so that quota comes back steadily
+([09-store-handler.md](09-store-handler.md#checkpoint-durability)); shared
 metadata and deferred buffers remain charged until the round releases them.
 This keeps admission accounting bounded by memory actually retained across
 successful, failed, and deferred writes.

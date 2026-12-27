@@ -285,6 +285,7 @@ SET(DATA_SUBSTRATE_SOURCES
 if(WITH_DATA_STORE STREQUAL "ELOQDSS_ROCKSDB" OR WITH_DATA_STORE STREQUAL "ELOQDSS_ROCKSDB_CLOUD_S3" OR WITH_DATA_STORE STREQUAL "ELOQDSS_ROCKSDB_CLOUD_GCS")
     SET(DATA_SUBSTRATE_SOURCES ${DATA_SUBSTRATE_SOURCES}
         store_handler/data_store_service_client.cpp
+        store_handler/batch_write_line.cpp
         store_handler/data_store_service_client_closure.cpp
         store_handler/data_store_service_scanner.cpp
         store_handler/store_util.cpp
@@ -316,6 +317,7 @@ if(WITH_DATA_STORE STREQUAL "ELOQDSS_ROCKSDB" OR WITH_DATA_STORE STREQUAL "ELOQD
 elseif(WITH_DATA_STORE STREQUAL "ELOQDSS_ELOQSTORE")
     SET(DATA_SUBSTRATE_SOURCES ${DATA_SUBSTRATE_SOURCES}
         store_handler/data_store_service_client.cpp
+        store_handler/batch_write_line.cpp
         store_handler/data_store_service_client_closure.cpp
         store_handler/data_store_service_scanner.cpp
         store_handler/store_util.cpp
