@@ -5188,6 +5188,15 @@ void LocalCcShards::DataSyncForHashPartition(
         data_sync_task->flight_task_cnt_ += 1;
     }
 
+    // The next scan skips the pages without a change after data_sync_ts_. A
+    // standby takes data_sync_ts_ from the primary, whose clock may be ahead.
+    // So that a write after this scan gets a later timestamp in any case, even
+    // if this node becomes the leader at once, its clock must not be behind.
+    if (data_sync_task->data_sync_ts_ != UINT64_MAX)
+    {
+        UpdateTsBase(data_sync_task->data_sync_ts_ + 1);
+    }
+
     for (size_t i = 0; i < partition_number_this_core;
          i += partition_number_per_scan)
     {

@@ -3892,7 +3892,7 @@ public:
                                 size_t scan_batch_size,
                                 uint64_t txn,
                                 bool include_persisted_data,
-                                bool previous_ckpt_ts,
+                                uint64_t previous_ckpt_ts,
                                 std::function<bool(size_t hash_code)> filter,
                                 uint64_t schema_version = 0)
         : scan_heap_is_full_(false),

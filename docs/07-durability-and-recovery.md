@@ -61,6 +61,14 @@ for change data capture. Data-sync tasks then scan dirty entries on their owner
 shards, materialize base rows and archives, and flush them through
 `DataStoreHandler`.
 
+A scan skips the pages without a change since the last checkpoint of its range
+or, for a hash-partitioned table, of its core. A page remembers the latest
+commit timestamp of its entries (`CcPage::last_dirty_commit_ts_`), so every
+commit has to update it. Since the timestamps of a standby's checkpoints come
+from the primary's clock, a scan of a hash-partitioned table first moves the
+node's clock past the checkpoint timestamp: a write after the scan gets a later
+timestamp even if the node becomes the leader.
+
 For backends where batch writes are only staged, `PersistKV` is the durability
 barrier. Entry checkpoint timestamps and the NG checkpoint watermark cannot be
 published as durable until that barrier succeeds. A failed, skipped, or

@@ -938,11 +938,6 @@ public:
                 // Early return logic for read-write command.
                 if (req.apply_and_commit_)
                 {
-                    if (s_obj_exist)
-                    {
-                        --TemplateCcMap<KeyT, ValueT, false, false>::
-                            normal_obj_sz_;
-                    }
                     cce->payload_.cur_payload_ = nullptr;
                     const uint64_t commit_ts = std::max(
                         {cce->CommitTs() + 1, req.TxTs(), shard_->Now()});
@@ -969,6 +964,7 @@ public:
                     cce->SetCommitTsPayloadStatus(commit_ts,
                                                   RecordStatus::Deleted);
                     this->OnCommittedUpdate(cce, was_dirty);
+                    OnObjectWritten(cce, ccp, s_obj_exist);
                     // Release and try to recycle the lock.
                     assert(acquired_lock != LockType::NoLock);
                     ReleaseCceLock(
@@ -2873,12 +2869,9 @@ private:
             if (!cmd.ProceedOnNonExistentObject())
             {
                 // The command needs an object. Only the expired one is removed.
-                if (existed)
-                {
-                    --TemplateCcMap<KeyT, ValueT, false, false>::normal_obj_sz_;
-                }
                 payload = nullptr;
                 commit(RecordStatus::Deleted);
+                OnObjectWritten(cce, ccp, existed);
                 obj_result.rec_status_ = RecordStatus::Deleted;
                 obj_result.commit_ts_ = cce->CommitTs();
                 obj_result.lock_ts_ = shard_->Now();
@@ -2991,6 +2984,10 @@ private:
      * @brief Updates what the map and the page know about an object after a
      * command has changed and committed it: the newest unsaved change, the
      * number of objects, the earliest expiry, and the page of a large object.
+     *
+     * Every commit must end here or do the same: a checkpoint scan skips the
+     * pages without a change since the last checkpoint, so a change that the
+     * page does not know of is not saved.
      * @param cce The entry, with its new value, status and commit timestamp.
      * @param ccp The entry's page.
      * @param existed Whether the object existed before the command.

@@ -27,7 +27,8 @@
  * shortcut only: the tests run the same random commands on two maps, one of
  * which has a watched key, so that its writes take the lock. The results, the
  * entries, the bookkeeping of the maps and the messages to a standby must be
- * the same after every command.
+ * the same after every command. Another test checks that a checkpoint scan,
+ * which skips pages by that bookkeeping, finds what the commands changed.
  */
 #include <algorithm>
 #include <array>
@@ -409,6 +410,40 @@ public:
         }
     }
 
+    /**
+     * @brief Runs a checkpoint scan.
+     * @param map The map to scan.
+     * @param last_ckpt_ts The timestamp of the last checkpoint.
+     * @return The keys to save and whether each still has an object.
+     */
+    std::map<int, bool> Scan(RegisterMap &map, uint64_t last_ckpt_ts)
+    {
+        HashPartitionDataSyncScanCc req(table_,
+                                        UINT64_MAX - 1,
+                                        kNodeGroup,
+                                        kTerm,
+                                        /*scan_batch_size=*/1024,
+                                        ++last_txn_,
+                                        /*include_persisted_data=*/false,
+                                        last_ckpt_ts,
+                                        nullptr);
+        static_cast<CcMap &>(map).Execute(req);
+        REQUIRE_FALSE(req.IsError());
+        REQUIRE(req.IsDrained());
+        std::map<int, bool> found;
+        for (size_t i = 0; i < req.accumulated_scan_cnt_; ++i)
+        {
+            const FlushRecord &rec = req.DataSyncVec()[i];
+            const TxKey key = rec.Key();
+            REQUIRE(
+                found
+                    .try_emplace(std::get<0>(key.GetKey<TestKey>()->Tuple()),
+                                 rec.payload_status_ == RecordStatus::Normal)
+                    .second);
+        }
+        return found;
+    }
+
     /** Marks the key's value as saved in the store. */
     static void Save(RegisterMap &map, int key)
     {
@@ -640,5 +675,62 @@ TEST_CASE("A write without the key's lock does the same as one with it",
     // Every command but the one that changes nothing has changed something.
     REQUIRE(modified.size() == kOps - 1);
     REQUIRE(expired > 100);
+}
+
+TEST_CASE("A checkpoint scan finds every change since the last checkpoint",
+          "[object-write][checkpoint]")
+{
+    // The scan yields by time; here it has to end in one go.
+    const uint32_t yield_time = FLAGS_hash_partition_ckpt_scan_yield_time_us;
+    FLAGS_hash_partition_ckpt_scan_yield_time_us = 60'000'000;
+    const bool with_lock = GENERATE(false, true);
+    CAPTURE(with_lock);
+    LeaderShard node;
+    // Without a data store a deleted object would count as saved at once.
+    txservice_skip_kv = false;
+    RegisterMap &map = with_lock ? *node.watched_ : *node.free_;
+    constexpr int kKeys = 90;
+    constexpr int kExpired = 3;   ///< A key whose object has expired.
+    constexpr int kChanged = 80;  ///< A key on another page.
+    if (with_lock)
+    {
+        node.Watch(kExpired);
+        node.Watch(kChanged);
+    }
+    const uint64_t now_ms = LocalCcShards::ClockTsInMillseconds();
+    uint64_t tx_ts = LocalCcShards::ClockTs() + 3'600'000'000ULL;
+    for (int key = 0; key < kKeys; ++key)
+    {
+        const bool expires = key == kExpired;
+        node.Run(map,
+                 Step{key,
+                      expires ? Op::SetEx : Op::Set,
+                      key,
+                      expires ? now_ms - 1000 : UINT64_MAX,
+                      tx_ts += 10,
+                      false});
+    }
+    RegisterPage *changed_page = LeaderShard::Entry(map, kChanged).second;
+    REQUIRE(LeaderShard::Entry(map, kExpired).second != changed_page);
+    REQUIRE(node.Scan(map, 0).size() == size_t(kKeys));
+    for (int key = 0; key < kKeys; ++key)
+    {
+        LeaderShard::Save(map, key);
+    }
+    const uint64_t ckpt_ts = tx_ts;
+    REQUIRE(node.Scan(map, ckpt_ts).empty());
+
+    // A command that needs an object finds an expired one and removes it.
+    node.Run(map, Step{kExpired, Op::RPushX, 1, 0, tx_ts += 10, false});
+    REQUIRE(node.Scan(map, ckpt_ts) == std::map<int, bool>{{kExpired, false}});
+
+    node.Run(map, Step{kChanged, Op::Incr, 1, 0, tx_ts += 10, false});
+    REQUIRE(node.Scan(map, ckpt_ts) ==
+            std::map<int, bool>{{kExpired, false}, {kChanged, true}});
+
+    // The scan does not look at the keys of a page without a later change.
+    changed_page->last_dirty_commit_ts_ = ckpt_ts;
+    REQUIRE(node.Scan(map, ckpt_ts) == std::map<int, bool>{{kExpired, false}});
+    FLAGS_hash_partition_ckpt_scan_yield_time_us = yield_time;
 }
 }  // namespace txservice
