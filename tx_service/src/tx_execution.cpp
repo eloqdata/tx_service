@@ -21,7 +21,6 @@
  */
 #include "tx_execution.h"
 
-#include <bit>
 #include <cassert>
 #include <chrono>
 #include <cstdint>
@@ -30,6 +29,7 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/numeric/bits.h"
 #include "cc_protocol.h"
 #include "ccm_scanner.h"
 #include "cluster_scale_log.h"
@@ -348,7 +348,7 @@ void TransactionExecution::ReleaseCatalogsRead()
     LocalCcHandler *local_hd = static_cast<LocalCcHandler *>(cc_handler_);
     while (locked_db_bits_ != 0)
     {
-        auto &locked = locked_db_[std::countr_zero(locked_db_bits_)];
+        auto &locked = locked_db_[absl::countr_zero(locked_db_bits_)];
         local_hd->ReleaseCatalogRead(locked.first, tx_number, commit_ts);
         locked = {};
         // Clear the lowest bit.
