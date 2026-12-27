@@ -117,11 +117,12 @@ Freed memory stays in the process; the allocator does not return it to the kerne
 return it after 10 ms). The checkpoint heaps are filled and freed by every
 checkpoint: if they went back to the kernel in between, a core would return up to
 hundreds of MB in one call and fault all pages in again. So the process does not
-shrink when data are deleted, and it holds the largest size that each core's
-checkpoint heap has had. These add up to more than the flush quota, because the
-cores have their peaks at different times. With `enable_heap_defragment` the
-allocator's default stays, because defragmentation counts on freed memory being
-returned.
+shrink when data are deleted, and the checkpoint heaps take more than the flush
+quota: a block of the allocator that is still partly in use stays with its core,
+and the cores have their peaks at different times. A block that is completely
+free can go to any core, so the peaks do not add up in full. With
+`enable_heap_defragment` the allocator's default stays, because defragmentation
+counts on freed memory being returned.
 
 Flush quota represents resident scan buffers. A written batch releases quota
 only after freeing the key and payload allocations it owns, and only a few
