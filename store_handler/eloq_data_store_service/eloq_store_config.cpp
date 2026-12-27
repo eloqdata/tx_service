@@ -124,15 +124,11 @@ DEFINE_uint64(eloq_store_disk_rate_limit_mbps,
               "limit.");
 DEFINE_uint32(eloq_store_rate_bg_ratio,
               kEloqStoreDefaults.rate_bg_ratio,
-              "Percentage of the disk limits (1 to 99) for background I/O: "
-              "all writes, compaction and garbage collection. Reads of "
-              "clients get the rest, and what the background leaves unused. "
-              "The background never gets more than its share.");
-DEFINE_bool(eloq_store_rate_limit_bg_reads,
-            kEloqStoreDefaults.rate_limit_bg_reads,
-            "Whether reads of compaction and garbage collection count "
-            "against eloq_store_rate_bg_ratio. Turn it off for disks that "
-            "only limit writes.");
+              "Percentage of the disk limits (1 to 99) for writes. Reads of "
+              "clients get the rest, and what writes leave unused. Reads of "
+              "compaction and garbage collection use what the reads of "
+              "clients leave, and at least a tenth of the clients' share. "
+              "Writes never get more than their share.");
 DEFINE_uint64(
     eloq_store_max_processing_time_us,
     20,
@@ -751,12 +747,6 @@ EloqStoreConfig::EloqStoreConfig(const INIReader &config_reader,
             : config_reader.GetInteger("store",
                                        "eloq_store_rate_bg_ratio",
                                        FLAGS_eloq_store_rate_bg_ratio);
-    eloqstore_configs_.rate_limit_bg_reads =
-        !CheckCommandLineFlagIsDefault("eloq_store_rate_limit_bg_reads")
-            ? FLAGS_eloq_store_rate_limit_bg_reads
-            : config_reader.GetBoolean("store",
-                                       "eloq_store_rate_limit_bg_reads",
-                                       FLAGS_eloq_store_rate_limit_bg_reads);
     const uint64_t max_processing_time_us =
         !CheckCommandLineFlagIsDefault("eloq_store_max_processing_time_us")
             ? FLAGS_eloq_store_max_processing_time_us
