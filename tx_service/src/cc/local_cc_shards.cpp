@@ -3948,7 +3948,6 @@ void LocalCcShards::DataSyncForRangePartition(
     bool is_dirty = data_sync_task->is_dirty_;
     bool during_split_range = data_sync_task->during_split_range_;
     bool export_base_table_items = data_sync_task->export_base_table_items_;
-    uint64_t last_sync_ts = 0;
     int64_t ng_term = -1;
     uint64_t tx_number = 0;
     bool need_process = false;
@@ -4027,8 +4026,9 @@ void LocalCcShards::DataSyncForRangePartition(
                 // last sync ts will be continously written into memory. We
                 // cannot rely on last sync ts to determin if there's dirty data
                 // that needs to be flushed.
-                last_sync_ts = is_dirty ? 0 : range_entry->GetLastSyncTs();
-                if (data_sync_task->data_sync_ts_ <= last_sync_ts && !is_dirty)
+                if (data_sync_task->data_sync_ts_ <=
+                        range_entry->GetLastSyncTs() &&
+                    !is_dirty)
                 {
                     outcome = PreCheck::AlreadySynced;
                 }
@@ -4343,8 +4343,6 @@ void LocalCcShards::DataSyncForRangePartition(
         assert(range_entry);
         store_range = range_entry->RangeSlices();
         assert(store_range);
-
-        last_sync_ts = is_dirty ? 0 : range_entry->GetLastSyncTs();
     }
 
     if (table_name.IsBase())
@@ -4360,7 +4358,6 @@ void LocalCcShards::DataSyncForRangePartition(
     std::map<TxKey, int64_t> slices_delta_size;
     ScanSliceDeltaSizeCcForRangePartition scan_delta_size_cc(
         table_name,
-        last_sync_ts,
         data_sync_task->data_sync_ts_,
         ng_id,
         ng_term,
@@ -4546,7 +4543,6 @@ void LocalCcShards::DataSyncForRangePartition(
         tx_number,
         &start_tx_key,
         &end_tx_key,
-        last_sync_ts,
         export_base_table_items,
         false,
         store_range,
@@ -4937,7 +4933,6 @@ void LocalCcShards::DataSyncForHashPartition(
     std::deque<std::shared_ptr<DataSyncTask>> detached_tasks;
 
     std::shared_lock<std::shared_mutex> meta_lk(meta_data_mux_);
-    uint64_t last_sync_ts = 0;
     bool need_process = false;
 
     const TableName primary_base_table_name{table_name.GetBaseTableNameSV(),
@@ -4981,8 +4976,9 @@ void LocalCcShards::DataSyncForHashPartition(
         // last sync ts will be continously written into memory. We cannot
         // rely on last sync ts to determin if there's dirty data that needs
         // to be flushed.
-        last_sync_ts = is_dirty ? 0 : catalog_entry->GetLastSyncTs(worker_idx);
-        if (data_sync_task->data_sync_ts_ <= last_sync_ts && !is_dirty)
+        if (data_sync_task->data_sync_ts_ <=
+                catalog_entry->GetLastSyncTs(worker_idx) &&
+            !is_dirty)
         {
             outcome = PreCheck::AlreadySynced;
         }
@@ -5210,7 +5206,7 @@ void LocalCcShards::DataSyncForHashPartition(
         data_sync_task->flight_task_cnt_ += 1;
     }
 
-    // The next scan skips the pages without a change after data_sync_ts_. A
+    // The next checkpoint skips a table without a change after data_sync_ts_. A
     // standby takes data_sync_ts_ from the primary, whose clock may be ahead.
     // So that a write after this scan gets a later timestamp in any case, even
     // if this node becomes the leader at once, its clock must not be behind.
@@ -5249,7 +5245,6 @@ void LocalCcShards::DataSyncForHashPartition(
                                             scan_round_size,
                                             data_sync_txm->TxNumber(),
                                             data_sync_task->forward_cache_,
-                                            last_sync_ts,
                                             filter_lambda,
                                             catalog_rec.Schema()->Version());
         bool scan_data_drained = false;

@@ -72,7 +72,7 @@ void ResetReleasedBatch(bool heap_full)
     TxKey end = CompositeKey<int>::PositiveInfinity()->CloneTxKey();
     constexpr size_t kBatchSize = 64;
     RangePartitionDataSyncScanCc scan(
-        table, 20, 0, 1, kBatchSize, 1, &start, &end, 0, true, true);
+        table, 20, 0, 1, kBatchSize, 1, &start, &end, true, true);
     auto payload = std::make_shared<CompositeRecord<int>>(7);
     std::weak_ptr<TxRecord> weak = payload;
     scan.DataSyncVec()[0].SetVersionedPayload(std::move(payload));
@@ -137,7 +137,7 @@ void ReleaseOnSourceShard()
     TxKey start = Key::NegativeInfinity()->CloneTxKey();
     TxKey end = Key::PositiveInfinity()->CloneTxKey();
     RangePartitionDataSyncScanCc scan(
-        table, 20, 0, 1, kBatchSize, 1, &start, &end, 0, true, true);
+        table, 20, 0, 1, kBatchSize, 1, &start, &end, true, true);
     std::weak_ptr<TxRecord> pk_payload;
     int64_t allocated_before = 0;
     int64_t allocated_after = 0;

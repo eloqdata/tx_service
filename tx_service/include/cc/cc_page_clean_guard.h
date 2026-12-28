@@ -68,7 +68,7 @@ public:
 
     virtual bool CleanSuccess() const = 0;
 
-    virtual void Compact()
+    void Compact()
     {
         // Those to-be-cleaned entries have been marked. Erase
         // those keys/entries now.
@@ -76,6 +76,7 @@ public:
         auto key_it = page_->keys_.begin();
         auto entry_it = page_->entries_.begin();
         uint64_t smallest_ttl = UINT64_MAX;
+        EntryBitmap ckpt_marks;
 
         CcPage<KeyT, ValueT, VersionedRecord, RangePartitioned>::
             SoftwarePrefetch(
@@ -103,6 +104,10 @@ public:
                 {
                     smallest_ttl = 0;
                 }
+                if (page_->ckpt_marks_.Test(idx))
+                {
+                    ckpt_marks.Set(entry_it - page_->entries_.begin());
+                }
                 *key_it = std::move(page_->keys_[idx]);
                 *entry_it = std::move(page_->entries_[idx]);
                 ++key_it;
@@ -120,6 +125,7 @@ public:
                 page_->entries_.end());  // Prefetch for mi_free
         page_->entries_.erase(entry_it, page_->entries_.end());
 
+        page_->ckpt_marks_ = ckpt_marks;
         page_->smallest_ttl_ = smallest_ttl;
     }
 
@@ -463,20 +469,6 @@ public:
         return clean_success_;
     }
 
-    void Compact() override
-    {
-        CcPageCleanGuard<KeyT, ValueT, VersionedRecord, RangePartitioned>::
-            Compact();
-        CleanType type = kickout_cc_->GetCleanType();
-        if (type == CleanType::CleanRangeData ||
-            type == CleanType::CleanRangeDataForMigration ||
-            type == CleanType::CleanBucketData)
-        {
-            // Only in these clean types will we kickout dirty data.
-            UpdatePageDirtyCommitTs();
-        }
-    }
-
 private:
     static bool DeduceNeedInvalidateLockTerm(CleanType type)
     {
@@ -551,39 +543,6 @@ private:
         // When kicking data that no longer belongs to this range,
         // we should remove the key regardless of its rec status.
         return kickout_cc_->GetCleanType() == CleanType::CleanRangeData;
-    }
-
-    void UpdatePageDirtyCommitTs()
-    {
-        CcPage<KeyT, ValueT, VersionedRecord, RangePartitioned> *page =
-            CcPageCleanGuard<KeyT, ValueT, VersionedRecord, RangePartitioned>::
-                page_;
-
-        if (!page->Empty())
-        {
-            // During range split kickout, we might clean cc entries that
-            // are still dirty from page. So the max dirty ts might
-            // decrease.
-            auto commit_ts_less =
-                [](const std::unique_ptr<
-                       CcEntry<KeyT, ValueT, VersionedRecord, RangePartitioned>>
-                       &left,
-                   const std::unique_ptr<
-                       CcEntry<KeyT, ValueT, VersionedRecord, RangePartitioned>>
-                       &right) { return left->CommitTs() < right->CommitTs(); };
-
-            uint64_t page_max_commit_ts =
-                (*std::max_element(page->entries_.begin(),
-                                   page->entries_.end(),
-                                   commit_ts_less))
-                    ->CommitTs();
-            page->last_dirty_commit_ts_ =
-                std::min(page_max_commit_ts, page->last_dirty_commit_ts_);
-        }
-        else
-        {
-            page->last_dirty_commit_ts_ = 0;
-        }
     }
 
 private:

@@ -719,10 +719,7 @@ public:
                 {
                     last_dirty_commit_ts_ = commit_ts;
                 }
-                if (commit_ts > cc_page->last_dirty_commit_ts_)
-                {
-                    cc_page->last_dirty_commit_ts_ = commit_ts;
-                }
+                cc_page->MarkForCkpt(cce);
                 if (sample_pool_)
                 {
                     assert(write_key != nullptr);
@@ -2245,6 +2242,7 @@ public:
                 cce->AddArchiveRecord(std::move(tmp_payload),
                                       tmp_payload_status,
                                       req.ReadTimestamp());
+                MarkOldVersions(cce);
             }
             // Updates the ckpt timestamp such that it is no smaller than the
             // backfill version.
@@ -2259,6 +2257,7 @@ public:
                 req.ArchivesPtr() != nullptr && req.ArchivesPtr()->size() > 0)
             {
                 cce->AddArchiveRecords(*req.ArchivesPtr());
+                MarkOldVersions(cce);
             }
         }
 
@@ -2449,6 +2448,7 @@ public:
             }
             cce->AddArchiveRecord(
                 std::move(tmp_payload), req.RecordStatus(), req.CommitTs());
+            MarkOldVersions(cce);
         }
         // Updates the ckpt timestamp such that it is no smaller than the
         // backfill version.
@@ -2478,6 +2478,7 @@ public:
                                                offset);
                 }
                 cce->AddArchiveRecords(archives);
+                MarkOldVersions(cce);
             }
         }
 
@@ -5385,11 +5386,10 @@ public:
             // normal checkpoint mode(export_base_table_item_ = false). And 2)
             // The slice is no need to split(slice_pinned = false).
             if (!req.export_base_table_item_ && !slice_pinned &&
-                ccp->last_dirty_commit_ts_ <= req.LastDataSyncTs())
+                !ccp->ckpt_marks_.Any())
             {
-                // There is no dirty keys in this ccpage since last datasync.
-                // Just skip this ccpage.
-                assert(!cce->NeedCkpt());
+                // Nothing (more) to look at on this page.
+                assert(ccp->UnsavedEntriesMarked());
                 if (ccp->next_page_ == PagePosInf())
                 {
                     key_it = End();
@@ -5428,6 +5428,7 @@ public:
             {
                 cce->KickOutArchiveRecords(recycle_ts);
             }
+            ccp->UnmarkIfDone(key_it.GetIdxInPage());
 
             // Check whether need export this ccentry and fix the data store
             // size.
@@ -5705,125 +5706,133 @@ public:
                 }
             }
 
-            const KeyT *key = it->first;
-            CcEntry<KeyT, ValueT, VersionedRecord, RangePartitioned> *cce =
-                it->second;
             CcPage<KeyT, ValueT, VersionedRecord, RangePartitioned> *ccp =
                 it.GetPage();
             assert(ccp);
 
-            if (ccp->last_dirty_commit_ts_ <= req.previous_ckpt_ts_ &&
-                !req.include_persisted_data_)
+            if (!req.include_persisted_data_)
             {
-                // Skip the pages that have no updates since last data
-                // sync.
-                if (ccp->next_page_ == PagePosInf())
+                assert(it.GetIdxInPage() != 0 || ccp->UnsavedEntriesMarked());
+                const size_t idx = ccp->ckpt_marks_.Next(it.GetIdxInPage());
+                if (idx == EntryBitmap::kCapacity)
                 {
-                    it = End();
+                    // Nothing (more) to look at on this page.
+                    if (ccp->next_page_ == PagePosInf())
+                    {
+                        it = End();
+                    }
+                    else
+                    {
+                        it = Iterator(ccp->next_page_, 0, &neg_inf_);
+                    }
+                    continue;
                 }
-                else
+                if (idx != it.GetIdxInPage())
                 {
-                    it = Iterator(ccp->next_page_, 0, &neg_inf_);
+                    it = Iterator(ccp, idx, &neg_inf_);
                 }
-                continue;
             }
 
-            if (VersionedRecord)
+            const KeyT *key = it->first;
+            CcEntry<KeyT, ValueT, VersionedRecord, RangePartitioned> *cce =
+                it->second;
+
+            if constexpr (VersionedRecord)
             {
                 if (shard_->EnableMvcc())
                 {
                     cce->KickOutArchiveRecords(recycle_ts);
                 }
-
-                const uint64_t key_hash = key->Hash();
-                if ((!req.filter_lambda_ || req.filter_lambda_(key_hash)) &&
-                    (cce->NeedCkpt() || req.include_persisted_data_))
-                {
-                    export_data_size +=
-                        ExportForHashScan(cce,
-                                          *key,
-                                          key_hash,
-                                          recycle_ts,
-                                          req.include_persisted_data_,
-                                          req);
-                }
             }
-            else
-            {
-                uint64_t key_hash = key->Hash();
-                if (!req.filter_lambda_ || req.filter_lambda_(key_hash))
-                {
-                    if (cce->HasBufferedCommandList())
-                    {
-                        DLOG(INFO)
-                            << "cce has buffer command, skip "
-                               "ckpt cce: "
-                            << cce->KeyString()
-                            << ", cce status: " << int(cce->PayloadStatus())
-                            << ", BufferCommand: " << cce->BufferedCommandList()
-                            << ", data_sync_ts_: " << req.data_sync_ts_;
-                        replay_cmds_notnull = true;
 
-                        // The fetch record may failed when the
-                        // cce is touch at 1st place, so the record status can
-                        // be Unknown. If the data is owned by this ng, fetch
-                        // the record, otherwise only skip this record for now
-                        // and don't truncate redo log.
-                        if (cce->PayloadStatus() == RecordStatus::Unknown)
-                        {
-                            uint16_t bucket_id =
-                                Sharder::Instance().MapKeyHashToBucketId(
-                                    key_hash);
-                            if (shard_->GetBucketOwner(bucket_id, cc_ng_id_) ==
-                                    cc_ng_id_ &&
-                                current_term > 0)
-                            {
-                                cce->GetOrCreateKeyLock(shard_, this, ccp);
-                                TxKey tx_key(key);
-                                int32_t part_id =
-                                    Sharder::MapKeyHashToHashPartitionId(
-                                        key->Hash());
-                                shard_->FetchRecord(table_name_,
-                                                    table_schema_,
-                                                    TxKey(key),
-                                                    cce,
-                                                    cc_ng_id_,
-                                                    current_term,
-                                                    nullptr,
-                                                    part_id);
-                            }
-                        }
-                        else if (ng_term > 0)
-                        {
-                            // After node escalate to leader, and we've loaded
-                            // from kv, there should be no gap in the buffered
-                            // cmd list.
-                            LOG(ERROR)
-                                << "Buffered cmds found on leader node"
-                                << ", cce key: " << cce->KeyString()
-                                << ", cce CommitTs: " << cce->CommitTs() << "\n"
-                                << cce->BufferedCommandList();
-                            assert(false);
-                        }
-                        else
-                        {
-                            // It is normal that we have some buffered cmds in
-                            // standby mode since the commands might be handled
-                            // out of order. The buffered cmds should soon be
-                            // cleared when gap in the command list is closed.
-                        }
-                    }
-                    else if (cce->NeedCkpt())
+            // This check comes before the key's hash, which costs a read of the
+            // key.
+            const bool need_ckpt = cce->NeedCkpt();
+            const bool has_buffered_cmds =
+                !VersionedRecord && cce->HasBufferedCommandList();
+            if (!need_ckpt && !has_buffered_cmds &&
+                !(VersionedRecord && req.include_persisted_data_))
+            {
+                if (!req.include_persisted_data_)
+                {
+                    ccp->UnmarkIfDone(it.GetIdxInPage());
+                }
+                it++;
+                continue;
+            }
+
+            const uint64_t key_hash = key->Hash();
+            if (!req.filter_lambda_ || req.filter_lambda_(key_hash))
+            {
+                if (has_buffered_cmds)
+                {
+                    DLOG(INFO)
+                        << "cce has buffer command, skip "
+                           "ckpt cce: "
+                        << cce->KeyString()
+                        << ", cce status: " << int(cce->PayloadStatus())
+                        << ", BufferCommand: " << cce->BufferedCommandList()
+                        << ", data_sync_ts_: " << req.data_sync_ts_;
+                    replay_cmds_notnull = true;
+
+                    // The fetch record may failed when the
+                    // cce is touch at 1st place, so the record status can
+                    // be Unknown. If the data is owned by this ng, fetch
+                    // the record, otherwise only skip this record for now
+                    // and don't truncate redo log.
+                    if (cce->PayloadStatus() == RecordStatus::Unknown)
                     {
-                        export_data_size +=
-                            ExportForHashScan(cce,
-                                              *key,
-                                              key_hash,
-                                              recycle_ts,
-                                              /*include_persisted=*/false,
-                                              req);
-                        export_data_cnt++;
+                        uint16_t bucket_id =
+                            Sharder::Instance().MapKeyHashToBucketId(key_hash);
+                        if (shard_->GetBucketOwner(bucket_id, cc_ng_id_) ==
+                                cc_ng_id_ &&
+                            current_term > 0)
+                        {
+                            cce->GetOrCreateKeyLock(shard_, this, ccp);
+                            TxKey tx_key(key);
+                            int32_t part_id =
+                                Sharder::MapKeyHashToHashPartitionId(
+                                    key->Hash());
+                            shard_->FetchRecord(table_name_,
+                                                table_schema_,
+                                                TxKey(key),
+                                                cce,
+                                                cc_ng_id_,
+                                                current_term,
+                                                nullptr,
+                                                part_id);
+                        }
                     }
+                    else if (ng_term > 0)
+                    {
+                        // After node escalate to leader, and we've loaded
+                        // from kv, there should be no gap in the buffered
+                        // cmd list.
+                        LOG(ERROR)
+                            << "Buffered cmds found on leader node"
+                            << ", cce key: " << cce->KeyString()
+                            << ", cce CommitTs: " << cce->CommitTs() << "\n"
+                            << cce->BufferedCommandList();
+                        assert(false);
+                    }
+                    else
+                    {
+                        // It is normal that we have some buffered cmds in
+                        // standby mode since the commands might be handled
+                        // out of order. The buffered cmds should soon be
+                        // cleared when gap in the command list is closed.
+                    }
+                }
+                else
+                {
+                    export_data_size += ExportForHashScan(
+                        cce,
+                        *key,
+                        key_hash,
+                        recycle_ts,
+                        VersionedRecord && req.include_persisted_data_,
+                        req);
+                    export_data_cnt++;
                 }
             }
 
@@ -5969,12 +5978,12 @@ public:
                         assert(new_cc_page_ptr->keys_.size() != 0);
                         new_cc_page_ptr->last_access_ts_ =
                             old_cc_page_uptr->last_access_ts_;
-                        new_cc_page_ptr->last_dirty_commit_ts_ =
-                            old_cc_page_uptr->last_dirty_commit_ts_;
                         new_cc_page_ptr->smallest_ttl_ =
                             old_cc_page_uptr->smallest_ttl_;
                         new_cc_page_ptr->large_obj_page_ =
                             old_cc_page_uptr->large_obj_page_;
+                        new_cc_page_ptr->ckpt_marks_ =
+                            old_cc_page_uptr->ckpt_marks_;
 
                         // replace old_cc_page_ptr with new_cc_page_ptr in LRU
                         // list
@@ -6772,6 +6781,7 @@ public:
                     {
                         cce->AddArchiveRecord(
                             std::move(rec_ptr), rec_status, req.CommitTs());
+                        ccp->MarkForCkpt(cce);
                     }
                 }
                 else if (op_type == OperationType::Insert ||
@@ -6839,10 +6849,7 @@ public:
                 {
                     last_dirty_commit_ts_ = commit_ts;
                 }
-                if (commit_ts > ccp->last_dirty_commit_ts_)
-                {
-                    ccp->last_dirty_commit_ts_ = commit_ts;
-                }
+                ccp->MarkForCkpt(cce);
                 if (sample_pool_)
                 {
                     if (op_type == OperationType::Insert)
@@ -7704,10 +7711,7 @@ public:
             {
                 last_dirty_commit_ts_ = commit_ts;
             }
-            if (commit_ts > cc_page->last_dirty_commit_ts_)
-            {
-                cc_page->last_dirty_commit_ts_ = commit_ts;
-            }
+            cc_page->MarkForCkpt(cce);
 
             if (shard_->realtime_sampling_ && sample_pool_)
             {
@@ -7894,10 +7898,7 @@ public:
                     update_any = true;
                     OnCommittedUpdate(cce, was_dirty);
                     assert(!cce->HasBufferedCommandList());
-                    if (now_ts > ccp->last_dirty_commit_ts_)
-                    {
-                        ccp->last_dirty_commit_ts_ = now_ts;
-                    }
+                    ccp->MarkForCkpt(it.GetIdxInPage());
                 }
                 assert(!cce->HasBufferedCommandList() ||
                        status == RecordStatus::Unknown);
@@ -8048,6 +8049,9 @@ public:
             curr_slice_delta_size = &(req.SliceDeltaSize().back().second);
         }
 
+        const uint64_t recycle_ts =
+            shard_->EnableMvcc() ? shard_->GlobalMinSiTxStartTs() : 1U;
+
         bool has_dml_since_ddl = false;
         bool check_key_version = (is_dirty && req.StoreRangePtr())
                                      ? req.StoreRangePtr()->HasDmlSinceDdl()
@@ -8068,10 +8072,11 @@ public:
                 key_it.GetPage();
             assert(ccp);
 
-            if (ccp->last_dirty_commit_ts_ <= req.LastDataSyncTs())
+            // While an index is created, saved entries count too (see below).
+            if (!is_dirty && !ccp->ckpt_marks_.Any())
             {
-                assert(!cce->NeedCkpt());
-                // Skip the pages that have no updates since last data sync.
+                // Nothing (more) to look at on this page.
+                assert(ccp->UnsavedEntriesMarked());
                 if (ccp->next_page_ == PagePosInf())
                 {
                     key_it = End();
@@ -8094,6 +8099,14 @@ public:
                 }
                 continue;
             }
+
+            // Without an unsaved entry in the range this is the checkpoint's
+            // only scan of it. So it has to clear the marks too.
+            if (VersionedRecord && shard_->EnableMvcc())
+            {
+                cce->KickOutArchiveRecords(recycle_ts);
+            }
+            ccp->UnmarkIfDone(key_it.GetIdxInPage());
 
             const uint64_t commit_ts = cce->CommitTs();
 
@@ -9061,8 +9074,7 @@ public:
             cce->SetCkptTs(distribution(generator));
             OnFlushed(cce, was_dirty);
             OnCommittedUpdate(cce, was_dirty);
-            ccp->last_dirty_commit_ts_ =
-                std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+            ccp->MarkForCkpt(it.GetIdxInPage());
         }
         return true;
     }
@@ -9077,6 +9089,21 @@ protected:
             AdjustDataKeyStats(0, +1);
             shard_->AdjustDataKeyStats(table_name_, 0, +1);
         }
+    }
+
+    /**
+     * @brief Marks an entry that got old versions. A checkpoint scan drops them
+     * when no transaction can read them any more.
+     * @param cce The entry, which has a lock or a pin.
+     */
+    void MarkOldVersions(
+        const CcEntry<KeyT, ValueT, VersionedRecord, RangePartitioned> *cce)
+    {
+        auto *page = static_cast<
+            CcPage<KeyT, ValueT, VersionedRecord, RangePartitioned> *>(
+            cce->GetCcPage());
+        assert(page != nullptr);
+        page->MarkForCkpt(cce);
     }
 
     void OnFlushed(
@@ -9627,9 +9654,6 @@ protected:
                 CcPage<KeyT, ValueT, VersionedRecord, RangePartitioned>::
                     split_threshold_);
 
-            uint64_t old_page_last_dirty_commit_ts =
-                target_page->last_dirty_commit_ts_;
-
             for (size_t page_idx = 0; page_idx < page_cnt; ++page_idx)
             {
                 size_t offset = page_idx * data_cnt_per_page;
@@ -9680,9 +9704,6 @@ protected:
                     assert(target_iter->second.get() == target_page);
                 }
 
-                // Update `last_dirty_commit_ts_`
-                target_page->last_dirty_commit_ts_ =
-                    old_page_last_dirty_commit_ts;
                 // Move target_page to lru tail. Update last
                 // access ts
                 shard_->UpdateLruList(target_page, true);
@@ -9731,9 +9752,6 @@ protected:
                         shard_,
                         shard_->NowInMilliseconds());
 
-                    target_page->next_page_->last_dirty_commit_ts_ =
-                        std::max(target_page->next_page_->last_dirty_commit_ts_,
-                                 old_page_last_dirty_commit_ts);
                     shard_->UpdateLruList(target_page->next_page_, true);
 
                     // Update next page key
@@ -9768,8 +9786,6 @@ protected:
                                        shard_,
                                        shard_->NowInMilliseconds());
 
-                target_page->last_dirty_commit_ts_ =
-                    old_page_last_dirty_commit_ts;
                 shard_->UpdateLruList(target_page, true);
                 target_iter = ccmp_.try_emplace(++target_iter,
                                                 target_page->FirstKey(),
@@ -10027,6 +10043,7 @@ protected:
                 // Keep shard-level dirty-key stats in sync for overwrite path.
                 OnFlushed(target_cce, was_dirty);
                 OnCommittedUpdate(target_cce, was_dirty);
+                target_page->ckpt_marks_.Set(key_idx_in_page);
                 item_idx++;
                 key_idx_in_page++;
             }
@@ -10344,12 +10361,9 @@ protected:
             std::vector<std::unique_ptr<
                 CcEntry<KeyT, ValueT, VersionedRecord, RangePartitioned>>>
                 new_page_entries;
-            uint64_t new_last_commit_ts = 0;
             uint64_t new_smallest_ttl = UINT64_MAX;
-            target_page->Split(new_page_keys,
-                               new_page_entries,
-                               new_last_commit_ts,
-                               new_smallest_ttl);
+            const EntryBitmap new_marks = target_page->Split(
+                new_page_keys, new_page_entries, new_smallest_ttl);
 
             const KeyT &key_of_new_page = *new_page_keys.begin();
 
@@ -10366,7 +10380,7 @@ protected:
             CcPage<KeyT, ValueT, VersionedRecord, RangePartitioned> *new_page =
                 new_page_it->second.get();
             assert(new_page_it->first == new_page->FirstKey());
-            new_page->last_dirty_commit_ts_ = new_last_commit_ts;
+            new_page->ckpt_marks_ = new_marks;
             new_page->smallest_ttl_ = new_smallest_ttl;
 
             for (auto &cce : new_page->entries_)
@@ -10489,6 +10503,7 @@ protected:
             size_t offset = 0;
             payload->Deserialize(rec_str.c_str(), offset);
             cce->AddArchiveRecord(payload, status, commit_ts);
+            ccp->MarkForCkpt(cce);
         }
         // Set ckpt ts after SetCommitTsPayloadStatus so that the flush
         // bit is not cleared by the overwrite.
@@ -10542,6 +10557,7 @@ protected:
                                       std::get<0>(archive_record));
             }
         }
+        MarkOldVersions(cce);
 
         if (need_unpin)
         {
@@ -11654,10 +11670,10 @@ protected:
                 page2.entries_.begin(),
                 std::make_move_iterator(page1.entries_.begin() + move_pos),
                 std::make_move_iterator(page1.entries_.end()));
+            page2.ckpt_marks_.Prepend(page1.ckpt_marks_.TakeFrom(move_pos),
+                                      page1.entries_.size() - move_pos);
             page1.entries_.erase(page1.entries_.begin() + move_pos,
                                  page1.entries_.end());
-            page2.last_dirty_commit_ts_ = std::max(page1.last_dirty_commit_ts_,
-                                                   page2.last_dirty_commit_ts_);
         }
         else
         {
@@ -11679,14 +11695,14 @@ protected:
                 (*entry_it)->UpdateCcPage(&page1);
             }
 
+            page1.ckpt_marks_.Append(page2.ckpt_marks_.TakeFirst(move_idx),
+                                     page1.entries_.size());
             page1.entries_.insert(
                 page1.entries_.end(),
                 std::make_move_iterator(page2.entries_.begin()),
                 std::make_move_iterator(page2.entries_.begin() + move_idx));
             page2.entries_.erase(page2.entries_.begin(),
                                  page2.entries_.begin() + move_idx);
-            page1.last_dirty_commit_ts_ = std::max(page1.last_dirty_commit_ts_,
-                                                   page2.last_dirty_commit_ts_);
         }
 
         // The locks of cc entries of a page should point to the same
@@ -11782,6 +11798,9 @@ protected:
         CcPage<KeyT, ValueT, VersionedRecord, RangePartitioned>
             *discarded_page = discarded_page_it->second.get();
 
+        page1->ckpt_marks_.Append(page2->ckpt_marks_, page1->Size());
+        merged_page->ckpt_marks_ = page1->ckpt_marks_;
+
         // merge the key vector and entry vector
         std::vector<KeyT> merged_keys = std::move(page1->keys_);
         merged_keys.insert(merged_keys.end(),
@@ -11871,12 +11890,6 @@ protected:
             lru_next->lru_prev_ = merged_page;
             merged_page->last_access_ts_ = merge_last_access_ts;
         }
-
-        // last_dirty_commit_ts_ of merged page will inherit the larger
-        // one.
-        merged_page->last_dirty_commit_ts_ =
-            std::max(merged_page->last_dirty_commit_ts_,
-                     discarded_page->last_dirty_commit_ts_);
 
         merged_page->smallest_ttl_ =
             std::min(merged_page->smallest_ttl_, discarded_page->smallest_ttl_);

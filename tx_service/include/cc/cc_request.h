@@ -3911,8 +3911,6 @@ public:
      * this many bytes. The last record may exceed it.
      * @param txn The data sync transaction.
      * @param include_persisted_data Whether to export saved entries too.
-     * @param previous_ckpt_ts The timestamp of the last checkpoint. Pages
-     * without a later change are skipped.
      * @param filter Tells by a key's hash whether to export it.
      * @param schema_version The table's schema version, or 0 for no check.
      */
@@ -3924,7 +3922,6 @@ public:
                                 uint64_t round_size,
                                 uint64_t txn,
                                 bool include_persisted_data,
-                                uint64_t previous_ckpt_ts,
                                 std::function<bool(size_t hash_code)> filter,
                                 uint64_t schema_version = 0)
         : table_name_(&table_name),
@@ -3938,7 +3935,6 @@ public:
           mux_(),
           cv_(),
           include_persisted_data_(include_persisted_data),
-          previous_ckpt_ts_(previous_ckpt_ts),
           filter_lambda_(filter),
           schema_version_(schema_version)
     {
@@ -4175,10 +4171,6 @@ private:
     // True means If no larger version exists, we need to export the data which
     // commit_ts same as ckpt_ts.
     bool include_persisted_data_;
-    // Used during regular data sync scan. It is used as a hint to decide if a
-    // page has dirty data since last round of checkpoint. It is guaranteed that
-    // all entries committed before this ts are synced into data store.
-    uint64_t previous_ckpt_ts_;
     std::function<bool(size_t hash_code)> filter_lambda_;
     // keep schema vesion after acquire read lock on catalog, to prevent the
     // concurrency issue with Truncate Table, detail ref to tx issue #1130
@@ -4227,7 +4219,6 @@ public:
         uint64_t txn,
         const TxKey *target_start_key,
         const TxKey *target_end_key,
-        uint64_t last_data_sync_ts = 0,
         bool export_base_table_item = false,
         bool export_base_table_item_only = false,
         StoreRange *store_range = nullptr,
@@ -4238,7 +4229,6 @@ public:
           table_name_(&table_name),
           node_group_id_(node_group_id),
           node_group_term_(node_group_term),
-          last_data_sync_ts_(last_data_sync_ts),
           data_sync_ts_(data_sync_ts),
           start_key_(target_start_key),
           end_key_(target_end_key),
@@ -4566,11 +4556,6 @@ public:
         return slice_coordinator_.IsEndSlice();
     }
 
-    uint64_t LastDataSyncTs() const
-    {
-        return last_data_sync_ts_;
-    }
-
     size_t accumulated_scan_cnt_;
     uint64_t accumulated_flush_data_size_;
 
@@ -4700,10 +4685,6 @@ private:
     const TableName *table_name_{nullptr};
     uint32_t node_group_id_;
     int64_t node_group_term_;
-    // It is used as a hint to decide if a page has dirty data since last round
-    // of checkpoint. It is guaranteed that all entries committed before this ts
-    // are synced into data store.
-    uint64_t last_data_sync_ts_;
     // Target ts. Collect all data changes committed before this ts into data
     // sync vec.
     uint64_t data_sync_ts_;
@@ -9162,7 +9143,6 @@ struct ScanSliceDeltaSizeCcForRangePartition : public CcRequestBase
     static constexpr size_t ScanBatchSize = 128;
 
     ScanSliceDeltaSizeCcForRangePartition(const TableName &table_name,
-                                          uint64_t last_datasync_ts,
                                           uint64_t scan_ts,
                                           uint64_t ng_id,
                                           int64_t ng_term,
@@ -9175,7 +9155,6 @@ struct ScanSliceDeltaSizeCcForRangePartition : public CcRequestBase
         : table_name_(table_name),
           node_group_id_(ng_id),
           node_group_term_(ng_term),
-          last_datasync_ts_(last_datasync_ts),
           scan_ts_(scan_ts),
           start_key_(target_start_key),
           end_key_(target_end_key),
@@ -9277,11 +9256,6 @@ struct ScanSliceDeltaSizeCcForRangePartition : public CcRequestBase
         return node_group_term_;
     }
 
-    uint64_t LastDataSyncTs() const
-    {
-        return last_datasync_ts_;
-    }
-
     uint64_t ScanTs() const
     {
         return scan_ts_;
@@ -9354,10 +9328,6 @@ private:
     const TableName &table_name_;
     uint32_t node_group_id_;
     int64_t node_group_term_;
-    // It is used as a hint to decide if a page has dirty data since last round
-    // of checkpoint. It is guaranteed that all entries committed before this ts
-    // are synced into data store.
-    uint64_t last_datasync_ts_;
     // Target ts. Collect all data changes committed before this ts into data
     // sync vec.
     uint64_t scan_ts_;

@@ -330,7 +330,6 @@ void SkGenerator::ScanAndEncodeIndex(const TxKey *start_key,
                                           tx_number,
                                           start_key,
                                           end_key,
-                                          0,
                                           true,
                                           true);
 

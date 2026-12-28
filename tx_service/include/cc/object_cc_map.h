@@ -1379,10 +1379,7 @@ public:
                 last_dirty_commit_ts_ = commit_ts;
             }
 
-            if (commit_ts > ccp->last_dirty_commit_ts_)
-            {
-                ccp->last_dirty_commit_ts_ = commit_ts;
-            }
+            ccp->MarkForCkpt(cce);
 
             if (ccp->smallest_ttl_ != 0)
             {
@@ -1643,10 +1640,7 @@ public:
             {
                 last_dirty_commit_ts_ = commit_ts;
             }
-            if (commit_ts > cc_page->last_dirty_commit_ts_)
-            {
-                cc_page->last_dirty_commit_ts_ = commit_ts;
-            }
+            cc_page->MarkForCkpt(cce);
             if (ttl < cc_page->smallest_ttl_)
             {
                 cc_page->smallest_ttl_ = ttl;
@@ -1777,10 +1771,7 @@ public:
             {
                 last_dirty_commit_ts_ = commit_ts;
             }
-            if (commit_ts > ccp->last_dirty_commit_ts_)
-            {
-                ccp->last_dirty_commit_ts_ = commit_ts;
-            }
+            ccp->MarkForCkpt(cce);
             if (ccp->smallest_ttl_ != 0)
             {
                 if (payload_status == RecordStatus::Normal)
@@ -2037,10 +2028,7 @@ public:
             last_dirty_commit_ts_ = commit_ts;
         }
         assert(ccp != nullptr);
-        if (commit_ts > ccp->last_dirty_commit_ts_)
-        {
-            ccp->last_dirty_commit_ts_ = commit_ts;
-        }
+        ccp->MarkForCkpt(cce);
 
         if (ccp->smallest_ttl_ != 0)
         {
@@ -2465,10 +2453,7 @@ public:
             {
                 last_dirty_commit_ts_ = commit_ts;
             }
-            if (commit_ts > ccp->last_dirty_commit_ts_)
-            {
-                ccp->last_dirty_commit_ts_ = commit_ts;
-            }
+            ccp->MarkForCkpt(cce);
 
             if (ccp->smallest_ttl_ != 0)
             {
@@ -2698,10 +2683,7 @@ public:
                 {
                     last_dirty_commit_ts_ = cce->CommitTs();
                 }
-                if (cce->CommitTs() > ccp->last_dirty_commit_ts_)
-                {
-                    ccp->last_dirty_commit_ts_ = cce->CommitTs();
-                }
+                ccp->MarkForCkpt(cce);
             }
             if (cce->PayloadStatus() == RecordStatus::Normal)
             {
@@ -2998,8 +2980,7 @@ private:
     {
         const uint64_t commit_ts = cce->CommitTs();
         last_dirty_commit_ts_ = std::max(last_dirty_commit_ts_, commit_ts);
-        ccp->last_dirty_commit_ts_ =
-            std::max(ccp->last_dirty_commit_ts_, commit_ts);
+        ccp->MarkForCkpt(cce);
 
         const bool exists = cce->PayloadStatus() == RecordStatus::Normal;
         if (existed != exists)

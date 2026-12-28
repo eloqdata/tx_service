@@ -61,13 +61,23 @@ for change data capture. Data-sync tasks then scan dirty entries on their owner
 shards, materialize base rows and archives, and flush them through
 `DataStoreHandler`.
 
-A scan skips the pages without a change since the last checkpoint of its range
-or, for a hash-partitioned table, of its core. A page remembers the latest
-commit timestamp of its entries (`CcPage::last_dirty_commit_ts_`), so every
-commit has to update it. Since the timestamps of a standby's checkpoints come
-from the primary's clock, a scan of a hash-partitioned table first moves the
-node's clock past the checkpoint timestamp: a write after the scan gets a later
-timestamp even if the node becomes the leader.
+A scan looks only at entries that need it. Each page has one mark per entry
+(`CcPage::ckpt_marks_`), and every commit has to set the entry's mark
+(`CcPage::MarkForCkpt()`): an unsaved entry without a mark is never flushed. The
+marks move with the entries when pages split, merge or lose evicted entries. A
+flush does not clear them; the next scan does when it finds the entry saved,
+without commands that wait for an older version and without old MVCC versions.
+A page without a mark costs a scan one look at the page.
+
+The scan of a hash-partitioned table goes from mark to mark. The two scans of a
+range-partitioned table, for the changed sizes of its slices and for the data,
+skip pages without a mark; the former skips none while an index is created,
+since it also has to notice saved entries written since then. Tables without a
+commit since the last checkpoint are not scanned at all. That is decided by
+timestamps (`CcMap::last_dirty_commit_ts_`), and those of a standby's checkpoints
+come from the primary's clock. So a scan of a hash-partitioned table first moves
+the node's clock past the checkpoint timestamp: a write after the scan gets a
+later timestamp even if the node becomes the leader.
 
 For backends where batch writes are only staged, `PersistKV` is the durability
 barrier. Entry checkpoint timestamps and the NG checkpoint watermark cannot be

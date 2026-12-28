@@ -73,6 +73,7 @@ set(CATCH_MAIN_TESTS
     CcRequestPool-Test
     CheckpointMetricsState-Test
     CheckpointFlush-Test
+    CheckpointScan-Test
     FetchRecordCc-Test
     RecoveryReplay-Test
     ObjectWrite-Test

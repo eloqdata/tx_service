@@ -179,8 +179,7 @@ struct LoLruFixture
             cce->SetCkptTs(200);
             cc_map.OnFlushed(cce, was_dirty);
             cc_map.OnCommittedUpdate(cce, was_dirty);
-            ccp->last_dirty_commit_ts_ =
-                std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+            ccp->MarkForCkpt(cce);
         }
     }
 
@@ -671,8 +670,7 @@ TEST_CASE("TC-INV-03: large-object page exclusivity invariant under LO-LRU",
         cce->SetCkptTs(200);
         map.OnFlushed(cce, was_dirty);
         map.OnCommittedUpdate(cce, was_dirty);
-        ccp->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+        ccp->MarkForCkpt(cce);
         // Inject the fake payload AFTER all other setup so commit helpers
         // cannot overwrite it.  #define private public makes cur_payload_
         // directly accessible.
@@ -1024,8 +1022,7 @@ TEST_CASE(
     cce->SetCkptTs(200);
     cc_map.OnFlushed(cce, was_dirty);
     cc_map.OnCommittedUpdate(cce, was_dirty);
-    ccp->last_dirty_commit_ts_ =
-        std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+    ccp->MarkForCkpt(cce);
     cce->payload_.cur_payload_ =
         std::make_shared<FakeLargeRecord>(large_payload_size);
 
@@ -1133,8 +1130,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cc_map.OnFlushed(cce, was_dirty);
         cc_map.OnCommittedUpdate(cce, was_dirty);
-        ccp->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+        ccp->MarkForCkpt(cce);
         // Keep payload small (size 0).
         cce->payload_.cur_payload_ =
             std::make_shared<FakeLargeRecord>(0 /*small*/);
@@ -1273,8 +1269,7 @@ TEST_CASE(
     cce->SetCkptTs(200);
     cc_map.OnFlushed(cce, was_dirty);
     cc_map.OnCommittedUpdate(cce, was_dirty);
-    ccp->last_dirty_commit_ts_ =
-        std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+    ccp->MarkForCkpt(cce);
     cce->payload_.cur_payload_ =
         std::make_shared<FakeLargeRecord>(large_payload_size);
 
@@ -1384,8 +1379,7 @@ TEST_CASE(
     cce->SetCkptTs(200);
     cc_map.OnFlushed(cce, was_dirty);
     cc_map.OnCommittedUpdate(cce, was_dirty);
-    ccp->last_dirty_commit_ts_ =
-        std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+    ccp->MarkForCkpt(cce);
     cce->payload_.cur_payload_ =
         std::make_shared<FakeLargeRecord>(large_payload_size);
 
@@ -1487,8 +1481,7 @@ TEST_CASE("TC-ENSURE-05: payload == threshold – NOT promoted under LO-LRU",
     cce->SetCkptTs(200);
     cc_map.OnFlushed(cce, was_dirty);
     cc_map.OnCommittedUpdate(cce, was_dirty);
-    ccp->last_dirty_commit_ts_ =
-        std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+    ccp->MarkForCkpt(cce);
     // Payload == threshold (not strictly greater).
     cce->payload_.cur_payload_ =
         std::make_shared<FakeLargeRecord>(threshold_bytes);
@@ -1578,8 +1571,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cc_map.OnFlushed(cce, was_dirty);
         cc_map.OnCommittedUpdate(cce, was_dirty);
-        ccp->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+        ccp->MarkForCkpt(cce);
         cce->payload_.cur_payload_ =
             std::make_shared<FakeLargeRecord>(large_payload_size);
 
@@ -1839,8 +1831,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cc_map.OnFlushed(cce, was_dirty);
         cc_map.OnCommittedUpdate(cce, was_dirty);
-        ccp->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+        ccp->MarkForCkpt(cce);
         cce->payload_.cur_payload_ =
             std::make_shared<FakeLargeRecord>(large_payload_size);
 
@@ -2077,8 +2068,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cc_map.OnFlushed(cce, was_dirty);
         cc_map.OnCommittedUpdate(cce, was_dirty);
-        ccp->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+        ccp->MarkForCkpt(cce);
         cce->payload_.cur_payload_ =
             std::make_shared<FakeLargeRecord>(large_payload_size);
 
@@ -2213,8 +2203,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cc_map.OnFlushed(cce, was_dirty);
         cc_map.OnCommittedUpdate(cce, was_dirty);
-        ccp->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+        ccp->MarkForCkpt(cce);
         cce->payload_.cur_payload_ =
             std::make_shared<FakeLargeRecord>(2048);  // > 1 KB threshold
 
@@ -2323,8 +2312,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cc_map.OnFlushed(cce, was_dirty);
         cc_map.OnCommittedUpdate(cce, was_dirty);
-        ccp->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+        ccp->MarkForCkpt(cce);
         cce->payload_.cur_payload_ = std::make_shared<FakeLargeRecord>(2048);
         cc_map.EnsureLargeObjOccupyPageAlone(ccp, cce);
         REQUIRE(ccp->large_obj_page_ == true);
@@ -2458,8 +2446,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cc_map.OnFlushed(cce, was_dirty);
         cc_map.OnCommittedUpdate(cce, was_dirty);
-        page_a->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), page_a->last_dirty_commit_ts_);
+        page_a->MarkForCkpt(cce);
         cce->payload_.cur_payload_ = std::make_shared<FakeLargeRecord>(2048);
         cc_map.EnsureLargeObjOccupyPageAlone(page_a, cce);
         REQUIRE(page_a->large_obj_page_ == true);
@@ -2665,8 +2652,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cc_map.OnFlushed(cce, was_dirty);
         cc_map.OnCommittedUpdate(cce, was_dirty);
-        page_S->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), page_S->last_dirty_commit_ts_);
+        page_S->MarkForCkpt(cce);
     }
 
     // Partially commit s4: commit_ts=100, ckpt_ts=0 → IsFree()==false.
@@ -2881,8 +2867,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cc_map.OnFlushed(cce, was_dirty);
         cc_map.OnCommittedUpdate(cce, was_dirty);
-        page_S->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), page_S->last_dirty_commit_ts_);
+        page_S->MarkForCkpt(cce);
     }
     // Partial commit s4: commit_ts=100, ckpt_ts=0 → IsFree()==false. Skip
     // SetCkptTs/OnFlushed so it stays dirty, but call OnCommittedUpdate so the
@@ -3095,8 +3080,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cc_map.OnFlushed(cce, was_dirty);
         cc_map.OnCommittedUpdate(cce, was_dirty);
-        page_A->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), page_A->last_dirty_commit_ts_);
+        page_A->MarkForCkpt(cce);
     }
 
     // a4: partial commit → IsFree()==false. Skip SetCkptTs/OnFlushed so it
@@ -3130,8 +3114,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cc_map.OnFlushed(cce, was_dirty);
         cc_map.OnCommittedUpdate(cce, was_dirty);
-        page_B->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), page_B->last_dirty_commit_ts_);
+        page_B->MarkForCkpt(cce);
     }
 
     REQUIRE(page_A->Size() == 5u);
@@ -3242,8 +3225,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cm->OnFlushed(cce, was_dirty);
         cm->OnCommittedUpdate(cce, was_dirty);
-        ccp->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+        ccp->MarkForCkpt(cce);
 
         REQUIRE(ccp->large_obj_page_ == false);
         return ccp;
@@ -3273,8 +3255,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cm->OnFlushed(cce, was_dirty);
         cm->OnCommittedUpdate(cce, was_dirty);
-        ccp->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+        ccp->MarkForCkpt(cce);
 
         // Inject large payload AFTER commit helpers (so they cannot reset it).
         cce->payload_.cur_payload_ =
@@ -3442,8 +3423,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cm_p1.OnFlushed(cce, was_dirty);
         cm_p1.OnCommittedUpdate(cce, was_dirty);
-        ccp->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+        ccp->MarkForCkpt(cce);
         // Inject large payload AFTER commit helpers.
         cce->payload_.cur_payload_ =
             std::make_shared<FakeLargeRecord>(large_payload_size);
@@ -3470,8 +3450,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cm_p2.OnFlushed(cce, was_dirty);
         cm_p2.OnCommittedUpdate(cce, was_dirty);
-        ccp->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+        ccp->MarkForCkpt(cce);
         // Small payload: size 0.
         cce->payload_.cur_payload_ = std::make_shared<FakeLargeRecord>(0);
 
@@ -3599,8 +3578,7 @@ TEST_CASE(
         cce->SetCkptTs(200);
         cm->OnFlushed(cce, was_dirty);
         cm->OnCommittedUpdate(cce, was_dirty);
-        ccp->last_dirty_commit_ts_ =
-            std::max(cce->CommitTs(), ccp->last_dirty_commit_ts_);
+        ccp->MarkForCkpt(cce);
         cce->payload_.cur_payload_ =
             std::make_shared<FakeLargeRecord>(large_payload_size);
 

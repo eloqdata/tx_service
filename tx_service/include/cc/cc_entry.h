@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "cc_req_base.h"
+#include "entry_bitmap.h"
 #include "non_blocking_lock.h"
 #include "slice_data_item.h"
 #include "tx_command.h"
@@ -2052,11 +2053,6 @@ struct LruPage
 
     uint64_t last_access_ts_{0};
 
-    // The largest commit ts of dirty cc entries on this page. This value might
-    // be larger than the actual max commit ts of cc entries. Currently used to
-    // decide if this page has dirty data after a given ts.
-    uint64_t last_dirty_commit_ts_{0};
-
     // The smallest ttl on this page. TTL for deleted key is 0, for normal keys
     // without TTL set is UINT64_MAX. This value is used to decide if this page
     // needs to be scanned when purging deleted entries in memory.
@@ -2249,6 +2245,9 @@ struct CcPage : public LruPage
             return;
         }
 
+        // The entries mix. The next checkpoint scan clears the needless marks.
+        ckpt_marks_.SetFirst(new_keys.size() + keys_.size());
+
         size_t total_size = new_keys.size() + keys_.size();
         size_t res_index = total_size;
         size_t old_index = keys_.size();
@@ -2298,6 +2297,7 @@ struct CcPage : public LruPage
         assert(insert_it == keys_.end() || *insert_it != key);
 
         size_t insert_pos = insert_it - keys_.begin();
+        ckpt_marks_.Insert(insert_pos, false);
         keys_.emplace(insert_it, key);
         entries_.emplace(
             entries_.begin() + insert_pos,
@@ -2329,12 +2329,8 @@ struct CcPage : public LruPage
                 smallest_ttl_ = ttl;
             }
         }
-        if (entry->CommitTs() > last_dirty_commit_ts_)
-        {
-            last_dirty_commit_ts_ = entry->CommitTs();
-        }
-
         size_t insert_pos = insert_it - keys_.begin();
+        ckpt_marks_.Insert(insert_pos, true);
         keys_.emplace(insert_it, key);
         entries_.emplace(entries_.begin() + insert_pos, std::move(entry));
         return insert_pos;
@@ -2353,16 +2349,22 @@ struct CcPage : public LruPage
         return target_idx;
     }
 
-    void Split(std::vector<KeyT> &new_page_keys,
-               std::vector<std::unique_ptr<
-                   CcEntry<KeyT, ValueT, VersionedRecord, RangePartitioned>>>
-                   &new_page_entries,
-               uint64_t &new_last_commit_ts,
-               uint64_t &new_smallest_ttl)
+    /**
+     * @brief Moves the upper half of the entries out, for a new page.
+     * @param[out] new_page_keys The keys moved out.
+     * @param[out] new_page_entries Their entries.
+     * @param[out] new_smallest_ttl Their smallest TTL.
+     * @return Their marks for the checkpoint scan.
+     */
+    EntryBitmap Split(
+        std::vector<KeyT> &new_page_keys,
+        std::vector<std::unique_ptr<
+            CcEntry<KeyT, ValueT, VersionedRecord, RangePartitioned>>>
+            &new_page_entries,
+        uint64_t &new_smallest_ttl)
     {
         new_page_keys.reserve(split_threshold_);
         new_page_entries.reserve(split_threshold_);
-        new_last_commit_ts = 0;
         new_smallest_ttl = UINT64_MAX;
         size_t split_pos = keys_.size() / 2;
         new_page_keys.insert(new_page_keys.end(),
@@ -2370,8 +2372,6 @@ struct CcPage : public LruPage
                              std::make_move_iterator(keys_.end()));
         for (size_t idx = split_pos; idx < entries_.size(); idx++)
         {
-            new_last_commit_ts =
-                std::max(new_last_commit_ts, entries_[idx]->CommitTs());
             if (new_smallest_ttl != 0)
             {
                 if (entries_[idx]->PayloadStatus() == RecordStatus::Deleted)
@@ -2392,6 +2392,7 @@ struct CcPage : public LruPage
         }
         keys_.erase(keys_.begin() + split_pos, keys_.end());
         entries_.erase(entries_.begin() + split_pos, entries_.end());
+        return ckpt_marks_.TakeFrom(split_pos);
     }
 
     // Only used by batch fill slice
@@ -2446,6 +2447,10 @@ struct CcPage : public LruPage
                 entries_[idx - 1]->UpdateCcPage(this);
             }
         }
+
+        // The entries come from several places. The next checkpoint scan clears
+        // the needless marks.
+        ckpt_marks_.SetFirst(Size());
     }
 
     /**
@@ -2472,11 +2477,75 @@ struct CcPage : public LruPage
         const
     {
         auto it = entries_.begin();
-        while (it->get() != cce && it != entries_.end())
+        while (it != entries_.end() && it->get() != cce)
         {
             it++;
         }
         return it - entries_.begin();
+    }
+
+    /**
+     * @brief Has the next checkpoint scan look at an entry. Every change that
+     * a checkpoint has to save must be marked.
+     * @param idx_in_page The entry's position on this page.
+     */
+    void MarkForCkpt(size_t idx_in_page)
+    {
+        assert(idx_in_page < Size());
+        ckpt_marks_.Set(idx_in_page);
+    }
+
+    /**
+     * @brief The same for a caller that does not know the entry's position.
+     * @param cce The entry, which is on this page.
+     */
+    void MarkForCkpt(
+        const CcEntry<KeyT, ValueT, VersionedRecord, RangePartitioned> *cce)
+    {
+        MarkForCkpt(FindEntry(cce));
+    }
+
+    /**
+     * @brief Clears the mark of an entry that a checkpoint scan has looked at,
+     * unless a later scan has to look at it again.
+     * @param idx_in_page The entry's position on this page.
+     */
+    void UnmarkIfDone(size_t idx_in_page)
+    {
+        CcEntry<KeyT, ValueT, VersionedRecord, RangePartitioned> *cce =
+            Entry(idx_in_page);
+        // On a standby with a shared store NeedCkpt() follows the primary's
+        // checkpoints. Once the node is the leader the entry's own state
+        // counts, which is what IsDirty() tells.
+        bool done = !cce->IsDirty() && !cce->NeedCkpt();
+        if constexpr (VersionedRecord)
+        {
+            // Old versions are dropped when no transaction can read them.
+            done = done && cce->payload_.GetArchives() == nullptr;
+        }
+        else
+        {
+            done = done && !cce->HasBufferedCommandList();
+        }
+        if (done)
+        {
+            ckpt_marks_.Clear(idx_in_page);
+        }
+    }
+
+    /**
+     * @return Whether every unsaved entry is marked as such. For assertions.
+     */
+    bool UnsavedEntriesMarked() const
+    {
+        for (size_t idx = 0; idx < entries_.size(); ++idx)
+        {
+            if (entries_[idx]->IsDirty() && !ckpt_marks_.Test(idx))
+            {
+                return false;
+            }
+        }
+        return true;
     }
 
     bool Full() const
@@ -2574,6 +2643,7 @@ struct CcPage : public LruPage
         auto entry_ptr_it = entries_.begin() + idx;
         keys_.erase(key_it);
         entries_.erase(entry_ptr_it);
+        ckpt_marks_.Remove(idx);
     }
 
     void Remove(const KeyT &key)
@@ -2714,6 +2784,7 @@ struct CcPage : public LruPage
 
     // threshold to trigger page split when inserting
     inline static constexpr size_t split_threshold_ = 64;
+    static_assert(split_threshold_ <= EntryBitmap::kCapacity);
     // threshold to trigger page merge
     // needs thorough consideration to configure this as eager merging could
     // lead to thrashing, where a lot of successive delete and insert operations
@@ -2729,6 +2800,16 @@ struct CcPage : public LruPage
         nullptr};
     CcPage<KeyT, ValueT, VersionedRecord, RangePartitioned> *next_page_{
         nullptr};
+
+    /**
+     * The entries that the next checkpoint scan has to look at. An entry with a
+     * value that no checkpoint has saved is always marked. So are entries with
+     * old versions to drop or with commands that wait for an older version. The
+     * mark of an entry that needs nothing of this any more is cleared by the
+     * next scan that looks at it. A scan reads the marks and next_page_ of
+     * every page, so they are neighbors.
+     */
+    EntryBitmap ckpt_marks_;
 
     // CcPage is contained in std::_Rb_tree_node with node key and RBT node
     // pointers (32 bytes)

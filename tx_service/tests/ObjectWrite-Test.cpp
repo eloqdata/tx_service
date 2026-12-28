@@ -414,10 +414,9 @@ public:
     /**
      * @brief Runs a checkpoint scan.
      * @param map The map to scan.
-     * @param last_ckpt_ts The timestamp of the last checkpoint.
      * @return The keys to save and whether each still has an object.
      */
-    std::map<int, bool> Scan(RegisterMap &map, uint64_t last_ckpt_ts)
+    std::map<int, bool> Scan(RegisterMap &map)
     {
         HashPartitionDataSyncScanCc req(table_,
                                         UINT64_MAX - 1,
@@ -427,7 +426,6 @@ public:
                                         /*round_size=*/UINT64_MAX,
                                         ++last_txn_,
                                         /*include_persisted_data=*/false,
-                                        last_ckpt_ts,
                                         nullptr);
         static_cast<CcMap &>(map).Execute(req);
         REQUIRE_FALSE(req.IsError());
@@ -545,8 +543,8 @@ public:
             os << ", object left " << (cce->payload_.cur_payload_ != nullptr);
         }
         os << "\nmap: objects " << map.NormalObjectSize() << ", unsaved up to "
-           << map.last_dirty_commit_ts_ << ", page unsaved up to "
-           << ccp->last_dirty_commit_ts_ << ", earliest TTL "
+           << map.last_dirty_commit_ts_ << ", entry marked "
+           << ccp->ckpt_marks_.Test(ccp->FindEntry(cce)) << ", earliest TTL "
            << ccp->smallest_ttl_;
         for (const std::string &message : TakeStandbyMessages())
         {
@@ -655,6 +653,10 @@ TEST_CASE("A write without the key's lock does the same as one with it",
 
         const std::string without = node.Run(*node.free_, step);
         const std::string with = node.Run(*node.watched_, step);
+        REQUIRE(LeaderShard::Entry(*node.free_, step.key_)
+                    .second->UnsavedEntriesMarked());
+        REQUIRE(LeaderShard::Entry(*node.watched_, step.key_)
+                    .second->UnsavedEntriesMarked());
         INFO("step " << i << ", key " << step.key_ << ", command "
                      << int(step.op_) << ", remote " << step.remote_);
         REQUIRE(without == with);
@@ -714,25 +716,24 @@ TEST_CASE("A checkpoint scan finds every change since the last checkpoint",
     }
     RegisterPage *changed_page = LeaderShard::Entry(map, kChanged).second;
     REQUIRE(LeaderShard::Entry(map, kExpired).second != changed_page);
-    REQUIRE(node.Scan(map, 0).size() == size_t(kKeys));
+    REQUIRE(node.Scan(map).size() == size_t(kKeys));
     for (int key = 0; key < kKeys; ++key)
     {
         LeaderShard::Save(map, key);
     }
-    const uint64_t ckpt_ts = tx_ts;
-    REQUIRE(node.Scan(map, ckpt_ts).empty());
+    REQUIRE(node.Scan(map).empty());
 
     // A command that needs an object finds an expired one and removes it.
     node.Run(map, Step{kExpired, Op::RPushX, 1, 0, tx_ts += 10, false});
-    REQUIRE(node.Scan(map, ckpt_ts) == std::map<int, bool>{{kExpired, false}});
+    REQUIRE(node.Scan(map) == std::map<int, bool>{{kExpired, false}});
 
     node.Run(map, Step{kChanged, Op::Incr, 1, 0, tx_ts += 10, false});
-    REQUIRE(node.Scan(map, ckpt_ts) ==
+    REQUIRE(node.Scan(map) ==
             std::map<int, bool>{{kExpired, false}, {kChanged, true}});
 
-    // The scan does not look at the keys of a page without a later change.
-    changed_page->last_dirty_commit_ts_ = ckpt_ts;
-    REQUIRE(node.Scan(map, ckpt_ts) == std::map<int, bool>{{kExpired, false}});
+    // The scan does not look at keys that their page has not marked.
+    changed_page->ckpt_marks_.SetFirst(0);
+    REQUIRE(changed_page->UnsavedEntriesMarked() == false);
     FLAGS_hash_partition_ckpt_scan_yield_time_us = yield_time;
 }
 
@@ -763,7 +764,6 @@ TEST_CASE("The records of a checkpoint scan stay in the core's checkpoint heap",
                                      kRoundSize,
                                      /*txn=*/99,
                                      /*include_persisted_data=*/false,
-                                     /*previous_ckpt_ts=*/0,
                                      nullptr);
     std::vector<FlushRecord> records;
     size_t rounds = 0;
