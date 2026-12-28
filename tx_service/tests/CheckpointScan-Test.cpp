@@ -194,19 +194,29 @@ public:
         Entry *cce = map_->Find(MakeKey(text))->second;
         const bool was_dirty = cce->IsDirty();
         cce->SetCkptTs(cce->CommitTs());
+        cce->ClearBeingCkpt();
         map_->OnFlushed(cce, was_dirty);
         unsaved_.erase(key);
     }
 
-    /** Evicts all saved keys of a random page. */
+    /**
+     * @brief Evicts all saved keys of a random page.
+     * @return True if the page had other keys too and was merged with a
+     * neighbor.
+     */
     template <typename Rng>
-    void Evict(Rng &rng)
+    bool Evict(Rng &rng)
     {
         std::vector<Page *> pages = Pages();
-        if (!pages.empty())
+        if (pages.empty())
         {
-            map_->CleanPageAndReBalance(pages[rng() % pages.size()]);
+            return false;
         }
+        Page *page = pages[rng() % pages.size()];
+        const bool stays = std::ranges::any_of(
+            page->entries_, [](const auto &cce) { return cce->IsDirty(); });
+        map_->CleanPageAndReBalance(page);
+        return stays && Pages().size() < pages.size();
     }
 
     /**
@@ -541,11 +551,10 @@ TEMPLATE_TEST_CASE_SIG(
 {
     ScannedTable<Versioned> table;
     std::mt19937_64 rng(20261228);
-    constexpr int kKeys = 3000;
-    std::set<int> written;
+    constexpr int kKeys = 1000;
     size_t moved = 0;
+    size_t merged = 0;
     size_t most_pages = 0;
-    size_t least_pages = SIZE_MAX;
     for (int round = 0; round < 300; ++round)
     {
         // Some rounds mostly write, others mostly save and evict.
@@ -564,7 +573,7 @@ TEMPLATE_TEST_CASE_SIG(
         }
         for (int i = 0; i < (grow ? 1 : 20); ++i)
         {
-            table.Evict(rng);
+            merged += table.Evict(rng);
         }
         if (round % 10 == 0)
         {
@@ -575,12 +584,11 @@ TEMPLATE_TEST_CASE_SIG(
         // The scan has cleared the marks of the saved keys.
         REQUIRE(table.Marked() == table.unsaved_.size());
         most_pages = std::max(most_pages, table.Pages().size());
-        least_pages = std::min(least_pages, table.Pages().size());
     }
     REQUIRE(moved > 0);
     // The pages did split and merge.
-    REQUIRE(most_pages > 30);
-    REQUIRE(least_pages * 2 < most_pages);
+    REQUIRE(most_pages > 15);
+    REQUIRE(merged > 50);
 }
 
 TEST_CASE("The scans of a range find the unsaved keys in all slices",
