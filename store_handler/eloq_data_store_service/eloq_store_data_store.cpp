@@ -30,7 +30,6 @@
 #include <chrono>
 #include <filesystem>
 #include <memory>
-#include <sstream>
 
 #include "butil/third_party/murmurhash3/murmurhash3.h"
 #include "common.h"
@@ -225,8 +224,6 @@ void EloqStoreDataStoreFactory::SetAttachedBuckets(
     {
         return;
     }
-    const uint16_t num_workers =
-        eloq_store_configs_.eloqstore_configs_.num_threads;
     std::lock_guard<std::mutex> lk(partitions_mux_);
     if (bucket_ids == nullptr)
     {
@@ -234,36 +231,27 @@ void EloqStoreDataStoreFactory::SetAttachedBuckets(
     }
     else
     {
-        std::vector<uint32_t> per_worker(num_workers, 0);
+        std::vector<uint32_t> partitions;
         for (uint32_t bucket_id = 0; bucket_id < ELOQ_BUCKET_COUNT; ++bucket_id)
         {
             if (bucket_ids->empty() || bucket_ids->count(bucket_id) > 0)
             {
                 // A bucket is one partition of each hash-partitioned table.
-                ++per_worker[::eloqstore::TableIdent({}, bucket_id)
-                                 .ShardIndex(num_workers)];
+                partitions.push_back(bucket_id);
             }
         }
-        partitions_.insert_or_assign(shard_id, std::move(per_worker));
+        partitions_.insert_or_assign(shard_id, std::move(partitions));
     }
-    std::vector<uint32_t> all(num_workers, 0);
-    for (const auto &[_, per_worker] : partitions_)
+    std::vector<uint32_t> all;
+    for (const auto &[_, partitions] : partitions_)
     {
-        for (size_t worker = 0; worker < all.size(); ++worker)
-        {
-            all[worker] += per_worker[worker];
-        }
+        all.insert(all.end(), partitions.begin(), partitions.end());
     }
-    if (store_->SetPartitionsPerShard(all))
+    if (store_->SetPartitions(all))
     {
-        std::ostringstream counts;
-        for (uint32_t count : all)
-        {
-            counts << ' ' << count;
-        }
-        LOG(INFO) << "The EloqStore workers share the disk rate limit by their "
-                     "partitions:"
-                  << counts.str();
+        LOG(INFO) << "The EloqStore workers share the disk limits by their "
+                     "partitions, "
+                  << all.size() << " in all";
     }
 }
 
@@ -307,6 +295,14 @@ void EloqStoreDataStoreFactory::EndCheckpoint(uint64_t id)
     {
         store->EndCheckpoint(id);
     }
+}
+
+uint32_t EloqStoreDataStoreFactory::DiskOfPartition(int32_t partition_id)
+{
+    const ::eloqstore::EloqStore *store = StartedStore();
+    return store == nullptr
+               ? 0
+               : static_cast<uint32_t>(store->DiskOf(partition_id));
 }
 
 void EloqStoreDataStoreFactory::HurryCheckpoint()

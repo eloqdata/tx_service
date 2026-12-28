@@ -27,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -799,10 +800,11 @@ private:
     void SendNextBatch(PartitionCallbackData *partition);
 
     /**
-     * @brief The line of the core that writes a partition.
+     * @brief The line of the core that writes a partition, for the partition's
+     * disk.
      *
-     * Assumes that each data shard has as many cores as this node, which is so
-     * if they are co-located.
+     * Assumes that each data shard has as many cores as this node and the same
+     * disks, which is so if they are co-located.
      *
      * @param data_shard_id The data shard that holds the partition.
      * @param partition_id The partition.
@@ -1170,10 +1172,11 @@ private:
 
     bthread::Mutex write_lines_mux_;
     /**
-     * Where the batches of checkpoints wait for their turn, by data shard and
-     * core. Guarded by write_lines_mux_; a line stays where it is.
+     * Where the batches of checkpoints wait for their turn, by data shard, core
+     * and disk. Guarded by write_lines_mux_; a line stays where it is.
      */
-    std::map<std::pair<uint32_t, uint32_t>, BatchWriteLine> write_lines_;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, BatchWriteLine>
+        write_lines_;
 
     friend class ReadClosure;
     friend class BatchWriteRecordsClosure;

@@ -129,6 +129,19 @@ DEFINE_uint32(eloq_store_rate_bg_ratio,
               "compaction and garbage collection use what the reads of "
               "clients leave, and at least a tenth of the clients' share. "
               "Writes never get more than their share.");
+DEFINE_uint64(eloq_store_disk_write_limit_mbps,
+              kEloqStoreDefaults.disk_write_limit_mbps,
+              "MB per second that EloqStore writes to each disk at most, "
+              "instead of eloq_store_rate_bg_ratio; 0 for that percentage. "
+              "For disks that hold up reads once more is written to them. "
+              "What is over the limit waits in EloqStore.");
+DEFINE_uint32(eloq_store_max_write_tasks_per_disk,
+              1,
+              "How many checkpoint batches, compactions and clean-ups each "
+              "EloqStore worker runs for one disk at a time. The others wait "
+              "in line, so that each has the worker's share of the disk for "
+              "itself and ends early. 0 for no limit, which is the default "
+              "with a cloud store or without any disk limit.");
 DEFINE_bool(eloq_store_pace_checkpoints,
             true,
             "EloqStore spreads the writes of a checkpoint evenly over the "
@@ -220,7 +233,8 @@ DEFINE_string(eloq_store_key_log_limit,
 DEFINE_uint32(eloq_store_max_compact_concurrency,
               1,
               "EloqStore maximum number of compaction rounds a shard runs at "
-              "a time; 0 for no limit.");
+              "a time, for each disk if eloq_store_max_write_tasks_per_disk is "
+              "set; 0 for no limit.");
 DEFINE_uint32(eloq_store_max_compact_value_files,
               16,
               "EloqStore maximum number of value files a compaction round "
@@ -759,6 +773,12 @@ EloqStoreConfig::EloqStoreConfig(const INIReader &config_reader,
             : config_reader.GetInteger("store",
                                        "eloq_store_rate_bg_ratio",
                                        FLAGS_eloq_store_rate_bg_ratio);
+    eloqstore_configs_.disk_write_limit_mbps =
+        !CheckCommandLineFlagIsDefault("eloq_store_disk_write_limit_mbps")
+            ? FLAGS_eloq_store_disk_write_limit_mbps
+            : config_reader.GetInteger("store",
+                                       "eloq_store_disk_write_limit_mbps",
+                                       FLAGS_eloq_store_disk_write_limit_mbps);
     pace_checkpoints_ =
         !CheckCommandLineFlagIsDefault("eloq_store_pace_checkpoints")
             ? FLAGS_eloq_store_pace_checkpoints
@@ -980,6 +1000,21 @@ EloqStoreConfig::EloqStoreConfig(const INIReader &config_reader,
         << "EloqStore logs key page changes; limit of a partition's log: "
         << (eloqstore_configs_.key_log_limit == 0 ? "size of its pages"
                                                   : key_log_limit_str);
+    // Without a disk limit one task may not keep a disk busy, and with a cloud
+    // store it mostly waits for uploads.
+    const bool one_task_suffices =
+        eloqstore_configs_.cloud_store_path.empty() &&
+        (eloqstore_configs_.disk_rate_limit_iops != 0 ||
+         eloqstore_configs_.disk_rate_limit_mbps != 0 ||
+         eloqstore_configs_.disk_write_limit_mbps != 0);
+    eloqstore_configs_.max_write_tasks_per_disk =
+        !CheckCommandLineFlagIsDefault("eloq_store_max_write_tasks_per_disk")
+            ? FLAGS_eloq_store_max_write_tasks_per_disk
+            : config_reader.GetInteger(
+                  "store",
+                  "eloq_store_max_write_tasks_per_disk",
+                  one_task_suffices ? FLAGS_eloq_store_max_write_tasks_per_disk
+                                    : 0);
     eloqstore_configs_.max_compact_concurrency =
         !CheckCommandLineFlagIsDefault("eloq_store_max_compact_concurrency")
             ? FLAGS_eloq_store_max_compact_concurrency

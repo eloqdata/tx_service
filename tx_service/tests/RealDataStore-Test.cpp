@@ -247,7 +247,9 @@ public:
                << "eloq_store_init_page_count=1024\n"
                << "eloq_store_root_meta_cache_size=16MB\n"
                << "eloq_store_buffer_pool_size=64MB\n"
-               << "eloq_store_local_space_limit=1GB\n";
+               << "eloq_store_local_space_limit=1GB\n"
+               << "eloq_store_data_path_list=" << (dir_ / "disk0").string()
+               << ',' << (dir_ / "disk1").string() << '\n';
 #elif defined(DATA_STORE_TYPE_ELOQDSS_ROCKSDB_CLOUD_S3)
         config << "rocksdb_write_buffer_size=4MB\n"
                << "rocksdb_target_file_size_base=4MB\n"
@@ -710,6 +712,31 @@ TEST_CASE("production datastore keeps the deletes of a flush during recovery",
         REQUIRE(read(key) == EloqDS::remote::DataStoreError::NO_ERROR);
     }
 #endif
+#endif
+}
+
+TEST_CASE("production datastore tells which disk a partition is on",
+          "[real-datastore][disks]")
+{
+    if (!RunRealStore())
+    {
+        SKIP("set ELOQ_RUN_REAL_STORE_TEST=1 to run production datastore IO");
+    }
+
+#if !defined(DATA_STORE_TYPE_ELOQDSS_ELOQSTORE)
+    SKIP("only EloqStore spreads its partitions over several disks");
+#else
+    RealStoreFixture fixture;
+    EloqDS::DataStoreFactory *factory = fixture.Service().GetDataStoreFactory();
+    for (int32_t partition_id = 0; partition_id < 8; ++partition_id)
+    {
+        CAPTURE(partition_id);
+        // Both disks have the same size, so they take turns.
+        REQUIRE(factory->DiskOfPartition(partition_id) ==
+                factory->DiskOfPartition(partition_id + 2));
+        REQUIRE(factory->DiskOfPartition(partition_id) !=
+                factory->DiskOfPartition(partition_id + 1));
+    }
 #endif
 }
 

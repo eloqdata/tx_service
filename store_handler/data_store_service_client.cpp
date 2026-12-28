@@ -314,9 +314,9 @@ void DataStoreServiceClient::ScheduleTimerTasks()
  * If the store makes each batch durable by itself (partition_progress_fptr is
  * set and NeedPersistKV() is false), batches are smaller
  * (MAX_DURABLE_BATCH_SIZE), and each frees its records and marks their cc
- * entries as saved once it is written. Only a few batches per core of the
- * store are in flight then (ckpt_batch_writes_per_core), so that they end one
- * after another and memory becomes free steadily.
+ * entries as saved once it is written. Only a few batches per core and disk of
+ * the store are in flight then (ckpt_batch_writes_per_core), so that they end
+ * one after another and memory becomes free steadily.
  *
  * The function distinguishes hash- and range-partitioned tables, computes
  * per-partition batches, and updates per-record timestamps/TTLs and operation
@@ -5714,9 +5714,14 @@ BatchWriteLine &DataStoreServiceClient::WriteLineOf(uint32_t data_shard_id,
     // EloqStore assigns partitions to its cores in the same way
     // (TableIdent::ShardIndex).
     const uint32_t core = static_cast<uint32_t>(partition_id) % core_cnt;
+    const uint32_t disk =
+        data_store_service_ == nullptr
+            ? 0
+            : data_store_service_->GetDataStoreFactory()->DiskOfPartition(
+                  partition_id);
     std::lock_guard<bthread::Mutex> lk(write_lines_mux_);
     return write_lines_
-        .try_emplace(std::pair{data_shard_id, core},
+        .try_emplace(std::tuple{data_shard_id, core, disk},
                      [this](PartitionCallbackData *partition)
                      { SendNextBatch(partition); })
         .first->second;

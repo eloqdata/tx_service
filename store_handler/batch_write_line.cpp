@@ -33,11 +33,12 @@ namespace EloqDS
 DEFINE_uint32(
     ckpt_batch_writes_per_core,
     2,
-    "How many batches of checkpoint data are written to one core of "
-    "the data store at a time, if the store makes each batch durable "
-    "by itself (EloqStore). The others wait, so that batches end, and "
-    "free their memory, one after another. With 1, a partition that the "
-    "store compacts holds up all others of its core. 0: no limit");
+    "How many batches of checkpoint data are sent to one core of "
+    "the data store at a time for each of its disks, if the store makes "
+    "each batch durable by itself (EloqStore). The others wait, so that "
+    "batches end, and free their memory, one after another. With 1, the "
+    "core has nothing to write while the next batch is on its way. 0: no "
+    "limit");
 
 void BatchWriteLine::Submit(PartitionCallbackData *partition)
 {

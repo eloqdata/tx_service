@@ -154,6 +154,8 @@ public:
     void EndCheckpoint(uint64_t id) override;
     void HurryCheckpoint() override;
 
+    uint32_t DiskOfPartition(int32_t partition_id) override;
+
     /**
      * @brief The configuration of the store.
      * @return The configuration.
@@ -240,9 +242,9 @@ private:
     void RegisterShardStore(uint32_t shard_id, EloqStoreDataStore *data_store);
 
     /**
-     * @brief Counts the partitions of each worker of the store over all
-     * attached data shards, and lets the store divide its disk rate limit in
-     * proportion (EloqStore::SetPartitionsPerShard()). Does nothing unless
+     * @brief Collects the partitions of all attached data shards, and lets the
+     * store divide its disk limits among its workers in proportion
+     * (EloqStore::SetPartitions()). Does nothing unless
      * SetHashPartitioned() was called with true.
      * @param shard_id A data shard that was attached or is about to be
      * detached.
@@ -255,8 +257,7 @@ private:
     bool hash_partitioned_{false};  ///< See SetHashPartitioned().
     std::mutex partitions_mux_;     ///< Guards partitions_.
     /**
-     * Per attached data shard, how many partitions of a hash-partitioned table
-     * each worker of the store has.
+     * Per attached data shard, the partitions of a hash-partitioned table.
      */
     std::unordered_map<uint32_t, std::vector<uint32_t>> partitions_;
     /**

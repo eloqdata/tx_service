@@ -67,11 +67,12 @@ a global reopen) consult a filter for the partitions of that shard's buckets,
 set before every attach (`SetPartitionBuckets`); ordinary reads and writes do
 not.
 
-The buckets also decide how the store's workers share its disk rate limit.
+The buckets also decide how the store's workers share its disk limits.
 Partition `p` of a table belongs to worker `p` modulo the number of workers, so
-the workers rarely have equally many. Whenever a data shard is attached or
-detached, the factory counts the partitions of each worker, and the store gives
-each worker its part of the limit (`EloqStore::SetPartitionsPerShard()`). This
+the workers rarely have equally many, and rarely some on every disk. Whenever a
+data shard is attached or detached, the factory tells the store all partitions,
+and the store gives each worker its part of the limits, for writes its part of
+each disk's limit (`EloqStore::SetPartitions()`). This
 needs partitions of about the same size, one per bucket, so it is only done if
 EloqKV is the only engine: its tables are partitioned by hash. With
 range-partitioned tables every worker gets the same part. Buckets that move to
@@ -85,6 +86,14 @@ and how long the writes may take, and when all rounds have concluded
 its write rate from that, up to its part of the disk limit
 (`eloqstore/docs/design/io_qos.md`). `eloq_store_pace_checkpoints` turns it off.
 Only data stores in the same process are told; others write as fast as they can.
+
+Two limits keep the writes from holding up reads in the disk.
+`eloq_store_disk_write_limit_mbps` is the most that is written to each disk;
+without it writes get `eloq_store_rate_bg_ratio` percent of the disk limits. And
+each worker runs one task per disk at a time that writes or cleans up
+(`eloq_store_max_write_tasks_per_disk`): checkpoint batches and compactions wait
+in the same line. With a cloud store, or without any disk limit, there is no
+such line unless the option is set.
 
 EloqDSS can run as a separate brpc service or be colocated with the tx service.
 The client resolves a KV partition to a DSS shard and current owner. A colocated
@@ -191,14 +200,15 @@ evictable until then. Two rules keep memory coming back steadily, whether a core
 has few large partitions or many small ones:
 
 - Such a batch holds up to 16 MB instead of 64 MB.
-- Two batches per core of the store are in flight at a time
+- Two batches per core and disk of the store are in flight at a time
   (`ckpt_batch_writes_per_core`; 0 turns the limit off). The other partitions
   wait in a line (`BatchWriteLine`), first those of the flush that came first;
-  partitions of one flush take turns.
+  partitions of one flush take turns. The factory tells which disk a partition
+  is on (`DataStoreFactory::DiskOfPartition()`).
 
-It is two batches, of different partitions, because the store does not write a
-partition while it compacts it, which can take many seconds. EloqStore compacts
-one partition per core at a time, so the second batch still gets through.
+It is two batches, of different partitions, so that the store has the next one
+at hand when it has written one, and so that a partition which the store
+compacts does not hold up the others.
 
 Flushes whose entries can only be published at their end (RocksDB, MVCC) have
 nothing to gain from this: they send one batch of up to 64 MB per partition at
@@ -275,9 +285,9 @@ term writable again.
 | Requests for a `Starting` shard wait on its waiting list | `store_handler/eloq_data_store_service/data_store_service.h`; `store_handler/eloq_data_store_service/data_store_service.cpp` |
 | The client retries at once only when the shard is reachable, and binds data shards to NG leaders by term | `store_handler/data_store_service_client.h`; `store_handler/data_store_service_client.cpp`; `store_handler/data_store_service_client_closure.h`; `store_handler/eloq_data_store_service/data_store_service_config.cpp` |
 | One EloqStore hosts every data shard the node leads, and sweeps only the partitions of the shard a request names | `store_handler/eloq_data_store_service/eloq_store_data_store_factory.h`; `store_handler/eloq_data_store_service/eloq_store_data_store.h`; `store_handler/eloq_data_store_service/eloq_store_data_store.cpp`; `store_handler/eloq_data_store_service/data_store.h` |
-| The store's workers share its disk rate limit by their partitions if all tables are hash-partitioned | `store_handler/eloq_data_store_service/eloq_store_data_store.cpp` (`SetAttachedBuckets`); `core/src/storage_init.cpp` |
+| The store's workers share its disk limits by their partitions if all tables are hash-partitioned | `store_handler/eloq_data_store_service/eloq_store_data_store.cpp` (`SetAttachedBuckets`); `core/src/storage_init.cpp` |
 | The store paces the writes of announced checkpoints | `tx_service/src/checkpointer.cpp` (`Ckpt`, `HurryCkpt`); `store_handler/data_store_service_client.cpp`; `store_handler/eloq_data_store_service/eloq_store_data_store.cpp` (`EloqStoreDataStoreFactory::BeginCheckpoint`); `tx_service/tests/CkptCycle-Test.cpp` |
-| Batches that are durable by themselves free their records one after another, a few per core of the store at a time | `store_handler/batch_write_line.h`; `store_handler/batch_write_line.cpp`; `store_handler/data_store_service_client.cpp` (`PutAllImpl`); `store_handler/data_store_service_client_closure.cpp` (`PartitionBatchCallback`); `tx_service/tests/CheckpointFlush-Test.cpp` |
+| Batches that are durable by themselves free their records one after another, a few per core and disk of the store at a time | `store_handler/batch_write_line.h`; `store_handler/batch_write_line.cpp`; `store_handler/data_store_service_client.cpp` (`PutAllImpl`); `store_handler/data_store_service_client_closure.cpp` (`PartitionBatchCallback`); `tx_service/tests/CheckpointFlush-Test.cpp` |
 | A write's records are copied and freed in slices on a worker, a batch's record buffers before it is reported complete | `store_handler/eloq_data_store_service/sliced_work.h`; `store_handler/data_store_service_client_closure.cpp`; `store_handler/eloq_data_store_service/eloq_store_data_store.cpp`; `tx_service/tests/CheckpointFlush-Test.cpp` |
 | Embedded RocksDB implements the same handler contract without DSS transport | `store_handler/rocksdb_handler.h`; `store_handler/rocksdb_handler.cpp` |
 | Checkpoint data sync depends on `PutAll` and the optional persistence barrier | `tx_service/src/cc/local_cc_shards.cpp`; `tx_service/include/data_sync_task.h`; `tx_service/src/data_sync_task.cpp`; `tx_service/src/checkpointer.cpp` |

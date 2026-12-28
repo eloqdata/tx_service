@@ -171,6 +171,18 @@ public:
     virtual void HurryCheckpoint()
     {
     }
+
+    /**
+     * @brief The disk that the data stores of this node keep a partition on.
+     * What waits for one disk does not hold up what is written to another.
+     * @param partition_id The partition.
+     * @return A number for the disk; the same for all if that is not known.
+     */
+    virtual uint32_t DiskOfPartition(int32_t partition_id)
+    {
+        (void) partition_id;
+        return 0;
+    }
 };
 
 }  // namespace EloqDS

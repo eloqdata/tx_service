@@ -35,18 +35,20 @@ namespace EloqDS
 struct PartitionCallbackData;
 
 /**
- * @brief The partitions that wait to write a batch to one core of the data
- * store.
+ * @brief The partitions that wait for one core of the data store to write a
+ * batch to one of its disks.
  *
  * The core has a fixed share of the disk. If all partitions of a flush wrote at
  * the same time, they would share it and all end at about the same time, and
  * the flush would free its memory only then. In a line only a few of them write
- * at a time (ckpt_batch_writes_per_core), so memory becomes free steadily.
+ * at a time (ckpt_batch_writes_per_core), so memory becomes free steadily. Each
+ * disk has a line of its own, so that none has nothing to write because all
+ * those few partitions are on another one.
  *
  * Partitions of the flush that came first go first, and those of one flush take
  * turns. The store writes only one batch of a partition at a time, and none
  * while it compacts the partition, which can take many seconds. So a partition
- * that is being written is passed over: it takes up one of the core's writes at
+ * that is being written is passed over: it takes up one of the line's writes at
  * most, and the others go on.
  */
 class BatchWriteLine
@@ -90,7 +92,7 @@ private:
      */
     bool IsWriting(const PartitionCallbackData &partition) const;
     /**
-     * @brief Sends batches until the core has as many as it may have.
+     * @brief Sends batches until as many are being written as may be.
      *
      * @param lk Holds mux_, and holds it again on return.
      */
