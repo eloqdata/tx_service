@@ -42,6 +42,12 @@ public:
 
     ::eloqstore::KvOptions eloqstore_configs_{};
 
+    /**
+     * Whether the store hears of checkpoints and spreads the writes of each
+     * over the time until the next one (EloqStore::BeginCheckpoint()).
+     */
+    bool pace_checkpoints_{true};
+
     // Branch name passed to EloqStore::Start().  Populated from
     // FLAGS_eloq_dss_branch_name by the caller before the factory is
     // constructed.  Defaults to "main" so that code paths that never set this

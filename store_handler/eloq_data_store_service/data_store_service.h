@@ -657,6 +657,15 @@ public:
     }
 
     /**
+     * @brief The factory of the data stores, for calls that change them.
+     * @return The factory; lives as long as this service.
+     */
+    DataStoreFactory *GetDataStoreFactory()
+    {
+        return data_store_factory_.get();
+    }
+
+    /**
      * @brief Counts a write about to be submitted to the shard's store.
      *
      * One half of a store-then-load handshake with SwitchReadWriteToReadOnly:

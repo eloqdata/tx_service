@@ -129,6 +129,12 @@ DEFINE_uint32(eloq_store_rate_bg_ratio,
               "compaction and garbage collection use what the reads of "
               "clients leave, and at least a tenth of the clients' share. "
               "Writes never get more than their share.");
+DEFINE_bool(eloq_store_pace_checkpoints,
+            true,
+            "EloqStore spreads the writes of a checkpoint evenly over the "
+            "time until the next one, as far as the disk limits allow. If off, "
+            "a checkpoint writes as fast as they allow until it is done. Needs "
+            "a disk limit.");
 DEFINE_uint64(
     eloq_store_max_processing_time_us,
     20,
@@ -753,6 +759,12 @@ EloqStoreConfig::EloqStoreConfig(const INIReader &config_reader,
             : config_reader.GetInteger("store",
                                        "eloq_store_rate_bg_ratio",
                                        FLAGS_eloq_store_rate_bg_ratio);
+    pace_checkpoints_ =
+        !CheckCommandLineFlagIsDefault("eloq_store_pace_checkpoints")
+            ? FLAGS_eloq_store_pace_checkpoints
+            : config_reader.GetBoolean("store",
+                                       "eloq_store_pace_checkpoints",
+                                       FLAGS_eloq_store_pace_checkpoints);
     const uint64_t max_processing_time_us =
         !CheckCommandLineFlagIsDefault("eloq_store_max_processing_time_us")
             ? FLAGS_eloq_store_max_processing_time_us

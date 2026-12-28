@@ -4434,6 +4434,34 @@ void DataStoreServiceClient::SetFinishOnBackups(
         });
 }
 
+void DataStoreServiceClient::BeginCheckpoint(uint64_t id,
+                                             uint64_t unsaved_keys,
+                                             std::chrono::microseconds time)
+{
+    // Data stores on other nodes are not told: they write as fast as they can.
+    if (data_store_service_ != nullptr)
+    {
+        data_store_service_->GetDataStoreFactory()->BeginCheckpoint(
+            id, unsaved_keys, time);
+    }
+}
+
+void DataStoreServiceClient::EndCheckpoint(uint64_t id)
+{
+    if (data_store_service_ != nullptr)
+    {
+        data_store_service_->GetDataStoreFactory()->EndCheckpoint(id);
+    }
+}
+
+void DataStoreServiceClient::HurryCheckpoint()
+{
+    if (data_store_service_ != nullptr)
+    {
+        data_store_service_->GetDataStoreFactory()->HurryCheckpoint();
+    }
+}
+
 bool DataStoreServiceClient::SyncLocalFiles()
 {
     return data_store_service_->SyncLocalFiles();

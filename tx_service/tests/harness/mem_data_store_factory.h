@@ -1,16 +1,68 @@
 #pragma once
 
+#include <chrono>
+#include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <vector>
 
 #include "eloq_data_store_service/data_store_factory.h"
 #include "mem_data_store.h"
 
 namespace EloqDS
 {
+/**
+ * @brief What the data stores of this process were told about checkpoints.
+ */
+struct CheckpointCalls
+{
+    /** One call of BeginCheckpoint(). */
+    struct Begun
+    {
+        uint64_t id_{0};
+        uint64_t unsaved_keys_{0};
+        std::chrono::microseconds time_{0};
+    };
+
+    std::vector<Begun> begun_;
+    uint64_t ended_{0};  ///< The last id given to EndCheckpoint().
+    size_t hurried_{0};  ///< Calls of HurryCheckpoint().
+};
+
 class MemDataStoreFactory : public DataStoreFactory
 {
 public:
+    /**
+     * @brief The calls so far, of all factories together.
+     * @return A copy.
+     */
+    static CheckpointCalls Calls()
+    {
+        std::lock_guard<std::mutex> lk(calls_mux_);
+        return calls_;
+    }
+
+    void BeginCheckpoint(uint64_t id,
+                         uint64_t unsaved_keys,
+                         std::chrono::microseconds time) override
+    {
+        std::lock_guard<std::mutex> lk(calls_mux_);
+        calls_.begun_.push_back({id, unsaved_keys, time});
+    }
+
+    void EndCheckpoint(uint64_t id) override
+    {
+        std::lock_guard<std::mutex> lk(calls_mux_);
+        calls_.ended_ = id;
+    }
+
+    void HurryCheckpoint() override
+    {
+        std::lock_guard<std::mutex> lk(calls_mux_);
+        ++calls_.hurried_;
+    }
+
     explicit MemDataStoreFactory(bool fail_flush_data = false)
         : fail_flush_data_(fail_flush_data)
     {
@@ -98,6 +150,8 @@ public:
     }
 
 private:
+    static inline std::mutex calls_mux_;   ///< Guards calls_.
+    static inline CheckpointCalls calls_;  ///< See Calls().
     const bool fail_flush_data_{false};
 };
 }  // namespace EloqDS

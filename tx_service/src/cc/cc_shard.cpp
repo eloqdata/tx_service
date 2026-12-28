@@ -2028,6 +2028,14 @@ void CcShard::NotifyCkpt(bool request_ckpt, const char *reason)
     }
 }
 
+void CcShard::HurryCkpt(const char *reason)
+{
+    if (ckpter_ != nullptr)
+    {
+        ckpter_->HurryCkpt(reason);
+    }
+}
+
 bool CcShard::IsOngoingDataSync() const
 {
     return ckpter_ != nullptr && ckpter_->IsOngoingDataSync();

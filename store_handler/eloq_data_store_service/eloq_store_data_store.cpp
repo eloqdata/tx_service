@@ -267,6 +267,57 @@ void EloqStoreDataStoreFactory::SetAttachedBuckets(
     }
 }
 
+::eloqstore::EloqStore *EloqStoreDataStoreFactory::StartedStore()
+{
+    std::lock_guard<std::mutex> lk(store_mux_);
+    return store_.get();
+}
+
+void EloqStoreDataStoreFactory::BeginCheckpoint(uint64_t id,
+                                                uint64_t unsaved_keys,
+                                                std::chrono::microseconds time)
+{
+    ::eloqstore::EloqStore *store = StartedStore();
+    if (store == nullptr || !eloq_store_configs_.pace_checkpoints_)
+    {
+        return;
+    }
+    store->BeginCheckpoint(id, unsaved_keys, time.count());
+    uint64_t written = 0;
+    for (uint16_t worker = 0;
+         worker < eloq_store_configs_.eloqstore_configs_.num_threads;
+         ++worker)
+    {
+        written += store->GetIoQosStats(worker).bg_rate_.admitted_bytes_;
+    }
+    LOG(INFO) << "Checkpoint " << id << ": " << unsaved_keys
+              << " unsaved keys, to be written within " << time.count() / 1000
+              << " ms. Written by EloqStore since the "
+              << "last one began: "
+              << ((written - std::min(written, written_before_checkpoint_)) >>
+                  20)
+              << " MB";
+    written_before_checkpoint_ = written;
+}
+
+void EloqStoreDataStoreFactory::EndCheckpoint(uint64_t id)
+{
+    ::eloqstore::EloqStore *store = StartedStore();
+    if (store != nullptr)
+    {
+        store->EndCheckpoint(id);
+    }
+}
+
+void EloqStoreDataStoreFactory::HurryCheckpoint()
+{
+    ::eloqstore::EloqStore *store = StartedStore();
+    if (store != nullptr)
+    {
+        store->HurryCheckpoint();
+    }
+}
+
 EloqStoreDataStore::EloqStoreDataStore(uint32_t shard_id,
                                        DataStoreService *data_store_service)
     : DataStore(shard_id, data_store_service)

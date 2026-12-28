@@ -342,6 +342,15 @@ memory ([03](03-concurrency-control.md)); the shard heap is shared by every NG
 the node hosts, which is why the cycle is per node. The node exports the count
 as the `checkpoint_cycles_concluded_total` metric.
 
+A round of the timer may take nine tenths of the interval, at most a minute: the
+data store is told so and spreads the writes over that time
+([09](09-store-handler.md)). A key that changes right after a round started is
+thus durable in the data store after almost two intervals; until then the log has
+it. Nobody waits for such a round. A round that was requested, the last one
+before shutdown and one during recovery are written as fast as possible, and so
+is a round already running once requests wait for memory or a snapshot for a
+standby or a backup starts (`Checkpointer::HurryCkpt()`).
+
 ## Cross-cutting invariants
 
 - A checkpoint timestamp never passes an active write whose outcome is not
@@ -369,6 +378,7 @@ as the `checkpoint_cycles_concluded_total` metric.
 | Checkpoint triggers distinguish periodic, shutdown, memory-pressure, dirty-memory, and explicit requests | `tx_service/include/checkpointer.h`; `tx_service/src/checkpointer.cpp`; `tx_service/include/cc/cc_shard.h`; `tx_service/src/cc/cc_shard.cpp`; `tx_service/src/cc/cc_req_misc.cpp` |
 | A round is one node-wide cycle, concluded when every NG's flush started by the round has concluded | `tx_service/include/data_sync_task.h` (`CkptCycle`, `DataSyncStatus::JoinCkptCycle`); `tx_service/src/data_sync_task.cpp`; `tx_service/src/checkpointer.cpp` (`Ckpt`); `tx_service/include/checkpointer.h` (`ConcludedCkptCycles`, `OnCkptCycleConcluded`) |
 | The concluded-cycle count is exported as a metric; live rounds merged into a held checkpoint flush task, and an NG's flush abandoned on a leadership change, are checked on a multi-node cluster | `tx_service/include/tx_service_metrics.h` (`NAME_CHECKPOINT_CYCLES_CONCLUDED_TOTAL`); `tx_service/src/data_sync_task.cpp` (`CkptCycle::Release`); EloqDoc `cmake/tests/multinode/ckpt_cycles.py` |
+| Periodic rounds are paced, others are not | `tx_service/src/checkpointer.cpp` (`Ckpt`, `HurryCkpt`); `tx_service/include/checkpointer.h` (`CkptWriteTime`); `tx_service/src/cc/cc_req_misc.cpp` (`ShardCleanCc::Execute`); `tx_service/src/store/snapshot_manager.cpp`; `tx_service/tests/CkptCycle-Test.cpp` |
 | Dirty entries flow through data-sync tasks and the store durability barrier | `tx_service/include/data_sync_task.h`; `tx_service/src/data_sync_task.cpp`; `tx_service/src/cc/local_cc_shards.cpp`; `tx_service/include/store/data_store_handler.h` |
 | Range data-sync scan references are released on their source shard after consumption | `tx_service/include/cc/cc_request.h`; `tx_service/include/cc/local_cc_shards.h`; `tx_service/src/cc/local_cc_shards.cpp` |
 | Leader recovery replays all log groups under a candidate term before service | `tx_service/include/fault/cc_node.h`; `tx_service/src/fault/cc_node.cpp`; `tx_service/include/fault/log_replay_service.h`; `tx_service/src/fault/log_replay_service.cpp` |

@@ -243,6 +243,11 @@ public:
     void SetFinishOnBackups(
         std::function<void(uint32_t, std::function<void(bool)>)>
             finish_on_backups) override;
+    void BeginCheckpoint(uint64_t id,
+                         uint64_t unsaved_keys,
+                         std::chrono::microseconds time) override;
+    void EndCheckpoint(uint64_t id) override;
+    void HurryCheckpoint() override;
     bool SyncLocalFiles() override;
     bool PrepareCopy(const std::string &copy_name) override;
     bool InstallPushed(uint32_t ng_id, const std::string &pushed) override;

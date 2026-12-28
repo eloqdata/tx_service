@@ -115,7 +115,13 @@ Checkpointer::Checkpointer(LocalCcShards &shards,
 
 void Checkpointer::OnCkptCycleConcluded()
 {
-    concluded_ckpt_cycles_.fetch_add(1, std::memory_order_acq_rel);
+    const uint64_t concluded =
+        concluded_ckpt_cycles_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (store_hd_ != nullptr &&
+        concluded >= started_ckpt_cycles_.load(std::memory_order_acquire))
+    {
+        store_hd_->EndCheckpoint(concluded);
+    }
     if (metrics::enable_metrics)
     {
         metrics::Meter *meter = local_shards_.GetNodeMeter();
@@ -129,7 +135,8 @@ void Checkpointer::OnCkptCycleConcluded()
 std::pair<uint64_t, uint64_t> Checkpointer::GetNewCheckpointTs(
     uint32_t node_group_id,
     bool is_last_ckpt,
-    CkptTsCc::PinningTxInfo &pinning_tx)
+    CkptTsCc::PinningTxInfo &pinning_tx,
+    uint64_t &dirty_keys)
 {
     size_t core_cnt = local_shards_.Count();
     CkptTsCc ckpt_req(core_cnt, node_group_id);
@@ -151,6 +158,7 @@ std::pair<uint64_t, uint64_t> Checkpointer::GetNewCheckpointTs(
     ckpt_req.UpdateStandbyConsistentTs();
 
     pinning_tx = ckpt_req.GetPinningTx();
+    dirty_keys = ckpt_req.DirtyKeys();
 
     uint64_t ckpt_ts = UINT64_MAX;
     ckpt_ts = ckpt_req.GetCkptTs();
@@ -401,7 +409,20 @@ void Checkpointer::WarnIfCkptStalled(uint32_t node_group,
     }
 }
 
-void Checkpointer::Ckpt(bool is_last_ckpt)
+void Checkpointer::HurryCkpt(const char *reason)
+{
+    const uint64_t cycle = told_ckpt_cycle_.load(std::memory_order_acquire);
+    if (store_hd_ == nullptr ||
+        hurried_ckpt_cycle_.load(std::memory_order_relaxed) == cycle ||
+        hurried_ckpt_cycle_.exchange(cycle, std::memory_order_relaxed) == cycle)
+    {
+        return;
+    }
+    LOG(INFO) << "Checkpoint writes no longer paced: reason=" << reason;
+    store_hd_->HurryCheckpoint();
+}
+
+void Checkpointer::Ckpt(bool is_last_ckpt, bool requested)
 {
     if (local_shards_.Count() == 0 || store_hd_ == nullptr)
     {
@@ -487,6 +508,9 @@ void Checkpointer::Ckpt(bool is_last_ckpt)
     // The checkpoint cycle of this call (see CkptCycle). Each node group's
     // data sync operation joins it below; a node group skipped below does not.
     std::shared_ptr<CkptCycle> ckpt_cycle = std::make_shared<CkptCycle>();
+    const uint64_t cycle_number =
+        started_ckpt_cycles_.fetch_add(1, std::memory_order_acq_rel) + 1;
+    bool data_store_told = false;
     /**
      * Releases the checkpointer's hold on the cycle when the loop below is
      * left, once every node group's flush has started.
@@ -536,8 +560,9 @@ void Checkpointer::Ckpt(bool is_last_ckpt)
         RecordCheckpointAttempt(node_group, checkpoint_term);
 
         CkptTsCc::PinningTxInfo pinning_tx;
-        auto [ckpt_ts, mem_usage] =
-            GetNewCheckpointTs(node_group, is_last_ckpt, pinning_tx);
+        uint64_t dirty_keys = 0;
+        auto [ckpt_ts, mem_usage] = GetNewCheckpointTs(
+            node_group, is_last_ckpt, pinning_tx, dirty_keys);
         uint64_t last_ckpt_ts =
             Sharder::Instance().GetNodeGroupCkptTs(node_group);
 
@@ -550,6 +575,17 @@ void Checkpointer::Ckpt(bool is_last_ckpt)
         if (stall_it != ckpt_stall_states_.end())
         {
             stall_it->second.stall_rounds_ = 0;
+        }
+        if (!data_store_told)
+        {
+            // The number of keys covers all node groups.
+            data_store_told = true;
+            const bool hurry = is_last_ckpt || requested || during_recovery;
+            store_hd_->BeginCheckpoint(
+                cycle_number,
+                dirty_keys,
+                hurry ? std::chrono::microseconds(0) : CkptWriteTime());
+            told_ckpt_cycle_.store(cycle_number, std::memory_order_release);
         }
 
         LOG_IF(INFO, FLAGS_report_ckpt)
@@ -855,13 +891,14 @@ void Checkpointer::Run()
         }
 
         last_checkpoint_ts_ = std::chrono::system_clock::now();
-        if (!request_ckpt_.load(std::memory_order_acquire))
+        const bool requested = request_ckpt_.load(std::memory_order_acquire);
+        if (!requested)
         {
             LOG(INFO) << "Checkpoint triggered: reason=timer, interval="
                       << checkpoint_interval_ << " seconds";
         }
         lk.unlock();
-        Ckpt(false);
+        Ckpt(false, requested);
         lk.lock();
         // notify all waiting that one round checkpoint is done.
         ckpt_cv_.notify_all();

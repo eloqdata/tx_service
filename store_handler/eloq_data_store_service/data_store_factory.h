@@ -21,6 +21,8 @@
  */
 #pragma once
 
+#include <chrono>
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -135,6 +137,40 @@ public:
      * @return true if the data store is in cloud mode, false otherwise
      */
     virtual bool IsCloudMode() const = 0;
+
+    /**
+     * @brief Tells the data stores of this node that a checkpoint starts, so
+     * that they can spread its writes over the time they may take. See
+     * txservice::store::DataStoreHandler::BeginCheckpoint().
+     * @param id Number of the checkpoint, larger than that of any before.
+     * @param unsaved_keys Keys that the checkpoint has to write.
+     * @param time How long the writes may take; 0 for as fast as possible.
+     */
+    virtual void BeginCheckpoint(uint64_t id,
+                                 uint64_t unsaved_keys,
+                                 std::chrono::microseconds time)
+    {
+        (void) id;
+        (void) unsaved_keys;
+        (void) time;
+    }
+
+    /**
+     * @brief Tells that all checkpoints that have started are written.
+     * @param id The number of the last one.
+     */
+    virtual void EndCheckpoint(uint64_t id)
+    {
+        (void) id;
+    }
+
+    /**
+     * @brief Lets the data stores write as fast as possible until the next
+     * checkpoint starts.
+     */
+    virtual void HurryCheckpoint()
+    {
+    }
 };
 
 }  // namespace EloqDS

@@ -937,6 +937,13 @@ public:
                     const char *reason = "explicit_request");
 
     /**
+     * @brief Speeds up the writes of the running checkpoint
+     * (Checkpointer::HurryCkpt()).
+     * @param reason Why, for the server log.
+     */
+    void HurryCkpt(const char *reason);
+
+    /**
      * @brief Whether a data sync operation of any origin, for any node group,
      * is running on this node (Checkpointer::IsOngoingDataSync()).
      * @return false for a shard without a checkpointer (ckpter_ is set by the

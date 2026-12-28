@@ -2176,9 +2176,17 @@ bool ShardCleanCc::Execute(CcShard &ccs)
     // flushes make entries evictable.
     const bool parked_at_tail = at_tail && ccs.WaitListSizeForMemory() > 0;
     if (!rescan && (parked_at_tail || !productive) &&
-        !shard_heap->IsDefragHeapCcOnFly() && !ccs.IsOngoingDataSync())
+        !shard_heap->IsDefragHeapCcOnFly())
     {
-        ccs.NotifyCkpt(true, "memory_pressure");
+        if (!ccs.IsOngoingDataSync())
+        {
+            ccs.NotifyCkpt(true, "memory_pressure");
+        }
+        else if (parked_at_tail)
+        {
+            // The requests wait for the running flushes.
+            ccs.HurryCkpt("memory_pressure");
+        }
     }
     pass_started_ = false;
     ccs.ResetCleanStart();

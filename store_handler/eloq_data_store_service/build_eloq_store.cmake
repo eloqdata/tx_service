@@ -101,6 +101,7 @@ set(ELOQ_STORE_SOURCES
     ${ELOQ_STORE_SOURCE_DIR}/src/eloq_store.cpp
     ${ELOQ_STORE_SOURCE_DIR}/src/eloqstore_module.cpp
     ${ELOQ_STORE_SOURCE_DIR}/src/file_gc.cpp
+    ${ELOQ_STORE_SOURCE_DIR}/src/write_pace.cpp
     ${ELOQ_STORE_SOURCE_DIR}/src/global_registered_memory.cpp
     ${ELOQ_STORE_SOURCE_DIR}/src/io_string_buffer.cpp
     ${ELOQ_STORE_SOURCE_DIR}/src/kill_point.cpp

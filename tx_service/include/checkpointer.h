@@ -21,6 +21,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -59,18 +60,37 @@ public:
 
     ~Checkpointer() = default;
 
-    void Ckpt(bool is_last_ckpt);
+    /**
+     * @brief Starts a checkpoint of every node group on this node.
+     * @param is_last_ckpt Whether the node is about to stop: waits until the
+     * checkpoint is done.
+     * @param requested Whether someone asked for it (Notify()). The data store
+     * then writes it as fast as it can, instead of spreading the writes over
+     * the time until the next checkpoint.
+     */
+    void Ckpt(bool is_last_ckpt, bool requested = false);
+
+    /**
+     * @brief Lets the data store write the running checkpoint as fast as it
+     * can (DataStoreHandler::HurryCheckpoint()), as someone waits for it. Does
+     * something once per checkpoint. Can be called from any thread.
+     * @param reason Why, for the server log.
+     */
+    void HurryCkpt(const char *reason);
 
     /**
      * @brief Computes the node group's new checkpoint ts and memory usage.
      * @param pinning_tx Out: the write-lock-holding tx that determined the
      * ts (txn_ == 0 when the ts came from the clock). Consumed by
      * WarnIfCkptStalled when the ts fails to advance.
+     * @param[out] dirty_keys The keys of all node groups that are not in the
+     * data store yet.
      */
     std::pair<uint64_t, uint64_t> GetNewCheckpointTs(
         uint32_t node_group_id,
         bool is_last_ckpt,
-        CkptTsCc::PinningTxInfo &pinning_tx);
+        CkptTsCc::PinningTxInfo &pinning_tx,
+        uint64_t &dirty_keys);
 
     /**
      * @brief Checkpoint one Entry to KvStore synchronously.
@@ -234,11 +254,25 @@ public:
 
     /**
      * @brief Records that one checkpoint cycle has concluded: advances the
-     * count and the checkpoint_cycles_concluded_total metric.
+     * count and the checkpoint_cycles_concluded_total metric. Tells the data
+     * store if no other cycle is open.
      */
     void OnCkptCycleConcluded();
 
 private:
+    /**
+     * @brief How long the data store may take to write a checkpoint: nine
+     * tenths of the time until the next one, so that it is done by then, but at
+     * most a minute, since keys stay unsaved meanwhile.
+     * @return The time.
+     */
+    std::chrono::microseconds CkptWriteTime() const
+    {
+        return std::min<std::chrono::microseconds>(
+            std::chrono::milliseconds(uint64_t{checkpoint_interval_} * 900),
+            std::chrono::minutes(1));
+    }
+
     enum struct Status
     {
         Active,
@@ -278,6 +312,12 @@ private:
     std::atomic<uint64_t> ongoing_data_sync_cnt_{0};
     /** See ConcludedCkptCycles(). */
     std::atomic<uint64_t> concluded_ckpt_cycles_{0};
+    /** Checkpoint cycles started so far, which is the number of the last. */
+    std::atomic<uint64_t> started_ckpt_cycles_{0};
+    /** The last cycle that the data store was told of (BeginCheckpoint()). */
+    std::atomic<uint64_t> told_ckpt_cycle_{0};
+    /** The last cycle that HurryCkpt() did something for. */
+    std::atomic<uint64_t> hurried_ckpt_cycle_{0};
     TxService *tx_service_;
     TxLog *log_agent_;
     /** See GetBackupPusher(). */

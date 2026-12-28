@@ -21,6 +21,7 @@
  */
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -532,6 +533,41 @@ public:
             finish_on_backups)
     {
         (void) finish_on_backups;
+    }
+
+    /**
+     * @brief Tells the data store that a checkpoint starts, so that it can
+     * spread the checkpoint's writes over the time until the next one instead
+     * of writing them in a burst.
+     * @param id Number of the checkpoint, larger than that of any before.
+     * @param unsaved_keys Keys in memory that are not in the data store yet.
+     * @param time How long the writes may take; 0 for as fast as possible.
+     */
+    virtual void BeginCheckpoint(uint64_t id,
+                                 uint64_t unsaved_keys,
+                                 std::chrono::microseconds time)
+    {
+        (void) id;
+        (void) unsaved_keys;
+        (void) time;
+    }
+
+    /**
+     * @brief Tells the data store that all checkpoints that have started are
+     * written.
+     * @param id The number of the last one.
+     */
+    virtual void EndCheckpoint(uint64_t id)
+    {
+        (void) id;
+    }
+
+    /**
+     * @brief Lets the data store write as fast as possible until the next
+     * checkpoint starts, whatever BeginCheckpoint() said.
+     */
+    virtual void HurryCheckpoint()
+    {
     }
 
     /**

@@ -23,6 +23,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -147,6 +148,12 @@ public:
         return !eloq_store_configs_.eloqstore_configs_.cloud_store_path.empty();
     }
 
+    void BeginCheckpoint(uint64_t id,
+                         uint64_t unsaved_keys,
+                         std::chrono::microseconds time) override;
+    void EndCheckpoint(uint64_t id) override;
+    void HurryCheckpoint() override;
+
     /**
      * @brief The configuration of the store.
      * @return The configuration.
@@ -204,6 +211,12 @@ private:
     bool EnsureStoreStarted();
 
     /**
+     * @brief The store, for calls that may come while it starts.
+     * @return The store; null if it has not started.
+     */
+    ::eloqstore::EloqStore *StartedStore();
+
+    /**
      * @brief The store's partition filter: whether a partition belongs to a
      * data shard this node hosts, answered by that shard's data store
      * (EloqStoreDataStore::OwnsPartition) from its buckets.
@@ -246,6 +259,11 @@ private:
      * each worker of the store has.
      */
     std::unordered_map<uint32_t, std::vector<uint32_t>> partitions_;
+    /**
+     * What the store had written when the last checkpoint began, in bytes. Only
+     * BeginCheckpoint() uses it, which one thread calls.
+     */
+    uint64_t written_before_checkpoint_{0};
     /** Serializes the store's lazy start. */
     std::mutex store_mux_;
     std::unique_ptr<::eloqstore::EloqStore> store_{nullptr};

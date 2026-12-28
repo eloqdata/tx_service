@@ -61,6 +61,7 @@
 #include "cc/cc_shard.h"
 #include "cc/non_blocking_lock.h"
 #include "cc_protocol.h"
+#include "harness/mem_data_store_factory.h"
 #include "harness/test_node.h"
 #include "sharder.h"
 #include "tx_execution.h"
@@ -168,6 +169,36 @@ TEST_CASE("checkpoint cycles conclude on the live checkpointer", "[ckpt-cycle]")
             30s));
     }
 
+    // The data store hears of the round: someone asked for it, so it must not
+    // take its time. Once written, it is reported as ended.
+    {
+        const EloqDS::CheckpointCalls calls =
+            EloqDS::MemDataStoreFactory::Calls();
+        REQUIRE(!calls.begun_.empty());
+        REQUIRE(calls.begun_.back().time_ == 0us);
+        REQUIRE(WaitFor(
+            [&]
+            {
+                return EloqDS::MemDataStoreFactory::Calls().ended_ >=
+                       calls.begun_.back().id_;
+            },
+            10s));
+        // To hurry has an effect once per round.
+        ckpter->HurryCkpt("ckpt_cycle_test");
+        ckpter->HurryCkpt("ckpt_cycle_test");
+        REQUIRE(EloqDS::MemDataStoreFactory::Calls().hurried_ == 1);
+    }
+    // A round of the timer has nine tenths of the interval of 10 s.
+    REQUIRE(WaitFor(
+        [&]
+        {
+            const EloqDS::CheckpointCalls calls =
+                EloqDS::MemDataStoreFactory::Calls();
+            return calls.begun_.back().time_ == 9s &&
+                   calls.ended_ == calls.begun_.back().id_;
+        },
+        30s));
+
     // Create the table's cc map on the shard without dirtying anything: a read
     // of an absent key resolves in memory.
     {
@@ -200,6 +231,8 @@ TEST_CASE("checkpoint cycles conclude on the live checkpointer", "[ckpt-cycle]")
             Sharder::Instance().GetCheckpointer()->ConcludedCkptCycles();
         const uint32_t stalled_before =
             ckpter->ckpt_stall_states_[kNodeGroup].stall_rounds_;
+        const size_t begun_before =
+            EloqDS::MemDataStoreFactory::Calls().begun_.size();
         // Rounds come from the periodic timer (10 s in the TestNode
         // configuration) and from requests, which the checkpointer accepts at
         // most once per its minimum interval.
@@ -214,6 +247,10 @@ TEST_CASE("checkpoint cycles conclude on the live checkpointer", "[ckpt-cycle]")
             60s));
         REQUIRE(ckpter->ckpt_stall_states_[kNodeGroup].stall_rounds_ >
                 stalled_before);
+        // A skipped round writes nothing, so the data store does not hear of
+        // it. Only the first round under the lock advances.
+        REQUIRE(EloqDS::MemDataStoreFactory::Calls().begun_.size() <=
+                begun_before + 1);
     }
 
     RunOnShard(

@@ -1099,6 +1099,8 @@ bool SnapshotManager::RunOneRoundCheckpoint(uint32_t node_group,
 {
     using namespace txservice;
     auto &local_shards = *Sharder::Instance().GetLocalCcShards();
+    // A standby or a backup waits for it.
+    Sharder::Instance().GetCheckpointer()->HurryCkpt("snapshot");
 
     // Get table names in this node group, checkpointer should be TableName
     // string owner.
