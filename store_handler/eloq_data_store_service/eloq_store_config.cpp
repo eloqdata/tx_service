@@ -200,12 +200,13 @@ DEFINE_string(eloq_store_value_file_size,
               "power of two times the data page size. Must not change once "
               "there is such data.");
 DEFINE_bool(eloq_store_key_log,
-            false,
+            true,
             "EloqStore logs the changes to the key pages of such data "
             "(eloq_store_kv_separation), instead of writing the changed pages "
-            "at every checkpoint. Experimental. Needs a page cache "
-            "(eloq_store_buffer_pool_size) several times as large as the key "
-            "pages. May be turned on and off for existing data.");
+            "at every checkpoint. Has no effect without "
+            "eloq_store_kv_separation. Saves little unless the page cache "
+            "(eloq_store_buffer_pool_size) is several times as large as the "
+            "key pages. May be turned on and off for existing data.");
 DEFINE_string(eloq_store_key_log_limit,
               "0",
               "EloqStore size of a partition's log (eloq_store_key_log) above "
@@ -948,11 +949,13 @@ EloqStoreConfig::EloqStoreConfig(const INIReader &config_reader,
     }
     eloqstore_configs_.value_pages_per_file_shift =
         std::countr_zero(value_file_pages);
+    // On by default, but EloqStore refuses it without the separation.
     eloqstore_configs_.key_log =
-        !CheckCommandLineFlagIsDefault("eloq_store_key_log")
-            ? FLAGS_eloq_store_key_log
-            : config_reader.GetBoolean(
-                  "store", "eloq_store_key_log", FLAGS_eloq_store_key_log);
+        eloqstore_configs_.kv_separation &&
+        (!CheckCommandLineFlagIsDefault("eloq_store_key_log")
+             ? FLAGS_eloq_store_key_log
+             : config_reader.GetBoolean(
+                   "store", "eloq_store_key_log", FLAGS_eloq_store_key_log));
     const std::string key_log_limit_str =
         !CheckCommandLineFlagIsDefault("eloq_store_key_log_limit")
             ? FLAGS_eloq_store_key_log_limit
