@@ -18,24 +18,46 @@
  *    and GNU General Public License V2 along with this program.  If not, see
  *    <http://www.gnu.org/licenses/>.
  */
+#include <array>
 #include <catch2/catch_all.hpp>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+#define protected public
+#define private public
 #include "cc/cc_entry.h"
+#include "cc/cc_request.h"
+#include "cc/cc_shard.h"
+#include "cc/local_cc_shards.h"
 #include "cc/template_cc_map.h"
 #include "eloq_string_key_record.h"
+#include "include/mock/mock_catalog_factory.h"
 #include "mimalloc.h"
+#include "sharder.h"
 #include "tx_key.h"
 #include "tx_record.h"
+#undef private
+#undef protected
 
 namespace txservice
 {
+using MovedKey = CompositeKey<std::string, char>;
+
+/** A page is moved only if its key in the map asks for it. */
+template <>
+bool MovedKey::NeedsDefrag(mi_heap_t *)
+{
+    return true;
+}
+
 namespace
 {
 // Force the real iterator's key-relocation branch without depending on the
@@ -211,5 +233,170 @@ TEMPLATE_TEST_CASE_SIG("Page key defragmentation refreshes full-page storage",
                     static_cast<int>(pos));
         }
     }
+}
+
+TEST_CASE("Heap defragmentation keeps the attributes of a moved page",
+          "[cc-page][defrag]")
+{
+    using Map = TemplateCcMap<MovedKey, TestRecord, true, false>;
+    using Page = CcPage<MovedKey, TestRecord, true, false>;
+    constexpr NodeGroupId kNodeGroup = 0;
+    constexpr int64_t kTerm = 5;
+    constexpr size_t kKeys = 200;
+
+    // A leader's shard with one table.
+    MockCatalogFactory factory;
+    std::array<CatalogFactory *, 5> factories{
+        &factory, &factory, &factory, &factory, &factory};
+    std::unordered_map<uint32_t, std::vector<NodeConfig>> nodes{
+        {0, {NodeConfig(0, "127.0.0.1", 8600)}}};
+    const std::map<std::string, uint32_t> config{
+        {"node_memory_limit_mb", 256},
+        {"range_slice_memory_limit_percent", 20},
+        {"realtime_sampling", 0},
+        {"range_split_worker_num", 1},
+        {"core_num", 1},
+        {"enable_key_cache", 0},
+        {"enable_shard_heap_defragment", 0}};
+    Sharder &sharder = Sharder::Instance();
+    sharder.leader_term_cache_[kNodeGroup] = kTerm;
+    sharder.standby_node_term_cache_ = -1;
+    sharder.cc_nodes_init_ = true;
+    LocalCcShards shards(0,
+                         kNodeGroup,
+                         config,
+                         factories.data(),
+                         nullptr,
+                         &nodes,
+                         1,
+                         nullptr,
+                         nullptr,
+                         true);
+    sharder.local_shards_ = &shards;
+    shards.BindThreadToFastMetaDataShard(0);
+    CcShard &shard = *shards.GetCcShard(0);
+    shard.Init();
+    const TableName table(
+        std::string("moved"), TableType::Primary, TableEngine::EloqKv);
+    MockTableSchema schema(table, "", 1);
+    auto map =
+        std::make_unique<Map>(&shard, kNodeGroup, table, 1, &schema, true);
+
+    // Keys that no checkpoint has saved.
+    std::set<std::string> unsaved;
+    for (size_t i = 0; i < kKeys; ++i)
+    {
+        const std::string text =
+            std::to_string(1000 + i) + std::string(64, 'k');
+        auto it =
+            map->FindEmplace(MovedKey(std::string(text), 'k'), true, false);
+        auto *cce = it->second;
+        const bool was_dirty = cce->IsDirty();
+        cce->SetCommitTsPayloadStatus(1000 + i, RecordStatus::Deleted);
+        map->OnCommittedUpdate(cce, was_dirty);
+        it.GetPage()->last_dirty_commit_ts_ = 1000 + i;
+        unsaved.insert(text);
+    }
+
+    struct Attributes
+    {
+        Page *address_;
+        uint64_t last_access_ts_;
+        uint64_t last_dirty_commit_ts_;
+        uint64_t smallest_ttl_;
+        bool large_obj_page_;
+    };
+    std::map<std::string, Attributes> before;
+    for (auto &[key, page] : map->ccmp_)
+    {
+        page->smallest_ttl_ = 7 + before.size();
+        page->large_obj_page_ = before.size() % 2 == 0;
+        before.try_emplace(std::get<0>(page->FirstKey().Tuple()),
+                           page.get(),
+                           page->last_access_ts_,
+                           page->last_dirty_commit_ts_,
+                           page->smallest_ttl_,
+                           page->large_obj_page_);
+    }
+    REQUIRE(before.size() > 1);
+
+    // A page is moved out of an allocator block only if the block has much free
+    // space and is not the latest one. So fill the free space of all blocks and
+    // start new ones, then free most of it.
+    std::vector<void *> filler(4000);
+    for (void *&block : filler)
+    {
+        block = ::operator new(sizeof(Page));
+    }
+    for (size_t i = 0; i < filler.size(); ++i)
+    {
+        if (i % 10 != 0)
+        {
+            ::operator delete(filler[i]);
+            filler[i] = nullptr;
+        }
+    }
+
+    CcMap &cc_map = *map;
+    DefragShardHeapCc defrag(nullptr, kKeys);
+    while (!defrag.PausePos().second)
+    {
+        cc_map.Execute(defrag);
+        // The request queues itself for its next turn.
+        CcRequestBase *queued = nullptr;
+        while (shard.low_priority_cc_queue_.try_dequeue(queued))
+        {
+            shard.low_priority_cc_queue_size_.fetch_sub(1);
+        }
+    }
+    for (void *block : filler)
+    {
+        ::operator delete(block);
+    }
+
+    // The next checkpoint still finds all of the keys.
+    HashPartitionDataSyncScanCc scan(table,
+                                     UINT64_MAX - 1,
+                                     kNodeGroup,
+                                     kTerm,
+                                     /*scan_batch_size=*/1024,
+                                     /*txn=*/99,
+                                     /*include_persisted_data=*/false,
+                                     /*previous_ckpt_ts=*/0,
+                                     nullptr);
+    std::set<std::string> found;
+    while (!scan.IsDrained() && !scan.IsError())
+    {
+        cc_map.Execute(scan);
+        CcRequestBase *queued = nullptr;
+        while (shard.low_priority_cc_queue_.try_dequeue(queued))
+        {
+            shard.low_priority_cc_queue_size_.fetch_sub(1);
+        }
+    }
+    REQUIRE_FALSE(scan.IsError());
+    for (size_t i = 0; i < scan.accumulated_scan_cnt_; ++i)
+    {
+        const TxKey key = scan.DataSyncVec()[i].Key();
+        found.insert(std::get<0>(key.GetKey<MovedKey>()->Tuple()));
+    }
+    REQUIRE(found == unsaved);
+
+    REQUIRE(map->ccmp_.size() == before.size());
+    for (auto &[key, page] : map->ccmp_)
+    {
+        const Attributes &old =
+            before.at(std::get<0>(page->FirstKey().Tuple()));
+        REQUIRE(page.get() != old.address_);
+        REQUIRE(page->last_access_ts_ == old.last_access_ts_);
+        REQUIRE(page->last_dirty_commit_ts_ == old.last_dirty_commit_ts_);
+        REQUIRE(page->smallest_ttl_ == old.smallest_ttl_);
+        REQUIRE(page->large_obj_page_ == old.large_obj_page_);
+    }
+
+    map = nullptr;
+    sharder.cc_nodes_init_ = false;
+    sharder.local_shards_ = nullptr;
+    sharder.leader_term_cache_[kNodeGroup] = -1;
 }
 }  // namespace txservice

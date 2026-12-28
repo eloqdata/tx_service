@@ -5946,6 +5946,12 @@ public:
                         assert(new_cc_page_ptr->keys_.size() != 0);
                         new_cc_page_ptr->last_access_ts_ =
                             old_cc_page_uptr->last_access_ts_;
+                        new_cc_page_ptr->last_dirty_commit_ts_ =
+                            old_cc_page_uptr->last_dirty_commit_ts_;
+                        new_cc_page_ptr->smallest_ttl_ =
+                            old_cc_page_uptr->smallest_ttl_;
+                        new_cc_page_ptr->large_obj_page_ =
+                            old_cc_page_uptr->large_obj_page_;
 
                         // replace old_cc_page_ptr with new_cc_page_ptr in LRU
                         // list
