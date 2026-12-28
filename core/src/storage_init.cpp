@@ -205,6 +205,19 @@ bool DataSubstrate::InitializeStorageHandler(const INIReader &config_reader)
     eloq_store_config.branch_name_ = FLAGS_eloq_dss_branch_name;
     auto ds_factory = std::make_unique<EloqDS::EloqStoreDataStoreFactory>(
         std::move(eloq_store_config));
+    // Only EloqKV partitions its tables by hash.
+    bool hash_partitioned = false;
+    bool range_partitioned = false;
+    for (const EngineConfig &engine : engines_)
+    {
+        if (engine.catalog_factory != nullptr)
+        {
+            (engine.engine == txservice::TableEngine::EloqKv
+                 ? hash_partitioned
+                 : range_partitioned) = true;
+        }
+    }
+    ds_factory->SetHashPartitioned(hash_partitioned && !range_partitioned);
 #endif
 
     data_store_service_ = std::make_unique<EloqDS::DataStoreService>(

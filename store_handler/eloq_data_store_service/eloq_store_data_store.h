@@ -310,8 +310,11 @@ public:
             std::lock_guard<std::mutex> lk(backups_mux_);
             backups_.clear();
         }
-        std::lock_guard<std::mutex> lk(installed_mux_);
-        installed_.clear();
+        {
+            std::lock_guard<std::mutex> lk(installed_mux_);
+            installed_.clear();
+        }
+        ShareDiskLimit(true);
         return true;
     }
 
@@ -323,6 +326,7 @@ public:
      */
     void Shutdown() override
     {
+        ShareDiskLimit(false);
         ::eloqstore::KvError res = store_->DetachShard(shard_id_);
         if (res != ::eloqstore::KvError::NoError)
         {
@@ -520,6 +524,14 @@ private:
      * @return true if it belongs to this data shard, or if no buckets are set.
      */
     bool OwnsPartition(const ::eloqstore::TableIdent &table_ident) const;
+
+    /**
+     * @brief Lets the store divide its disk rate limit anew, with or without
+     * this data shard's partitions
+     * (EloqStoreDataStoreFactory::SetAttachedBuckets()).
+     * @param attached Whether the data shard is attached to the store.
+     */
+    void ShareDiskLimit(bool attached);
 
     /**
      * @brief Buckets of this data shard (SetPartitionBuckets); empty accepts

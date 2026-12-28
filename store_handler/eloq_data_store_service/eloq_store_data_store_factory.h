@@ -26,6 +26,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "data_store_factory.h"
@@ -166,6 +168,22 @@ public:
     }
 
     /**
+     * @brief Says whether all tables with user data are hash-partitioned.
+     *
+     * The buckets of a data shard then tell how many partitions each worker of
+     * the store has, and the store divides its disk rate limit accordingly
+     * (SetAttachedBuckets()). Range-partitioned tables spread their partitions
+     * over the workers by range id, which the buckets say nothing about, so
+     * the default is an even division. Call it before the first data store is
+     * made.
+     * @param hash_partitioned Whether they are.
+     */
+    void SetHashPartitioned(bool hash_partitioned)
+    {
+        hash_partitioned_ = hash_partitioned;
+    }
+
+    /**
      * @brief The one EloqStore every data shard's data store sends to.
      * @return The store; null until the first data store is made.
      */
@@ -208,7 +226,26 @@ private:
      */
     void RegisterShardStore(uint32_t shard_id, EloqStoreDataStore *data_store);
 
+    /**
+     * @brief Counts the partitions of each worker of the store over all
+     * attached data shards, and lets the store divide its disk rate limit in
+     * proportion (EloqStore::SetPartitionsPerShard()). Does nothing unless
+     * SetHashPartitioned() was called with true.
+     * @param shard_id A data shard that was attached or is about to be
+     * detached.
+     * @param bucket_ids Its buckets, empty for all; null if it is detached.
+     */
+    void SetAttachedBuckets(uint32_t shard_id,
+                            const std::unordered_set<uint16_t> *bucket_ids);
+
     EloqStoreConfig eloq_store_configs_;
+    bool hash_partitioned_{false};  ///< See SetHashPartitioned().
+    std::mutex partitions_mux_;     ///< Guards partitions_.
+    /**
+     * Per attached data shard, how many partitions of a hash-partitioned table
+     * each worker of the store has.
+     */
+    std::unordered_map<uint32_t, std::vector<uint32_t>> partitions_;
     /** Serializes the store's lazy start. */
     std::mutex store_mux_;
     std::unique_ptr<::eloqstore::EloqStore> store_{nullptr};

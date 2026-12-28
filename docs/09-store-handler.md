@@ -67,6 +67,17 @@ a global reopen) consult a filter for the partitions of that shard's buckets,
 set before every attach (`SetPartitionBuckets`); ordinary reads and writes do
 not.
 
+The buckets also decide how the store's workers share its disk rate limit.
+Partition `p` of a table belongs to worker `p` modulo the number of workers, so
+the workers rarely have equally many. Whenever a data shard is attached or
+detached, the factory counts the partitions of each worker, and the store gives
+each worker its part of the limit (`EloqStore::SetPartitionsPerShard()`). This
+needs partitions of about the same size, one per bucket, so it is only done if
+EloqKV is the only engine: its tables are partitioned by hash. With
+range-partitioned tables every worker gets the same part. Buckets that move to
+another node while the data shard stays attached are not taken into account until
+it is attached again.
+
 EloqDSS can run as a separate brpc service or be colocated with the tx service.
 The client resolves a KV partition to a DSS shard and current owner. A colocated
 owner uses the same service operation through an in-process request path;
@@ -256,6 +267,7 @@ term writable again.
 | Requests for a `Starting` shard wait on its waiting list | `store_handler/eloq_data_store_service/data_store_service.h`; `store_handler/eloq_data_store_service/data_store_service.cpp` |
 | The client retries at once only when the shard is reachable, and binds data shards to NG leaders by term | `store_handler/data_store_service_client.h`; `store_handler/data_store_service_client.cpp`; `store_handler/data_store_service_client_closure.h`; `store_handler/eloq_data_store_service/data_store_service_config.cpp` |
 | One EloqStore hosts every data shard the node leads, and sweeps only the partitions of the shard a request names | `store_handler/eloq_data_store_service/eloq_store_data_store_factory.h`; `store_handler/eloq_data_store_service/eloq_store_data_store.h`; `store_handler/eloq_data_store_service/eloq_store_data_store.cpp`; `store_handler/eloq_data_store_service/data_store.h` |
+| The store's workers share its disk rate limit by their partitions if all tables are hash-partitioned | `store_handler/eloq_data_store_service/eloq_store_data_store.cpp` (`SetAttachedBuckets`); `core/src/storage_init.cpp` |
 | Batches that are durable by themselves free their records one after another, a few per core of the store at a time | `store_handler/batch_write_line.h`; `store_handler/batch_write_line.cpp`; `store_handler/data_store_service_client.cpp` (`PutAllImpl`); `store_handler/data_store_service_client_closure.cpp` (`PartitionBatchCallback`); `tx_service/tests/CheckpointFlush-Test.cpp` |
 | A write's records are copied and freed in slices on a worker, a batch's record buffers before it is reported complete | `store_handler/eloq_data_store_service/sliced_work.h`; `store_handler/data_store_service_client_closure.cpp`; `store_handler/eloq_data_store_service/eloq_store_data_store.cpp`; `tx_service/tests/CheckpointFlush-Test.cpp` |
 | Embedded RocksDB implements the same handler contract without DSS transport | `store_handler/rocksdb_handler.h`; `store_handler/rocksdb_handler.cpp` |

@@ -30,6 +30,7 @@
 #include <chrono>
 #include <filesystem>
 #include <memory>
+#include <sstream>
 
 #include "butil/third_party/murmurhash3/murmurhash3.h"
 #include "common.h"
@@ -217,6 +218,55 @@ void EloqStoreDataStoreFactory::RegisterShardStore(
     }
 }
 
+void EloqStoreDataStoreFactory::SetAttachedBuckets(
+    uint32_t shard_id, const std::unordered_set<uint16_t> *bucket_ids)
+{
+    if (!hash_partitioned_)
+    {
+        return;
+    }
+    const uint16_t num_workers =
+        eloq_store_configs_.eloqstore_configs_.num_threads;
+    std::lock_guard<std::mutex> lk(partitions_mux_);
+    if (bucket_ids == nullptr)
+    {
+        partitions_.erase(shard_id);
+    }
+    else
+    {
+        std::vector<uint32_t> per_worker(num_workers, 0);
+        for (uint32_t bucket_id = 0; bucket_id < ELOQ_BUCKET_COUNT; ++bucket_id)
+        {
+            if (bucket_ids->empty() || bucket_ids->count(bucket_id) > 0)
+            {
+                // A bucket is one partition of each hash-partitioned table.
+                ++per_worker[::eloqstore::TableIdent({}, bucket_id)
+                                 .ShardIndex(num_workers)];
+            }
+        }
+        partitions_.insert_or_assign(shard_id, std::move(per_worker));
+    }
+    std::vector<uint32_t> all(num_workers, 0);
+    for (const auto &[_, per_worker] : partitions_)
+    {
+        for (size_t worker = 0; worker < all.size(); ++worker)
+        {
+            all[worker] += per_worker[worker];
+        }
+    }
+    if (store_->SetPartitionsPerShard(all))
+    {
+        std::ostringstream counts;
+        for (uint32_t count : all)
+        {
+            counts << ' ' << count;
+        }
+        LOG(INFO) << "The EloqStore workers share the disk rate limit by their "
+                     "partitions:"
+                  << counts.str();
+    }
+}
+
 EloqStoreDataStore::EloqStoreDataStore(uint32_t shard_id,
                                        DataStoreService *data_store_service)
     : DataStore(shard_id, data_store_service)
@@ -241,6 +291,17 @@ EloqStoreDataStore::~EloqStoreDataStore()
     {
         factory->RegisterShardStore(shard_id_, nullptr);
     }
+}
+
+void EloqStoreDataStore::ShareDiskLimit(bool attached)
+{
+    EloqStoreDataStoreFactory *factory =
+        dynamic_cast<EloqStoreDataStoreFactory *>(
+            const_cast<DataStoreFactory *>(
+                data_store_service_->GetDataStoreFactory()));
+    assert(factory != nullptr);
+    factory->SetAttachedBuckets(shard_id_,
+                                attached ? &partition_buckets_ : nullptr);
 }
 
 void EloqStoreDataStore::SetPartitionBuckets(
