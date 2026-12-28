@@ -214,6 +214,11 @@ DEFINE_uint32(eloq_store_max_compact_concurrency,
               1,
               "EloqStore maximum number of compaction rounds a shard runs at "
               "a time; 0 for no limit.");
+DEFINE_uint32(eloq_store_max_compact_value_files,
+              16,
+              "EloqStore maximum number of value files a compaction round "
+              "collects if key page changes are logged (eloq_store_key_log); "
+              "0 for no limit. A partition's writes wait for its round.");
 DEFINE_string(eloq_store_write_buffer_size,
               "256KB",
               "EloqStore append-mode write buffer size: writes go to the disk "
@@ -967,6 +972,13 @@ EloqStoreConfig::EloqStoreConfig(const INIReader &config_reader,
                   "store",
                   "eloq_store_max_compact_concurrency",
                   FLAGS_eloq_store_max_compact_concurrency);
+    eloqstore_configs_.max_compact_value_files =
+        !CheckCommandLineFlagIsDefault("eloq_store_max_compact_value_files")
+            ? FLAGS_eloq_store_max_compact_value_files
+            : config_reader.GetInteger(
+                  "store",
+                  "eloq_store_max_compact_value_files",
+                  FLAGS_eloq_store_max_compact_value_files);
     LOG_IF(INFO, eloqstore_configs_.kv_separation)
         << "EloqStore keeps keys and values apart in new partitions; value "
            "files of "
