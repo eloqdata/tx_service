@@ -364,6 +364,19 @@ bool DataSubstrate::ApplyConfigFile(const txlog::ConfigFileValues &file)
         "graceful_quit_on_sigterm",
         "true",
         GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
+    // The log's raft segments are preallocated and synced with fdatasync: an
+    // append then overwrites existing blocks, and its sync needs no update of
+    // the file system's metadata. An older braft cannot load a preallocated
+    // open segment: before going back to one, start once with
+    // raft_preallocate_segments=false.
+    GFLAGS_NAMESPACE::SetCommandLineOptionWithMode(
+        "raft_preallocate_segments",
+        "true",
+        GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
+    GFLAGS_NAMESPACE::SetCommandLineOptionWithMode(
+        "raft_use_fsync_rather_than_fdatasync",
+        "false",
+        GFLAGS_NAMESPACE::SET_FLAGS_DEFAULT);
 
     std::vector<std::string> managed(std::begin(kManagedFlags),
                                      std::end(kManagedFlags));
