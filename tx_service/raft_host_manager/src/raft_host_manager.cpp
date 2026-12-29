@@ -1638,6 +1638,19 @@ void RaftNode::on_leader_start(int64_t term)
         }
 
         bthread_usleep(1000000);
+        // Another node may lead by now. braft tells so with on_leader_stop(),
+        // which it does not call before this function returns.
+        braft::NodeStatus status;
+        node_->get_status(&status);
+        if (status.term != term || (status.state != braft::STATE_LEADER &&
+                                    status.state != braft::STATE_TRANSFERRING))
+        {
+            LOG(INFO) << "Node " << host_manager_.node_config_.node_id_
+                      << " lost the leadership of node group " << ng_id_
+                      << " at term " << term
+                      << " before the tx node could start to lead";
+            return;
+        }
         resp.Clear();
         cntl.Reset();
         stub.OnLeaderStart(&cntl, &req, &resp, nullptr);
