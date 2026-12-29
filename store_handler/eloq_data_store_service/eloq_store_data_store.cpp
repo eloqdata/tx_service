@@ -263,6 +263,7 @@ void EloqStoreDataStoreFactory::SetAttachedBuckets(
 
 void EloqStoreDataStoreFactory::BeginCheckpoint(uint64_t id,
                                                 uint64_t unsaved_keys,
+                                                uint64_t saved_keys,
                                                 std::chrono::microseconds time)
 {
     ::eloqstore::EloqStore *store = StartedStore();
@@ -270,7 +271,7 @@ void EloqStoreDataStoreFactory::BeginCheckpoint(uint64_t id,
     {
         return;
     }
-    store->BeginCheckpoint(id, unsaved_keys, time.count());
+    store->BeginCheckpoint(id, unsaved_keys, saved_keys, time.count());
     uint64_t written = 0;
     for (uint16_t worker = 0;
          worker < eloq_store_configs_.eloqstore_configs_.num_threads;
@@ -284,8 +285,21 @@ void EloqStoreDataStoreFactory::BeginCheckpoint(uint64_t id,
               << "last one began: "
               << ((written - std::min(written, written_before_checkpoint_)) >>
                   20)
-              << " MB";
+              << " MB for " << saved_keys << " keys";
     written_before_checkpoint_ = written;
+}
+
+void EloqStoreDataStoreFactory::SetCheckpointTime(
+    uint64_t id, std::chrono::microseconds time)
+{
+    ::eloqstore::EloqStore *store = StartedStore();
+    if (store == nullptr || !eloq_store_configs_.pace_checkpoints_)
+    {
+        return;
+    }
+    store->SetCheckpointTime(id, time.count());
+    LOG(INFO) << "Checkpoint " << id << " is now to be written within "
+              << time.count() / 1000 << " ms";
 }
 
 void EloqStoreDataStoreFactory::EndCheckpoint(uint64_t id)

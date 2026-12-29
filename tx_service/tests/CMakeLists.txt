@@ -74,6 +74,7 @@ set(CATCH_MAIN_TESTS
     CheckpointMetricsState-Test
     CheckpointFlush-Test
     CheckpointScan-Test
+    CkptSchedule-Test
     FetchRecordCc-Test
     RecoveryReplay-Test
     ObjectWrite-Test

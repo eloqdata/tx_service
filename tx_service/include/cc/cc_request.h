@@ -3337,21 +3337,6 @@ public:
         return total_usage / 1024;
     }
 
-    /**
-     * @brief The keys, over all shards and node groups, that have changed since
-     * they were last written to the data store.
-     * @return Their number when the shards executed the request.
-     */
-    uint64_t DirtyKeys() const
-    {
-        uint64_t dirty_keys = 0;
-        for (size_t shard_dirty_keys : dirty_key_cnt_vec_)
-        {
-            dirty_keys += shard_dirty_keys;
-        }
-        return dirty_keys;
-    }
-
     uint64_t GetMemCommited() const
     {
         uint64_t total_cmt = 0;

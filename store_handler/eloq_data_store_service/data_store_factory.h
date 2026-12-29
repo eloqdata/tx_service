@@ -144,14 +144,28 @@ public:
      * txservice::store::DataStoreHandler::BeginCheckpoint().
      * @param id Number of the checkpoint, larger than that of any before.
      * @param unsaved_keys Keys that the checkpoint has to write.
+     * @param saved_keys Keys that were saved since the last call.
      * @param time How long the writes may take; 0 for as fast as possible.
      */
     virtual void BeginCheckpoint(uint64_t id,
                                  uint64_t unsaved_keys,
+                                 uint64_t saved_keys,
                                  std::chrono::microseconds time)
     {
         (void) id;
         (void) unsaved_keys;
+        (void) saved_keys;
+        (void) time;
+    }
+
+    /**
+     * @brief Gives a checkpoint that has started less time.
+     * @param id The number of the last checkpoint.
+     * @param time How long its writes may take, counted from its start.
+     */
+    virtual void SetCheckpointTime(uint64_t id, std::chrono::microseconds time)
+    {
+        (void) id;
         (void) time;
     }
 

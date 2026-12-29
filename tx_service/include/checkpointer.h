@@ -35,6 +35,7 @@
 #include "cc/cc_request.h"
 #include "cc/local_cc_shards.h"
 #include "checkpoint_metrics_state.h"
+#include "ckpt_schedule.h"
 #include "metrics.h"
 #include "sharder.h"
 #include "store/backup_pusher.h"
@@ -83,14 +84,11 @@ public:
      * @param pinning_tx Out: the write-lock-holding tx that determined the
      * ts (txn_ == 0 when the ts came from the clock). Consumed by
      * WarnIfCkptStalled when the ts fails to advance.
-     * @param[out] dirty_keys The keys of all node groups that are not in the
-     * data store yet.
      */
     std::pair<uint64_t, uint64_t> GetNewCheckpointTs(
         uint32_t node_group_id,
         bool is_last_ckpt,
-        CkptTsCc::PinningTxInfo &pinning_tx,
-        uint64_t &dirty_keys);
+        CkptTsCc::PinningTxInfo &pinning_tx);
 
     /**
      * @brief Checkpoint one Entry to KvStore synchronously.
@@ -106,6 +104,11 @@ public:
                            std::vector<std::unique_ptr<FlushTaskEntry>>>
             &flush_task_entries);
 
+    /**
+     * @brief The checkpointer thread: starts checkpoints on request and when
+     * the schedule says so (CkptSchedule), until Terminate() is called. Then it
+     * runs the last one.
+     */
     void Run();
 
     /**
@@ -123,7 +126,7 @@ public:
     bool IsTerminated();
 
     /**
-     * @brief The periodic checkpoint interval this checkpointer runs with.
+     * @brief The longest time between two checkpoints.
      *
      * @return The interval in seconds, after start-up raised it to the
      * minimum.
@@ -261,17 +264,19 @@ public:
 
 private:
     /**
-     * @brief How long the data store may take to write a checkpoint: nine
-     * tenths of the time until the next one, so that it is done by then, but at
-     * most a minute, since keys stay unsaved meanwhile.
-     * @return The time.
+     * @brief Tells the schedule how many keys are unsaved now, how fast more of
+     * them appear and how much memory there is for them. Does nothing on a node
+     * without data. For the checkpointer thread.
+     * @return True if the running checkpoint now has to be written in less time
+     * than planned.
      */
-    std::chrono::microseconds CkptWriteTime() const
-    {
-        return std::min<std::chrono::microseconds>(
-            std::chrono::milliseconds(uint64_t{checkpoint_interval_} * 900),
-            std::chrono::minutes(1));
-    }
+    bool SampleUnsavedKeys();
+
+    /**
+     * @brief Counts the start of a checkpoint in the schedule. For the
+     * checkpointer thread, right before Ckpt().
+     */
+    void ScheduleNextCkpt();
 
     enum struct Status
     {
@@ -290,7 +295,10 @@ private:
     Status ckpt_thd_status_;
     const uint32_t checkpoint_interval_;
     const uint32_t min_ckpt_request_interval_;
-    std::chrono::system_clock::time_point last_checkpoint_ts_;
+    // The next two belong to the checkpointer thread.
+    CkptSchedule schedule_;
+    /** Keys saved since the data store was last told of a checkpoint. */
+    uint64_t saved_keys_{0};
     std::atomic<std::chrono::system_clock::time_point>
         last_checkpoint_request_ts_;
     /**

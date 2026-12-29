@@ -54,6 +54,7 @@
 #include "cc_req_pool.h"
 #include "cc_request.pb.h"
 #include "cc_stream_sender.h"
+#include "ckpt_schedule.h"
 #include "error_messages.h"
 #include "meter.h"
 #include "metrics.h"
@@ -359,8 +360,18 @@ public:
      */
     bool NeedMoreCleaning(int64_t alloc) const
     {
-        return alloc > static_cast<int64_t>(memory_limit_ *
-                                            (1.0 - clean_target_free_ratio));
+        return alloc > CleanTarget();
+    }
+
+    /**
+     * @brief The eviction target: once the heap is full, its allocated memory
+     * stays between this and the limit.
+     * @return The target in bytes.
+     */
+    int64_t CleanTarget() const
+    {
+        return static_cast<int64_t>(memory_limit_ *
+                                    (1.0 - clean_target_free_ratio));
     }
 
     /**
@@ -469,7 +480,6 @@ public:
             metrics::MetricsRegistry *metrics_registry = nullptr,
             metrics::CommonLabels common_labels = {},
             uint32_t range_slice_memory_limit_percent = 10,
-            uint64_t dirty_memory_check_interval = 1000,
             uint64_t dirty_memory_size_threshold_mb = 0);
 
     void Init();
@@ -518,10 +528,12 @@ public:
     std::pair<size_t, size_t> GetDataKeyStats() const;
 
     /**
-     * @brief Check dirty memory thresholds and trigger checkpoint if exceeded.
-     * Called periodically from AdjustDataKeyStats based on sampling interval.
+     * @brief What the checkpointer has to know of this shard's unsaved keys to
+     * decide when the next checkpoint starts. For the shard's thread.
+     * @return The numbers now, of the data tables of all node groups; all 0
+     * without a heap of its own.
      */
-    void CheckAndTriggerCkptByDirtyMemory();
+    UnsavedKeys GetUnsavedKeys() const;
 
     void InitializeShardHeap()
     {
@@ -2172,14 +2184,9 @@ private:
     size_t data_key_count_{0};
     // The number of committed dirty keys in data tables only.
     size_t dirty_data_key_count_{0};
-    // Counter for sampling dirty memory checks in AdjustDataKeyStats.
-    uint64_t adjust_stats_call_count_{0};
-
-    // Config for dirty memory checkpoint triggering.
-    // The interval (in number of calls to AdjustDataKeyStats) to check whether
-    // dirty memory exceeds the threshold.
-    uint64_t dirty_memory_check_interval_{1000};
-    // Pre-calculated threshold in bytes (0 means use 10% of memory_limit_).
+    /** See UnsavedKeys::became_unsaved_. */
+    uint64_t became_dirty_count_{0};
+    /** See UnsavedKeys::unsaved_limit_. */
     uint64_t dirty_memory_threshold_bytes_{0};
 
     Checkpointer *ckpter_;

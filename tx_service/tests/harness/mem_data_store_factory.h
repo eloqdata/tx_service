@@ -22,12 +22,14 @@ struct CheckpointCalls
     {
         uint64_t id_{0};
         uint64_t unsaved_keys_{0};
+        uint64_t saved_keys_{0};
         std::chrono::microseconds time_{0};
     };
 
     std::vector<Begun> begun_;
-    uint64_t ended_{0};  ///< The last id given to EndCheckpoint().
-    size_t hurried_{0};  ///< Calls of HurryCheckpoint().
+    std::vector<Begun> set_times_;  ///< Calls of SetCheckpointTime().
+    uint64_t ended_{0};             ///< The last id given to EndCheckpoint().
+    size_t hurried_{0};             ///< Calls of HurryCheckpoint().
 };
 
 class MemDataStoreFactory : public DataStoreFactory
@@ -45,10 +47,17 @@ public:
 
     void BeginCheckpoint(uint64_t id,
                          uint64_t unsaved_keys,
+                         uint64_t saved_keys,
                          std::chrono::microseconds time) override
     {
         std::lock_guard<std::mutex> lk(calls_mux_);
-        calls_.begun_.push_back({id, unsaved_keys, time});
+        calls_.begun_.push_back({id, unsaved_keys, saved_keys, time});
+    }
+
+    void SetCheckpointTime(uint64_t id, std::chrono::microseconds time) override
+    {
+        std::lock_guard<std::mutex> lk(calls_mux_);
+        calls_.set_times_.push_back({id, 0, 0, time});
     }
 
     void EndCheckpoint(uint64_t id) override

@@ -541,14 +541,29 @@ public:
      * of writing them in a burst.
      * @param id Number of the checkpoint, larger than that of any before.
      * @param unsaved_keys Keys in memory that are not in the data store yet.
+     * @param saved_keys Keys that were saved since the last call. With what the
+     * data store wrote meanwhile it knows what a key takes.
      * @param time How long the writes may take; 0 for as fast as possible.
      */
     virtual void BeginCheckpoint(uint64_t id,
                                  uint64_t unsaved_keys,
+                                 uint64_t saved_keys,
                                  std::chrono::microseconds time)
     {
         (void) id;
         (void) unsaved_keys;
+        (void) saved_keys;
+        (void) time;
+    }
+
+    /**
+     * @brief Gives a checkpoint that has started less time.
+     * @param id The number of the last checkpoint.
+     * @param time How long its writes may take, counted from its start.
+     */
+    virtual void SetCheckpointTime(uint64_t id, std::chrono::microseconds time)
+    {
+        (void) id;
         (void) time;
     }
 

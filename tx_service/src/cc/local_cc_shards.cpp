@@ -271,10 +271,6 @@ LocalCcShards::LocalCcShards(
     uint64_t node_memory_limit_mb = conf.at("node_memory_limit_mb");
     uint32_t range_slice_memory_limit_percent =
         conf.at("range_slice_memory_limit_percent");
-    uint64_t dirty_memory_check_interval =
-        conf.count("dirty_memory_check_interval") > 0
-            ? conf.at("dirty_memory_check_interval")
-            : 1000;
     uint64_t dirty_memory_size_threshold_mb =
         conf.count("dirty_memory_size_threshold_mb") > 0
             ? conf.at("dirty_memory_size_threshold_mb")
@@ -300,7 +296,6 @@ LocalCcShards::LocalCcShards(
                                       metrics_registry,
                                       common_labels,
                                       range_slice_memory_limit_percent,
-                                      dirty_memory_check_interval,
                                       dirty_memory_size_threshold_mb));
     }
     for (size_t i = 0; i < cc_shards_.size(); ++i)

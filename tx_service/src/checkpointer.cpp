@@ -23,9 +23,12 @@
 
 #include <brpc/controller.h>
 
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "catalog_key_record.h"
@@ -78,7 +81,8 @@ Checkpointer::Checkpointer(LocalCcShards &shards,
       ckpt_thd_status_(Status::Active),
       checkpoint_interval_(checkpoint_interval),
       min_ckpt_request_interval_(min_ckpt_request_interval),
-      last_checkpoint_ts_(std::chrono::system_clock::now()),
+      schedule_(uint64_t{checkpoint_interval} * 1'000'000,
+                uint64_t{min_ckpt_request_interval} * 1'000'000),
       // Initialize last_checkpoint_request_ts_ to a time point that is
       // sufficiently in the past, so that the first checkpoint request can be
       // processed immediately
@@ -135,8 +139,7 @@ void Checkpointer::OnCkptCycleConcluded()
 std::pair<uint64_t, uint64_t> Checkpointer::GetNewCheckpointTs(
     uint32_t node_group_id,
     bool is_last_ckpt,
-    CkptTsCc::PinningTxInfo &pinning_tx,
-    uint64_t &dirty_keys)
+    CkptTsCc::PinningTxInfo &pinning_tx)
 {
     size_t core_cnt = local_shards_.Count();
     CkptTsCc ckpt_req(core_cnt, node_group_id);
@@ -158,7 +161,6 @@ std::pair<uint64_t, uint64_t> Checkpointer::GetNewCheckpointTs(
     ckpt_req.UpdateStandbyConsistentTs();
 
     pinning_tx = ckpt_req.GetPinningTx();
-    dirty_keys = ckpt_req.DirtyKeys();
 
     uint64_t ckpt_ts = UINT64_MAX;
     ckpt_ts = ckpt_req.GetCkptTs();
@@ -560,9 +562,8 @@ void Checkpointer::Ckpt(bool is_last_ckpt, bool requested)
         RecordCheckpointAttempt(node_group, checkpoint_term);
 
         CkptTsCc::PinningTxInfo pinning_tx;
-        uint64_t dirty_keys = 0;
-        auto [ckpt_ts, mem_usage] = GetNewCheckpointTs(
-            node_group, is_last_ckpt, pinning_tx, dirty_keys);
+        auto [ckpt_ts, mem_usage] =
+            GetNewCheckpointTs(node_group, is_last_ckpt, pinning_tx);
         uint64_t last_ckpt_ts =
             Sharder::Instance().GetNodeGroupCkptTs(node_group);
 
@@ -578,13 +579,14 @@ void Checkpointer::Ckpt(bool is_last_ckpt, bool requested)
         }
         if (!data_store_told)
         {
-            // The number of keys covers all node groups.
+            // The numbers of keys cover all node groups.
             data_store_told = true;
             const bool hurry = is_last_ckpt || requested || during_recovery;
             store_hd_->BeginCheckpoint(
                 cycle_number,
-                dirty_keys,
-                hurry ? std::chrono::microseconds(0) : CkptWriteTime());
+                schedule_.Unsaved(),
+                std::exchange(saved_keys_, 0),
+                std::chrono::microseconds(hurry ? 0 : schedule_.WriteTimeUs()));
             told_ckpt_cycle_.store(cycle_number, std::memory_order_release);
         }
 
@@ -851,37 +853,72 @@ void Checkpointer::DeclareCheckpoint(NodeGroupId node_group_id,
     BrocastPrimaryCkptTs(node_group_id, term, ckpt_ts, has_data_store_write);
 }
 
+namespace
+{
+/** @return The time for a CkptSchedule. */
+uint64_t NowUs()
+{
+    return std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+}  // namespace
+
+bool Checkpointer::SampleUnsavedKeys()
+{
+    Sharder &sharder = Sharder::Instance();
+    const std::vector<uint32_t> node_groups = sharder.LocalNodeGroups();
+    const bool has_data =
+        sharder.StandbyNodeTerm() > 0 ||
+        std::any_of(node_groups.begin(),
+                    node_groups.end(),
+                    [&sharder](uint32_t node_group)
+                    { return sharder.LeaderOrCandidateTerm(node_group) >= 0; });
+    if (!has_data || local_shards_.Count() == 0)
+    {
+        return false;
+    }
+    std::vector<UnsavedKeys> shards(local_shards_.Count());
+    WaitableCc sample(
+        [&shards](CcShard &shard)
+        {
+            shards[shard.LocalCoreId()] = shard.GetUnsavedKeys();
+            return true;
+        },
+        shards.size());
+    for (size_t core = 0; core < shards.size(); ++core)
+    {
+        local_shards_.EnqueueCcRequest(core, &sample);
+    }
+    sample.Wait();
+    return schedule_.Sample(NowUs(), shards);
+}
+
+void Checkpointer::ScheduleNextCkpt()
+{
+    schedule_.Begin(NowUs());
+    saved_keys_ += schedule_.Saved();
+}
+
 void Checkpointer::Run()
 {
+    constexpr std::chrono::seconds kSamplePeriod{1};
     std::unique_lock<std::mutex> lk(ckpt_mux_);
-    last_checkpoint_ts_ = std::chrono::system_clock::now();
+    ScheduleNextCkpt();
     while (ckpt_thd_status_ == Status::Active)
     {
-        while (!ckpt_cv_.wait_for(
+        ckpt_cv_.wait_for(
             lk,
-            std::chrono::seconds(checkpoint_interval_),
+            kSamplePeriod,
             [this]
             {
-                if (ckpt_thd_status_ != Status::Active)
-                {
-                    return true;
-                }
-
-                // Either have requested a checkpoint, or
-                // we've sleeped for at least checkpoint_interval_ seconds.
-                // Only enqueue new checkpoint task if there's idle worker.
-                return (request_ckpt_.load(std::memory_order_acquire) ||
-                        std::chrono::system_clock::now() >=
-                            last_checkpoint_ts_ +
-                                std::chrono::seconds(checkpoint_interval_));
-            }))
-        {
-            // go back to sleep if there's no idle worker.
-        }
+                return ckpt_thd_status_ != Status::Active ||
+                       request_ckpt_.load(std::memory_order_acquire);
+            });
 
         CODE_FAULT_INJECTOR("checkpointer_skip_ckpt", {
             request_ckpt_.store(false, std::memory_order_release);
-            last_checkpoint_ts_ = std::chrono::system_clock::now();
+            ScheduleNextCkpt();
             continue;
         });
 
@@ -890,14 +927,34 @@ void Checkpointer::Run()
             break;
         }
 
-        last_checkpoint_ts_ = std::chrono::system_clock::now();
+        lk.unlock();
+        const bool earlier = SampleUnsavedKeys();
         const bool requested = request_ckpt_.load(std::memory_order_acquire);
+        if (!requested && !schedule_.Due(NowUs()))
+        {
+            // The data store only knows the last cycle if it was told of it.
+            const uint64_t cycle =
+                started_ckpt_cycles_.load(std::memory_order_relaxed);
+            if (earlier &&
+                told_ckpt_cycle_.load(std::memory_order_relaxed) == cycle)
+            {
+                store_hd_->SetCheckpointTime(
+                    cycle, std::chrono::microseconds(schedule_.WriteTimeUs()));
+            }
+            lk.lock();
+            continue;
+        }
         if (!requested)
         {
-            LOG(INFO) << "Checkpoint triggered: reason=timer, interval="
+            const uint64_t time_ms = schedule_.TimeUs() / 1000;
+            LOG(INFO) << "Checkpoint triggered: reason="
+                      << (time_ms < uint64_t{checkpoint_interval_} * 1000
+                              ? "unsaved_keys"
+                              : "timer")
+                      << ", " << time_ms << " ms after the last one, interval="
                       << checkpoint_interval_ << " seconds";
         }
-        lk.unlock();
+        ScheduleNextCkpt();
         Ckpt(false, requested);
         lk.lock();
         // notify all waiting that one round checkpoint is done.
@@ -910,6 +967,8 @@ void Checkpointer::Run()
     // terminating request during the last checkpoint.
     lk.unlock();
     LOG(INFO) << "Checkpoint triggered: reason=shutdown";
+    SampleUnsavedKeys();
+    ScheduleNextCkpt();
     Ckpt(true);
     lk.lock();
     // notify all waiting that one round checkpoint is done.

@@ -279,6 +279,34 @@ TEST_CASE("checkpoint cycles conclude on the live checkpointer", "[ckpt-cycle]")
             },
             30s));
     }
+
+    // Far more keys become unsaved than fit into the memory, long before the
+    // interval of 10 s is over. The next round starts then, and the data store
+    // has less time for the running one. Only the shard's counts change: a
+    // TestNode's records cannot be stored.
+    auto count = [&](int64_t new_keys, int64_t unsaved)
+    {
+        RunOnShard(
+            [&](CcShard &shard)
+            { shard.AdjustDataKeyStats(node.Table(), new_keys, unsaved); });
+    };
+    count(200, 200);
+    const size_t begun_before =
+        EloqDS::MemDataStoreFactory::Calls().begun_.size();
+    REQUIRE(WaitFor(
+        [&]
+        {
+            count(0, 100'000);
+            count(0, -99'999);
+            const EloqDS::CheckpointCalls calls =
+                EloqDS::MemDataStoreFactory::Calls();
+            const EloqDS::CheckpointCalls::Begun &last = calls.begun_.back();
+            return calls.begun_.size() > begun_before && last.time_ > 0us &&
+                   last.time_ < 9s && last.unsaved_keys_ > 0 &&
+                   last.saved_keys_ > 0 && !calls.set_times_.empty() &&
+                   calls.set_times_.back().time_ < 9s;
+        },
+        60s));
 }
 
 int main(int argc, char **argv)

@@ -49,7 +49,7 @@ store copy.
 ## Checkpointing
 
 `Checkpointer` runs per node and advances each locally led NG independently,
-every `checkpointer_interval` (at least 5 s) or on request. It first computes a
+when its schedule says so (below) or on request. It first computes a
 safe timestamp that does not pass active transactions or outstanding write
 locks: below each transaction's latest write-lock grant on a data table or
 catalog entry (range, bucket and cluster-config write locks, intents and read
@@ -352,14 +352,34 @@ memory ([03](03-concurrency-control.md)); the shard heap is shared by every NG
 the node hosts, which is why the cycle is per node. The node exports the count
 as the `checkpoint_cycles_concluded_total` metric.
 
-A round of the timer may take nine tenths of the interval, at most a minute: the
-data store is told so and spreads the writes over that time
-([09](09-store-handler.md)). A key that changes right after a round started is
-thus durable in the data store after almost two intervals; until then the log has
-it. Nobody waits for such a round. A round that was requested, the last one
-before shutdown and one during recovery are written as fast as possible, and so
-is a round already running once requests wait for memory or a snapshot for a
-standby or a backup starts (`Checkpointer::HurryCkpt()`).
+Checkpoints follow each other, and each is written evenly over the time until
+the next one starts: the data store is told how long the writes may take
+([09](09-store-handler.md)). `CkptSchedule` decides on that time. Unsaved keys
+cannot be evicted, so they may take only a part of each shard's memory
+(`dirty_memory_size_threshold_mb`, by default a tenth) once it is full. The time
+is what the keys that change now need to fill that part. Keys are then written
+at the rate at which others become unsaved, which is the least that keeps their
+number from growing. Three things change the time:
+
+- Free memory counts too, as far as it would still be free after 10 minutes if
+  the used memory kept growing as it does. While all keys fit into memory, they
+  need not be written for its sake.
+- It is at most `checkpointer_interval` (at least 5 s). This bounds the age of
+  an unsaved key: one that changes right after a round started is found by the
+  next and durable in the data store at its end, after two intervals, if the
+  disks keep up. Until then the log has it.
+- It is at least `checkpointer_min_ckpt_request_interval`, since every round
+  costs a scan and a commit per partition.
+
+The checkpointer looks at the shards once a second. If the load rises it gives
+the running round less time and starts the next one earlier; it never gives a
+running round more. The shard with the least time decides, as each has memory of
+its own.
+
+Nobody waits for such a round. A round that was requested, the last one before
+shutdown and one during recovery are written as fast as possible, and so is a
+round already running once requests wait for memory or a snapshot for a standby
+or a backup starts (`Checkpointer::HurryCkpt()`).
 
 ## Cross-cutting invariants
 
@@ -385,10 +405,11 @@ standby or a backup starts (`Checkpointer::HurryCkpt()`).
 | Transaction commit writes term-fenced WAL records | `tx_service/include/tx_operation.h`; `tx_service/src/tx_operation.cpp`; `tx_service/src/tx_execution.cpp`; `tx_service/tx-log-protos/log.proto` |
 | The tx-side log abstraction provides write, checkpoint, replay, and transaction-recovery operations | `tx_service/include/txlog.h`; `tx_service/tx-log-protos/log_agent.h`; `tx_service/tx-log-protos/log_agent.cpp` |
 | Checkpoint timestamps are derived and advanced by the checkpointer | `tx_service/include/checkpointer.h`; `tx_service/src/checkpointer.cpp` |
-| Checkpoint triggers distinguish periodic, shutdown, memory-pressure, dirty-memory, and explicit requests | `tx_service/include/checkpointer.h`; `tx_service/src/checkpointer.cpp`; `tx_service/include/cc/cc_shard.h`; `tx_service/src/cc/cc_shard.cpp`; `tx_service/src/cc/cc_req_misc.cpp` |
+| Checkpoint triggers distinguish periodic, unsaved-keys, shutdown, memory-pressure, and explicit requests | `tx_service/include/checkpointer.h`; `tx_service/src/checkpointer.cpp`; `tx_service/include/cc/cc_shard.h`; `tx_service/src/cc/cc_shard.cpp`; `tx_service/src/cc/cc_req_misc.cpp` |
 | A round is one node-wide cycle, concluded when every NG's flush started by the round has concluded | `tx_service/include/data_sync_task.h` (`CkptCycle`, `DataSyncStatus::JoinCkptCycle`); `tx_service/src/data_sync_task.cpp`; `tx_service/src/checkpointer.cpp` (`Ckpt`); `tx_service/include/checkpointer.h` (`ConcludedCkptCycles`, `OnCkptCycleConcluded`) |
 | The concluded-cycle count is exported as a metric; live rounds merged into a held checkpoint flush task, and an NG's flush abandoned on a leadership change, are checked on a multi-node cluster | `tx_service/include/tx_service_metrics.h` (`NAME_CHECKPOINT_CYCLES_CONCLUDED_TOTAL`); `tx_service/src/data_sync_task.cpp` (`CkptCycle::Release`); EloqDoc `cmake/tests/multinode/ckpt_cycles.py` |
-| Periodic rounds are paced, others are not | `tx_service/src/checkpointer.cpp` (`Ckpt`, `HurryCkpt`); `tx_service/include/checkpointer.h` (`CkptWriteTime`); `tx_service/src/cc/cc_req_misc.cpp` (`ShardCleanCc::Execute`); `tx_service/src/store/snapshot_manager.cpp`; `tx_service/tests/CkptCycle-Test.cpp` |
+| The time between periodic rounds follows from memory and the rate at which keys become unsaved | `tx_service/include/ckpt_schedule.h`; `tx_service/src/checkpointer.cpp` (`Run`, `SampleUnsavedKeys`); `tx_service/src/cc/cc_shard.cpp` (`GetUnsavedKeys`); `tx_service/tests/CkptSchedule-Test.cpp` |
+| Periodic rounds are paced, others are not | `tx_service/src/checkpointer.cpp` (`Ckpt`, `HurryCkpt`); `tx_service/src/cc/cc_req_misc.cpp` (`ShardCleanCc::Execute`); `tx_service/src/store/snapshot_manager.cpp`; `tx_service/tests/CkptCycle-Test.cpp` |
 | Dirty entries flow through data-sync tasks and the store durability barrier | `tx_service/include/data_sync_task.h`; `tx_service/src/data_sync_task.cpp`; `tx_service/src/cc/local_cc_shards.cpp`; `tx_service/include/store/data_store_handler.h` |
 | Range data-sync scan references are released on their source shard after consumption | `tx_service/include/cc/cc_request.h`; `tx_service/include/cc/local_cc_shards.h`; `tx_service/src/cc/local_cc_shards.cpp` |
 | Leader recovery replays all log groups under a candidate term before service | `tx_service/include/fault/cc_node.h`; `tx_service/src/fault/cc_node.cpp`; `tx_service/include/fault/log_replay_service.h`; `tx_service/src/fault/log_replay_service.cpp` |

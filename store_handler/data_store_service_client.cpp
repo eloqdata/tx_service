@@ -4436,13 +4436,23 @@ void DataStoreServiceClient::SetFinishOnBackups(
 
 void DataStoreServiceClient::BeginCheckpoint(uint64_t id,
                                              uint64_t unsaved_keys,
+                                             uint64_t saved_keys,
                                              std::chrono::microseconds time)
 {
     // Data stores on other nodes are not told: they write as fast as they can.
     if (data_store_service_ != nullptr)
     {
         data_store_service_->GetDataStoreFactory()->BeginCheckpoint(
-            id, unsaved_keys, time);
+            id, unsaved_keys, saved_keys, time);
+    }
+}
+
+void DataStoreServiceClient::SetCheckpointTime(uint64_t id,
+                                               std::chrono::microseconds time)
+{
+    if (data_store_service_ != nullptr)
+    {
+        data_store_service_->GetDataStoreFactory()->SetCheckpointTime(id, time);
     }
 }
 

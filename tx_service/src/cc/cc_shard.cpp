@@ -114,7 +114,6 @@ CcShard::CcShard(
     metrics::MetricsRegistry *metrics_registry,
     metrics::CommonLabels common_labels,
     uint32_t range_slice_memory_limit_percent,
-    uint64_t dirty_memory_check_interval,
     uint64_t dirty_memory_size_threshold_mb)
     : core_id_(core_id),
       core_cnt_(core_cnt),
@@ -139,7 +138,6 @@ CcShard::CcShard(
       protected_head_page_(&tail_ccp_),
       clean_start_ccp_(nullptr),
       size_(0),
-      dirty_memory_check_interval_(dirty_memory_check_interval),
       ckpter_(nullptr),
       catalog_factory_{catalog_factory[0],
                        catalog_factory[1],
@@ -164,7 +162,6 @@ CcShard::CcShard(
         static_cast<uint64_t>(MB(node_memory_limit_mb) * memory_usage_ratio);
     memory_limit_ /= core_cnt_;
 
-    // Pre-calculate dirty memory threshold in bytes
     if (dirty_memory_size_threshold_mb == 0)
     {
         // Default: 10% of memory limit per shard, with minimum floor of 1 MB
@@ -493,14 +490,7 @@ void CcShard::AdjustDataKeyStats(const TableName &table_name,
         {
             dirty_data_key_count_ = static_cast<size_t>(new_dirty);
         }
-
-        // Check dirty memory thresholds periodically
-        if (dirty_memory_check_interval_ > 0 &&
-            ++adjust_stats_call_count_ >= dirty_memory_check_interval_)
-        {
-            adjust_stats_call_count_ = 0;
-            CheckAndTriggerCkptByDirtyMemory();
-        }
+        became_dirty_count_ += std::max<int64_t>(dirty_delta, 0);
     }
 }
 
@@ -509,43 +499,25 @@ std::pair<size_t, size_t> CcShard::GetDataKeyStats() const
     return {data_key_count_, dirty_data_key_count_};
 }
 
-void CcShard::CheckAndTriggerCkptByDirtyMemory()
+UnsavedKeys CcShard::GetUnsavedKeys() const
 {
-    if (memory_limit_ == 0 || data_key_count_ == 0 || ckpter_ == nullptr)
+    UnsavedKeys keys;
+    if (shard_heap_ == nullptr)
     {
-        return;
+        return keys;
     }
-
-    // Get current memory usage
-    if (GetShardHeap() == nullptr)
-    {
-        return;
-    }
-    int64_t allocated = 0, committed = 0;
-    GetShardHeap()->Full(&allocated, &committed);
-
-    if (allocated <= 0)
-    {
-        return;
-    }
-
-    // Calculate dirty memory
-    double dirty_key_ratio = static_cast<double>(dirty_data_key_count_) /
-                             static_cast<double>(data_key_count_);
-    uint64_t dirty_memory = static_cast<uint64_t>(allocated * dirty_key_ratio);
-
-    // Trigger checkpoint when dirty memory exceeds threshold
-    if (dirty_memory > dirty_memory_threshold_bytes_)
-    {
-        DLOG(INFO) << "Shard " << core_id_
-                   << " triggering checkpoint - dirty_memory="
-                   << (dirty_memory / (1024 * 1024)) << "MB (threshold="
-                   << (dirty_memory_threshold_bytes_ / (1024 * 1024))
-                   << "MB), dirty_keys=" << dirty_data_key_count_ << "/"
-                   << data_key_count_;
-
-        NotifyCkpt(true, "dirty_memory_threshold");
-    }
+    int64_t allocated = 0;
+    int64_t committed = 0;
+    shard_heap_->Full(&allocated, &committed);
+    // Eviction starts at the heap's limit and stops at its target, so what is
+    // free above the target is not there to stay.
+    keys.memory_limit_ = shard_heap_->CleanTarget();
+    keys.memory_used_ = std::max<int64_t>(allocated, 0);
+    keys.unsaved_limit_ = dirty_memory_threshold_bytes_;
+    keys.keys_ = data_key_count_;
+    keys.unsaved_ = dirty_data_key_count_;
+    keys.became_unsaved_ = became_dirty_count_;
+    return keys;
 }
 
 void CcShard::Enqueue(uint32_t thd_id, CcRequestBase *req)

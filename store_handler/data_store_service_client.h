@@ -246,7 +246,10 @@ public:
             finish_on_backups) override;
     void BeginCheckpoint(uint64_t id,
                          uint64_t unsaved_keys,
+                         uint64_t saved_keys,
                          std::chrono::microseconds time) override;
+    void SetCheckpointTime(uint64_t id,
+                           std::chrono::microseconds time) override;
     void EndCheckpoint(uint64_t id) override;
     void HurryCheckpoint() override;
     bool SyncLocalFiles() override;

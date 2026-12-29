@@ -9,8 +9,9 @@
 #include "tx_service.h"
 DEFINE_int32(checkpointer_interval,
              10,
-             "Checkpointer interval in seconds; values below 5 are raised to "
-             "5, negative values are rejected");
+             "The longest time between two checkpoints, in seconds. A changed "
+             "key is in the data store after at most about twice this time. "
+             "Values below 5 are raised to 5, negative values are rejected");
 
 /**
  * @brief The shortest checkpointer interval, in seconds.
@@ -69,15 +70,16 @@ DEFINE_bool(auto_redirect,
             false,
             "If redirect remote object command to remote node internally");
 
-// Checkpoint trigger threshold based on dirty memory size
-// Default is 0, which means 10% of memory_limit will be used as threshold
 DEFINE_uint64(dirty_memory_check_interval,
               1000,
-              "Check dirty memory every N calls to AdjustDataKeyStats");
+              "Deprecated, has no effect: the checkpointer looks at the "
+              "unsaved keys once a second");
 DEFINE_uint64(dirty_memory_size_threshold_mb,
               0,
-              "Trigger checkpoint when dirty memory exceeds this (MB). "
-              "0 means use 10% of memory_limit as default");
+              "How much of a core's memory (MB) keys that are not in the data "
+              "store yet may take when the memory is full. Checkpoints write "
+              "as fast as it takes to stay there. 0 means 10% of the core's "
+              "memory");
 
 bool DataSubstrate::InitializeTxService()
 {
@@ -156,8 +158,6 @@ bool DataSubstrate::InitializeTxService()
     uint64_t range_split_worker_num = FLAGS_range_split_worker_num;
 
     bool auto_redirect = FLAGS_auto_redirect;
-
-    uint64_t dirty_memory_check_interval = FLAGS_dirty_memory_check_interval;
 
     uint64_t dirty_memory_size_threshold_mb =
         FLAGS_dirty_memory_size_threshold_mb;
@@ -242,9 +242,6 @@ bool DataSubstrate::InitializeTxService()
         {"max_standby_lag", max_standby_lag},
         {"kickout_data_for_test", kickout_data_for_test ? 1 : 0},
         {"range_slice_memory_limit_percent", range_slice_memory_limit_percent},
-        {"dirty_memory_check_interval",
-         static_cast<uint32_t>(std::min(dirty_memory_check_interval,
-                                        static_cast<uint64_t>(UINT32_MAX)))},
         {"dirty_memory_size_threshold_mb",
          static_cast<uint32_t>(std::min(dirty_memory_size_threshold_mb,
                                         static_cast<uint64_t>(UINT32_MAX)))}};

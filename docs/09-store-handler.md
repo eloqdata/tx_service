@@ -80,10 +80,12 @@ another node while the data shard stays attached are not taken into account unti
 it is attached again.
 
 The store also spreads the writes of a checkpoint over the time until the next
-one. The checkpointer tells it when a round starts, how many keys are unsaved
-and how long the writes may take, and when all rounds have concluded
-(`DataStoreHandler::BeginCheckpoint()`, `EndCheckpoint()`); each worker derives
-its write rate from that, up to its part of the disk limit
+one. The checkpointer tells it when a round starts, how many keys are unsaved,
+how many were saved since the last round started and how long the writes may
+take, when that time gets shorter, and when all rounds have concluded
+(`DataStoreHandler::BeginCheckpoint()`, `SetCheckpointTime()`,
+`EndCheckpoint()`); each worker derives its write rate from that, up to its part
+of the disk limit
 (`eloqstore/docs/design/io_qos.md`). `eloq_store_pace_checkpoints` turns it off.
 Only data stores in the same process are told; others write as fast as they can.
 
