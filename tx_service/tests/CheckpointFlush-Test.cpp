@@ -1963,6 +1963,104 @@ TEST_CASE("PersistKV failure does not publish deferred checkpoint timestamps",
     REQUIRE(task->ckpt_err_ == DataSyncTask::CkptErrorCode::FLUSH_ERROR);
 }
 
+TEST_CASE("waiting for a data sync operation flushes what its scans left",
+          "[checkpoint-flush][end-enqueuing]")
+{
+    Watchdog watchdog(20s);
+    // A data sync operation looks up the node's checkpointer.
+    txservice::test::TestNode node(
+        txservice::test::TestNodeOptions{}.CoreNum(1).EnableMvcc(false));
+    std::unordered_map<uint32_t, std::vector<NodeConfig>> ng_configs{
+        {1, {NodeConfig(0, "127.0.0.1", 8600)}}};
+    std::map<std::string, uint32_t> tx_cnf{
+        {"node_memory_limit_mb", 1000},
+        {"enable_key_cache", 0},
+        {"reltime_sampling", 0},
+        {"range_split_worker_num", 1},
+        {"range_slice_memory_limit_percent", 20},
+        {"core_num", 1},
+        {"realtime_sampling", 0},
+        {"checkpointer_interval", 10},
+        {"checkpointer_delay_seconds", 0},
+        {"checkpointer_min_ckpt_request_interval", 5},
+        {"enable_shard_heap_defragment", 0},
+        {"node_log_limit_mb", 1000},
+        {"collect_active_tx_ts_interval_seconds", 2},
+        {"rep_group_cnt", 1}};
+    MockCatalogFactory catalog_factory;
+    CatalogFactory *catalog_factories[NUM_EXTERNAL_ENGINES]{
+        &catalog_factory, &catalog_factory, &catalog_factory};
+    LocalCcShards local_shards(/*node_id=*/0,
+                               /*ng_id=*/1,
+                               tx_cnf,
+                               catalog_factories,
+                               /*system_handler=*/nullptr,
+                               &ng_configs,
+                               /*cluster_config_version=*/2,
+                               /*store_hd=*/nullptr,
+                               /*tx_service=*/nullptr,
+                               /*enable_mvcc=*/false);
+    // No worker runs here: the test looks at the queues the flush workers
+    // take their work from.
+    WorkerThreadContext &workers = local_shards.flush_data_worker_ctx_;
+    for (int i = 0; i < local_shards.data_sync_worker_ctx_.worker_num_; ++i)
+    {
+        local_shards.cur_flush_buffers_.push_back(
+            std::make_unique<FlushDataTask>());
+    }
+    local_shards.pending_flush_work_.resize(workers.worker_num_);
+    auto queued = [&local_shards, &workers]
+    {
+        std::lock_guard<std::mutex> lk(workers.mux_);
+        size_t count = 0;
+        for (const auto &queue : local_shards.pending_flush_work_)
+        {
+            count += queue.size();
+        }
+        return count;
+    };
+
+    // The only task ends its scan before the coordinator signals that all
+    // tasks are enqueued, so the task leaves its data in the buffer.
+    DataSyncStatus status(/*node_group_id=*/1,
+                          /*node_group_term=*/1,
+                          /*need_truncate_log=*/false,
+                          DataSyncStatus::Origin::FlushData);
+    status.RegisterTasks();
+    local_shards.cur_flush_buffers_[0]->pending_flush_size_ = 1;
+    {
+        std::lock_guard<std::mutex> lk(status.mux_);
+        status.unfinished_scan_tasks_--;
+        REQUIRE_FALSE(status.WaitsForFlushBufferLocked());
+    }
+
+    std::atomic<bool> returned{false};
+    std::thread coordinator(
+        [&local_shards, &status, &returned]
+        {
+            local_shards.EndEnqueuingAndWait(status);
+            returned.store(true, std::memory_order_release);
+        });
+    for (int i = 0; i < 500 && queued() == 0; ++i)
+    {
+        std::this_thread::sleep_for(10ms);
+    }
+    const size_t queued_flushes = queued();
+    const bool returned_early = returned.load(std::memory_order_acquire);
+    {
+        // The flush lands.
+        std::lock_guard<std::mutex> lk(status.mux_);
+        if (status.EndTaskLocked())
+        {
+            status.FinishLocked(nullptr);
+        }
+    }
+    coordinator.join();
+
+    REQUIRE(queued_flushes == 1);
+    REQUIRE_FALSE(returned_early);
+}
+
 TEST_CASE("partition callback reports success and failure exactly once",
           "[checkpoint-flush][partition-callback]")
 {

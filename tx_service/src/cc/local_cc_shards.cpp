@@ -6162,6 +6162,22 @@ void LocalCcShards::FlushCurrentFlushBuffer()
     }
 }
 
+void LocalCcShards::EndEnqueuingAndWait(DataSyncStatus &status)
+{
+    std::unique_lock<std::mutex> lk(status.mux_);
+    if (status.EndEnqueuingLocked())
+    {
+        status.FinishLocked(nullptr);
+    }
+    else if (status.WaitsForFlushBufferLocked())
+    {
+        lk.unlock();
+        FlushCurrentFlushBuffer();
+        lk.lock();
+    }
+    status.cv_.wait(lk, [&status] { return status.unfinished_tasks_ == 0; });
+}
+
 bool LocalCcShards::ShouldYieldFlushData(size_t worker_idx)
 {
     std::lock_guard<std::mutex> lk(flush_data_worker_ctx_.mux_);
