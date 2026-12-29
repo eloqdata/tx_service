@@ -134,6 +134,13 @@ private:
     std::condition_variable_any inbound_cv_;
     std::unordered_map<brpc::StreamId, NodeId> inbound_streams_;
     std::unordered_set<brpc::StreamId> long_msg_inbound_streams_;
+    /**
+     * Set by Shutdown(), which closes the streams above and waits until they
+     * are gone. A stream that is accepted afterwards is closed at once: nobody
+     * else would close it, and the server cannot stop while a stream is open.
+     * Guarded by inbound_mux_.
+     */
+    bool shutting_down_{false};
     LocalCcShards &local_shards_;
 
     // A pool of protobuf messages for remote cc requests. The stream service

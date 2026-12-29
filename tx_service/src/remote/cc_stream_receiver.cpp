@@ -291,6 +291,7 @@ thread_local uint16_t next_core_ = 0;
 void CcStreamReceiver::Shutdown()
 {
     std::unique_lock<std::shared_mutex> lk(inbound_mux_);
+    shutting_down_ = true;
     for (auto &[stream_id, node_id] : inbound_streams_)
     {
         brpc::StreamClose(stream_id);
@@ -358,6 +359,12 @@ void CcStreamReceiver::Connect(::google::protobuf::RpcController *controller,
     response->set_message("Accepted");
 
     std::lock_guard<std::shared_mutex> guard(inbound_mux_);
+    if (shutting_down_)
+    {
+        // Too late to be closed by Shutdown().
+        brpc::StreamClose(stream_socket);
+        return;
+    }
     if (request->type() == remote::StreamType::RegularCcStream)
     {
         inbound_streams_.emplace(stream_socket, request->node_id());
