@@ -6473,7 +6473,13 @@ void LocalCcShards::FlushDataWorker(size_t worker_idx)
     auto previous_size_update_time = clock::now();
 
     std::unique_lock<std::mutex> flush_worker_lk(flush_data_worker_ctx_.mux_);
-    while (flush_data_worker_ctx_.status_ == WorkerStatus::Active)
+    // Flushes that have started and not finished. One of them is in
+    // resume_queue, or in no queue while it waits for the data store or a cc
+    // shard to call its resume_fn.
+    size_t unfinished_flushes = 0;
+    // Starts the next flush or continues a resumed one, until it suspends or
+    // finishes. False if there is none.
+    auto run_flush = [&]() -> bool
     {
         if (!pending_flush_work.empty())
         {
@@ -6533,9 +6539,10 @@ void LocalCcShards::FlushDataWorker(size_t worker_idx)
                                   ctx->resume_fn);
                     return std::move(sink);
                 });
+            unfinished_flushes += ctx->coro_ ? 1 : 0;
 
             flush_worker_lk.lock();
-            continue;
+            return true;
         }
 
         if (!resume_queue.empty())
@@ -6545,8 +6552,19 @@ void LocalCcShards::FlushDataWorker(size_t worker_idx)
             flush_worker_lk.unlock();
 
             ctx->coro_ = ctx->coro_.resume();
+            unfinished_flushes -= ctx->coro_ ? 0 : 1;
 
             flush_worker_lk.lock();
+            return true;
+        }
+
+        return false;
+    };
+
+    while (flush_data_worker_ctx_.status_ == WorkerStatus::Active)
+    {
+        if (run_flush())
+        {
             continue;
         }
 
@@ -6613,74 +6631,18 @@ void LocalCcShards::FlushDataWorker(size_t worker_idx)
         continue;
     }
 
-    while (!resume_queue.empty() || !pending_flush_work.empty())
+    // This thread must also finish the suspended flushes: only it resumes them,
+    // and they use objects of its thread-local pools, whose destructors wait
+    // until the objects are free.
+    while (unfinished_flushes > 0 || !pending_flush_work.empty())
     {
-        if (!pending_flush_work.empty())
+        if (!run_flush())
         {
-            std::unique_ptr<FlushDataTask> cur_work =
-                std::move(pending_flush_work.front());
-            pending_flush_work.pop_front();
-            flush_data_worker_ctx_.cv_.notify_all();
-            flush_worker_lk.unlock();
-
-            auto ctx = std::make_shared<CoroCtx>();
-            ctx->task_ = std::move(cur_work);
-            ctx->coro_ = boost::context::callcc(
-                std::allocator_arg,
-                flush_coro_stack_allocator_,
-                [this, ctx, worker_idx](continuation &&sink)
-                {
-                    ctx->yield_fn = [&sink]() { sink = sink.resume(); };
-                    ctx->sync_yield_func =
-                        [&sink,
-                         weak_ctx = std::weak_ptr<CoroCtx>(ctx),
-                         this,
-                         worker_idx]()
-                    {
-                        if (auto c = weak_ctx.lock())
-                        {
-                            {
-                                std::lock_guard<std::mutex> lk(
-                                    flush_data_worker_ctx_.mux_);
-                                resume_queue_[worker_idx].push_back(
-                                    std::move(c));
-                                flush_data_worker_ctx_.cv_.notify_all();
-                            }
-                            sink = sink.resume();
-                        }
-                    };
-                    ctx->resume_fn = [this,
-                                      worker_idx,
-                                      weak_ctx = std::weak_ptr<CoroCtx>(ctx)]()
-                    {
-                        if (auto c = weak_ctx.lock())
-                        {
-                            std::lock_guard<std::mutex> lk(
-                                flush_data_worker_ctx_.mux_);
-                            resume_queue_[worker_idx].push_back(std::move(c));
-                            flush_data_worker_ctx_.cv_.notify_all();
-                        }
-                    };
-                    FlushDataImpl(ctx->task_.get(),
-                                  worker_idx,
-                                  ctx->sync_yield_func,
-                                  ctx->yield_fn,
-                                  ctx->resume_fn);
-                    return std::move(sink);
+            flush_data_worker_ctx_.cv_.wait(
+                flush_worker_lk,
+                [&pending_flush_work, &resume_queue] {
+                    return !pending_flush_work.empty() || !resume_queue.empty();
                 });
-
-            flush_worker_lk.lock();
-            continue;
-        }
-
-        if (!resume_queue.empty())
-        {
-            std::shared_ptr<CoroCtx> ctx = std::move(resume_queue.front());
-            resume_queue.pop_front();
-            flush_worker_lk.unlock();
-            ctx->coro_ = ctx->coro_.resume();
-            flush_worker_lk.lock();
-            continue;
         }
     }
 }
