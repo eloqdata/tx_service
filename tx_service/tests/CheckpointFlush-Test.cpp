@@ -550,14 +550,24 @@ public:
             throw std::runtime_error("failed to start PutAll test service");
         }
 
+        client_ = MakeClient<EloqDS::DataStoreServiceClient>();
+    }
+
+    /**
+     * @brief Creates a client of the fixture's service.
+     * @tparam ClientT DataStoreServiceClient, or a class derived from it that
+     * inherits its constructor.
+     */
+    template <typename ClientT>
+    std::unique_ptr<ClientT> MakeClient()
+    {
         txservice::CatalogFactory *catalog_factories[3]{
             &range_catalog_factory_, &hash_catalog_factory_, nullptr};
-        client_ = std::make_unique<EloqDS::DataStoreServiceClient>(
-            /*is_bootstrap=*/false,
-            catalog_factories,
-            cluster_manager_,
-            /*bind_data_shard_with_ng=*/false,
-            service_.get());
+        return std::make_unique<ClientT>(/*is_bootstrap=*/false,
+                                         catalog_factories,
+                                         cluster_manager_,
+                                         /*bind_data_shard_with_ng=*/false,
+                                         service_.get());
     }
 
     ~PutAllFixture()
@@ -584,6 +594,54 @@ private:
     EloqDS::DataStoreServiceClusterManager cluster_manager_;
     std::unique_ptr<EloqDS::DataStoreService> service_;
     std::unique_ptr<EloqDS::DataStoreServiceClient> client_;
+};
+
+/** A client whose PutAll() suspends until Resume(), and then fails. */
+class SuspendingClient : public EloqDS::DataStoreServiceClient
+{
+public:
+    using EloqDS::DataStoreServiceClient::DataStoreServiceClient;
+
+    bool PutAll(
+        std::unordered_map<std::string_view,
+                           std::vector<std::unique_ptr<FlushTaskEntry>>> &,
+        const std::function<void()> *yield_fptr,
+        const std::function<void()> *resume_fptr,
+        const std::function<void()> *,
+        const std::function<void(uint64_t, uint64_t)> *) override
+    {
+        resume_.store(resume_fptr, std::memory_order_release);
+        (*yield_fptr)();
+        returned_.store(true, std::memory_order_release);
+        return false;
+    }
+
+    /** @brief Blocks until PutAll() is called, then lets it continue. */
+    void Resume()
+    {
+        WaitForPutAll();
+        (*resume_.load(std::memory_order_acquire))();
+    }
+
+    /** @brief Blocks until PutAll() is called. */
+    void WaitForPutAll() const
+    {
+        while (resume_.load(std::memory_order_acquire) == nullptr)
+        {
+            std::this_thread::sleep_for(1ms);
+        }
+    }
+
+    /** @brief Whether PutAll() has returned. */
+    bool Returned() const
+    {
+        return returned_.load(std::memory_order_acquire);
+    }
+
+private:
+    /** Resumes the suspended flush; null before PutAll(). */
+    std::atomic<const std::function<void()> *> resume_{nullptr};
+    std::atomic<bool> returned_{false};  ///< See Returned().
 };
 }  // namespace
 
@@ -1961,6 +2019,187 @@ TEST_CASE("PersistKV failure does not publish deferred checkpoint timestamps",
 
     REQUIRE(processed_cc_requests == 0);
     REQUIRE(task->ckpt_err_ == DataSyncTask::CkptErrorCode::FLUSH_ERROR);
+}
+
+TEST_CASE("a flush worker that is told to stop finishes a suspended flush",
+          "[checkpoint-flush][shutdown]")
+{
+    Watchdog watchdog(20s);
+    PutAllFixture fixture;
+    auto client = fixture.MakeClient<SuspendingClient>();
+    std::unordered_map<uint32_t, std::vector<NodeConfig>> ng_configs{
+        {1, {NodeConfig(0, "127.0.0.1", 8600)}}};
+    std::map<std::string, uint32_t> tx_cnf{
+        {"node_memory_limit_mb", 1000},
+        {"enable_key_cache", 0},
+        {"reltime_sampling", 0},
+        {"range_split_worker_num", 1},
+        {"range_slice_memory_limit_percent", 20},
+        {"core_num", 1},
+        {"realtime_sampling", 0},
+        {"checkpointer_interval", 10},
+        {"checkpointer_delay_seconds", 0},
+        {"checkpointer_min_ckpt_request_interval", 5},
+        {"enable_shard_heap_defragment", 0},
+        {"node_log_limit_mb", 1000},
+        {"collect_active_tx_ts_interval_seconds", 2},
+        {"rep_group_cnt", 1}};
+    MockCatalogFactory catalog_factory;
+    CatalogFactory *catalog_factories[NUM_EXTERNAL_ENGINES]{
+        &catalog_factory, &catalog_factory, &catalog_factory};
+    LocalCcShards local_shards(/*node_id=*/0,
+                               /*ng_id=*/1,
+                               tx_cnf,
+                               catalog_factories,
+                               /*system_handler=*/nullptr,
+                               &ng_configs,
+                               /*cluster_config_version=*/2,
+                               client.get(),
+                               /*tx_service=*/nullptr,
+                               /*enable_mvcc=*/false);
+
+    const TableName table{std::string_view("suspended_flush"),
+                          TableType::Primary,
+                          TableEngine::EloqKv};
+    auto task = MakeTaskPtr(table, /*term=*/999, /*node_group_id=*/1, /*id=*/0);
+    // One more flight than the flush has, so that it does not finish the task,
+    // which has no status here.
+    task->flight_task_cnt_ = 2;
+    auto records = std::make_unique<std::vector<FlushRecord>>();
+    records->push_back(MakeObjectRecord(/*key=*/501,
+                                        "value",
+                                        RecordStatus::Normal,
+                                        /*commit_ts=*/801,
+                                        /*ttl=*/UINT64_MAX,
+                                        /*partition_id=*/0));
+    auto flush_task = std::make_unique<FlushDataTask>();
+    flush_task->flush_task_entries_["eloqkv_suspended_flush"].push_back(
+        MakeFlushEntry(task, std::move(records)));
+
+    WorkerThreadContext &workers = local_shards.flush_data_worker_ctx_;
+    local_shards.pending_flush_work_.resize(workers.worker_num_);
+    local_shards.resume_queue_.resize(workers.worker_num_);
+    local_shards.pending_flush_work_[0].push_back(std::move(flush_task));
+
+    std::atomic<bool> exited{false};
+    std::thread worker(
+        [&local_shards, &exited]
+        {
+            local_shards.FlushDataWorker(/*worker_idx=*/0);
+            exited.store(true, std::memory_order_release);
+        });
+    client->WaitForPutAll();
+    {
+        std::lock_guard<std::mutex> lk(workers.mux_);
+        workers.status_ = WorkerStatus::Terminated;
+        workers.cv_.notify_all();
+    }
+    std::this_thread::sleep_for(100ms);
+    const bool exited_early = exited.load(std::memory_order_acquire);
+    client->Resume();
+    worker.join();
+
+    REQUIRE_FALSE(exited_early);
+    REQUIRE(client->Returned());
+    REQUIRE(task->ckpt_err_ == DataSyncTask::CkptErrorCode::FLUSH_ERROR);
+}
+
+TEST_CASE("waiting for a data sync operation flushes what its scans left",
+          "[checkpoint-flush][end-enqueuing]")
+{
+    Watchdog watchdog(20s);
+    // A data sync operation looks up the node's checkpointer.
+    txservice::test::TestNode node(
+        txservice::test::TestNodeOptions{}.CoreNum(1).EnableMvcc(false));
+    std::unordered_map<uint32_t, std::vector<NodeConfig>> ng_configs{
+        {1, {NodeConfig(0, "127.0.0.1", 8600)}}};
+    std::map<std::string, uint32_t> tx_cnf{
+        {"node_memory_limit_mb", 1000},
+        {"enable_key_cache", 0},
+        {"reltime_sampling", 0},
+        {"range_split_worker_num", 1},
+        {"range_slice_memory_limit_percent", 20},
+        {"core_num", 1},
+        {"realtime_sampling", 0},
+        {"checkpointer_interval", 10},
+        {"checkpointer_delay_seconds", 0},
+        {"checkpointer_min_ckpt_request_interval", 5},
+        {"enable_shard_heap_defragment", 0},
+        {"node_log_limit_mb", 1000},
+        {"collect_active_tx_ts_interval_seconds", 2},
+        {"rep_group_cnt", 1}};
+    MockCatalogFactory catalog_factory;
+    CatalogFactory *catalog_factories[NUM_EXTERNAL_ENGINES]{
+        &catalog_factory, &catalog_factory, &catalog_factory};
+    LocalCcShards local_shards(/*node_id=*/0,
+                               /*ng_id=*/1,
+                               tx_cnf,
+                               catalog_factories,
+                               /*system_handler=*/nullptr,
+                               &ng_configs,
+                               /*cluster_config_version=*/2,
+                               /*store_hd=*/nullptr,
+                               /*tx_service=*/nullptr,
+                               /*enable_mvcc=*/false);
+    // No worker runs here: the test looks at the queues the flush workers
+    // take their work from.
+    WorkerThreadContext &workers = local_shards.flush_data_worker_ctx_;
+    for (int i = 0; i < local_shards.data_sync_worker_ctx_.worker_num_; ++i)
+    {
+        local_shards.cur_flush_buffers_.push_back(
+            std::make_unique<FlushDataTask>());
+    }
+    local_shards.pending_flush_work_.resize(workers.worker_num_);
+    auto queued = [&local_shards, &workers]
+    {
+        std::lock_guard<std::mutex> lk(workers.mux_);
+        size_t count = 0;
+        for (const auto &queue : local_shards.pending_flush_work_)
+        {
+            count += queue.size();
+        }
+        return count;
+    };
+
+    // The only task ends its scan before the coordinator signals that all
+    // tasks are enqueued, so the task leaves its data in the buffer.
+    DataSyncStatus status(/*node_group_id=*/1,
+                          /*node_group_term=*/1,
+                          /*need_truncate_log=*/false,
+                          DataSyncStatus::Origin::FlushData);
+    status.RegisterTasks();
+    local_shards.cur_flush_buffers_[0]->pending_flush_size_ = 1;
+    {
+        std::lock_guard<std::mutex> lk(status.mux_);
+        status.unfinished_scan_tasks_--;
+        REQUIRE_FALSE(status.WaitsForFlushBufferLocked());
+    }
+
+    std::atomic<bool> returned{false};
+    std::thread coordinator(
+        [&local_shards, &status, &returned]
+        {
+            local_shards.EndEnqueuingAndWait(status);
+            returned.store(true, std::memory_order_release);
+        });
+    for (int i = 0; i < 500 && queued() == 0; ++i)
+    {
+        std::this_thread::sleep_for(10ms);
+    }
+    const size_t queued_flushes = queued();
+    const bool returned_early = returned.load(std::memory_order_acquire);
+    {
+        // The flush lands.
+        std::lock_guard<std::mutex> lk(status.mux_);
+        if (status.EndTaskLocked())
+        {
+            status.FinishLocked(nullptr);
+        }
+    }
+    coordinator.join();
+
+    REQUIRE(queued_flushes == 1);
+    REQUIRE_FALSE(returned_early);
 }
 
 TEST_CASE("partition callback reports success and failure exactly once",

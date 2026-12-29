@@ -802,14 +802,7 @@ void CcNodeService::FlushDataAll(::google::protobuf::RpcController *controller,
                                                      false,
                                                      status);
 
-            std::unique_lock<std::mutex> lk(status->mux_);
-            if (status->EndEnqueuingLocked())
-            {
-                status->FinishLocked(nullptr);
-            }
-            status->cv_.wait(
-                lk, [&status] { return status->unfinished_tasks_ == 0; });
-
+            local_shards.EndEnqueuingAndWait(*status);
             error_code = status->err_code_;
 
             std::unique_lock b_thd_lk(b_thd_mu);

@@ -1285,17 +1285,7 @@ bool SnapshotManager::RunOneRoundCheckpoint(uint32_t node_group,
         }
     }
 
-    std::unique_lock<std::mutex> task_sender_lk(data_sync_status->mux_);
-    if (data_sync_status->EndEnqueuingLocked())
-    {
-        data_sync_status->FinishLocked(nullptr);
-    }
-
-    // Waiting for the flush task to be completed.
-    data_sync_status->cv_.wait(
-        task_sender_lk,
-        [&data_sync_status]
-        { return data_sync_status->unfinished_tasks_ == 0; });
+    local_shards.EndEnqueuingAndWait(*data_sync_status);
 
     DLOG_IF(WARNING, data_sync_status->err_code_ != CcErrorCode::NO_ERROR)
         << "SyncWithStandby for node_group: " << node_group
