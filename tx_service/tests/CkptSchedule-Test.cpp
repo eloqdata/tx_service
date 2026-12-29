@@ -71,7 +71,7 @@ struct Node
                  all_keys_,
                  kFit});
             const double left_s =
-                (static_cast<double>(begin_us_ + schedule_.WriteTimeUs()) -
+                (static_cast<double>(begin_us_ + schedule_.TimeUs()) -
                  now_us_) /
                 kSecond;
             const double saves =
@@ -239,8 +239,6 @@ TEST_CASE("The shard with the least time decides", "[ckpt-schedule]")
     REQUIRE(earlier);
     REQUIRE(schedule.TimeUs() > 9 * kSecond);
     REQUIRE(schedule.TimeUs() < 11 * kSecond);
-    REQUIRE(schedule.WriteTimeUs() < schedule.TimeUs());
-    REQUIRE(schedule.WriteTimeUs() > 8 * kSecond);
 }
 
 TEST_CASE("A checkpoint knows how many keys were saved since the last one",

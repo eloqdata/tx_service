@@ -586,7 +586,7 @@ void Checkpointer::Ckpt(bool is_last_ckpt, bool requested)
                 cycle_number,
                 schedule_.Unsaved(),
                 std::exchange(saved_keys_, 0),
-                std::chrono::microseconds(hurry ? 0 : schedule_.WriteTimeUs()));
+                std::chrono::microseconds(hurry ? 0 : schedule_.TimeUs()));
             told_ckpt_cycle_.store(cycle_number, std::memory_order_release);
         }
 
@@ -939,7 +939,7 @@ void Checkpointer::Run()
                 told_ckpt_cycle_.load(std::memory_order_relaxed) == cycle)
             {
                 store_hd_->SetCheckpointTime(
-                    cycle, std::chrono::microseconds(schedule_.WriteTimeUs()));
+                    cycle, std::chrono::microseconds(schedule_.TimeUs()));
             }
             lk.lock();
             continue;

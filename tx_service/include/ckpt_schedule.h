@@ -158,21 +158,12 @@ public:
 
     /**
      * @brief The time from the start of the last checkpoint to that of the
-     * next.
+     * next. The writes of the last one may take all of it: a shard whose writes
+     * end late starts its next checkpoint right after them.
      */
     uint64_t TimeUs() const
     {
         return next_us_ - begin_us_;
-    }
-
-    /**
-     * @brief How long the writes of the last checkpoint may take from its
-     * start: a little less than TimeUs(), so that they are done when the next
-     * one starts.
-     */
-    uint64_t WriteTimeUs() const
-    {
-        return TimeUs() - std::min(TimeUs() / 10, kSpareUs);
     }
 
     /** @brief The unsaved keys when the last checkpoint started. */
@@ -201,8 +192,6 @@ private:
     static constexpr double kFreeUs = 600e6;
     /** Smaller changes of the time that is left are ignored. */
     static constexpr double kLeastChange = 0.1;
-    /** See WriteTimeUs(). */
-    static constexpr uint64_t kSpareUs = 1'000'000;
 
     /** What is known of a shard. */
     struct Shard

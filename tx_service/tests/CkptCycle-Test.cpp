@@ -188,13 +188,13 @@ TEST_CASE("checkpoint cycles conclude on the live checkpointer", "[ckpt-cycle]")
         ckpter->HurryCkpt("ckpt_cycle_test");
         REQUIRE(EloqDS::MemDataStoreFactory::Calls().hurried_ == 1);
     }
-    // A round of the timer has nine tenths of the interval of 10 s.
+    // A round of the timer has the whole interval of 10 s.
     REQUIRE(WaitFor(
         [&]
         {
             const EloqDS::CheckpointCalls calls =
                 EloqDS::MemDataStoreFactory::Calls();
-            return calls.begun_.back().time_ == 9s &&
+            return calls.begun_.back().time_ == 10s &&
                    calls.ended_ == calls.begun_.back().id_;
         },
         30s));
@@ -302,9 +302,9 @@ TEST_CASE("checkpoint cycles conclude on the live checkpointer", "[ckpt-cycle]")
                 EloqDS::MemDataStoreFactory::Calls();
             const EloqDS::CheckpointCalls::Begun &last = calls.begun_.back();
             return calls.begun_.size() > begun_before && last.time_ > 0us &&
-                   last.time_ < 9s && last.unsaved_keys_ > 0 &&
+                   last.time_ < 10s && last.unsaved_keys_ > 0 &&
                    last.saved_keys_ > 0 && !calls.set_times_.empty() &&
-                   calls.set_times_.back().time_ < 9s;
+                   calls.set_times_.back().time_ < 10s;
         },
         60s));
 }

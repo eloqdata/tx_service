@@ -376,6 +376,13 @@ the running round less time and starts the next one earlier; it never gives a
 running round more. The shard with the least time decides, as each has memory of
 its own.
 
+The writes of a round may take the whole time until the next one starts, so the
+disks have no planned pause between rounds. Estimates are never exact: a core
+whose writes end late starts its next scan right after them, since its task
+waits in `DataSyncTaskLimiter::pending_tasks_` until then, and that round is
+written a little faster. What remains is the time that the scan of a core takes
+until it hands over its first buffer.
+
 Nobody waits for such a round. A round that was requested, the last one before
 shutdown and one during recovery are written as fast as possible, and so is a
 round already running once requests wait for memory or a snapshot for a standby
