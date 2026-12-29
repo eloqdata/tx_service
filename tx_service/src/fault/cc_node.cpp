@@ -633,6 +633,7 @@ bool CcNode::Failover(const std::string &target_host,
     {
         error_message =
             "ERR failover failed because this node is no longer leader";
+        is_processing_.store(false, std::memory_order_release);
         return false;
     }
     is_processing_.store(false, std::memory_order_release);
