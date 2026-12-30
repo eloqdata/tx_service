@@ -185,16 +185,24 @@ public:
     {
         explicit RaftGroupConfig(std::string group_name,
                                  std::string group_conf,
-                                 std::vector<uint32_t> group_nodes)
+                                 std::vector<uint32_t> group_nodes,
+                                 std::vector<uint32_t> leader_zone_nodes = {})
         {
             group_name_ = std::move(group_name);
             group_conf_ = std::move(group_conf);
             group_nodes_ = std::move(group_nodes);
+            leader_zone_nodes_ = std::move(leader_zone_nodes);
         }
 
         std::string group_name_;
         std::string group_conf_;
         std::vector<uint32_t> group_nodes_;
+        /**
+         * The log group's log nodes that are in the leader zone
+         * (--txlog_leader_zone, or else the tx nodes' zone); empty if the
+         * cluster has no leader zone.
+         */
+        std::vector<uint32_t> leader_zone_nodes_;
     };
 
     /**
@@ -311,6 +319,32 @@ public:
     }
 
     /**
+     * @brief The node group whose tx node runs a log server in its process
+     * (SetNodeGroupLogAddresses).
+     * @param ip The log node's host, compared as written.
+     * @param port The log node's port.
+     * @return The node group's id; UINT32_MAX if there is none.
+     */
+    static uint32_t NodeGroupOfLogNode(const std::string &ip, uint16_t port)
+    {
+        const std::vector<uint32_t> nodes = TxLogNodes({ip}, {port});
+        const auto it = std::find(nodes.begin(), nodes.end(), 0);
+        return it == nodes.end() ? UINT32_MAX
+                                 : static_cast<uint32_t>(it - nodes.begin());
+    }
+
+    /**
+     * @brief Where the log server in a tx node's process listens, given where
+     * the node receives log replays: the ports are its tx port + 2 and + 3.
+     * @param replay_port The port of the node's log replay service.
+     * @return The port of the log server, whether or not the node runs one.
+     */
+    static uint16_t LogPortOfReplayPort(uint16_t replay_port)
+    {
+        return replay_port - 1;
+    }
+
+    /**
      * @brief Get log group configuration from the log service ip/port list
      * return a pair of a map of log group raft config and the log group
      * replicate number
@@ -414,8 +448,11 @@ public:
             std::string log_group_name("lg");
             log_group_name.append(std::to_string(log_group_id));
 
-            log_raft_group_config.try_emplace(
-                log_group_id, log_group_name, log_group_conf, placement.nodes);
+            log_raft_group_config.try_emplace(log_group_id,
+                                              log_group_name,
+                                              log_group_conf,
+                                              placement.nodes,
+                                              placement.leader_zone_nodes);
 
             ++log_group_id;
         }

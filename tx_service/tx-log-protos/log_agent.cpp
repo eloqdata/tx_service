@@ -154,8 +154,7 @@ DEFINE_string(
     "node g's log server if that node belongs to group g and is in the zone; "
     "otherwise by its start node if in the zone, else by one of its nodes in "
     "the zone, spreading leaders as evenly as possible; a group with no node "
-    "in the zone keeps its start node. Do not combine with the "
-    "WITH_CLOUD_AZ_INFO prefer_zone/current_zone settings.");
+    "in the zone keeps its start node.");
 
 namespace txlog
 {
