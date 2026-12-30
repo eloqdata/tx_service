@@ -924,6 +924,11 @@ bool RaftHostManager::ConnectToTxNode(
     // start a new vote
     GFLAGS_NAMESPACE::SetCommandLineOption(
         "circuit_breaker_max_isolation_duration_ms", "4500");
+    // A member of a cc node group that still hears from the cc node group's
+    // leader refuses to vote for another one, so a standby that only lost its
+    // own connection to the primary does not take over. Every member of a cc
+    // node group must have the same setting.
+    GFLAGS_NAMESPACE::SetCommandLineOption("raft_enable_leader_lease", "true");
     brpc::ServerOptions server_options;
     server_options.has_builtin_services = enable_brpc_builtin_services_;
     if (raft_server_.Start(GET_RAFT_NODE_PORT(node_config_.port_),
@@ -1946,8 +1951,11 @@ void RaftNode::on_start_following(const ::braft::LeaderChangeContext &ctx)
          *leader can quickly catch up with the leader election process. This
          *prevents prolonged absence of the new leader from the node
          *group, improving system reliability.
+         *The clock drift (1000 ms) matches as well: with the leader lease, a
+         *voter that waited longer than a standby would refuse the standby's
+         *first request for votes after the cc node group's leader is lost.
          */
-        node_->reset_election_timeout_ms(2000, 2000);
+        node_->reset_election_timeout_ms(2000, 1000);
     }
 }
 
