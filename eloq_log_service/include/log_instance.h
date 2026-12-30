@@ -2,8 +2,11 @@
 #include <braft/protobuf_file.h>  // braft::ProtoBufFile
 #include <braft/raft.h>           // braft::Node braft::StateMachine
 #include <brpc/channel.h>
+#include <butil/time.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 
 #include "log_utils.h"
 #ifdef WITH_CLOUD_AZ_INFO
@@ -19,7 +22,9 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -29,6 +34,7 @@
 #include "log_shipping_agent.h"
 #include "log_state.h"
 #include "log_state_memory_impl.h"
+#include "log_util.h"
 #include "meter.h"
 #include "metrics.h"
 
@@ -164,6 +170,11 @@ public:
             peer.port = std::stoi(str.substr(pos + 1, pos2 - pos - 1));
             peer_vct_.push_back(peer);
         }
+        if (!peer_vct_.empty())
+        {
+            home_cc_ng_ = LogUtil::NodeGroupOfLogNode(peer_vct_.front().ip,
+                                                      peer_vct_.front().port);
+        }
 
 #if defined(LOG_STATE_TYPE_RKDB_ALL)
         if (!in_memory_log_state)
@@ -292,7 +303,21 @@ public:
             node_ = nullptr;
             return -1;
         }
+        placement_thd_ = std::thread(&LogInstance::PlaceLeadership, this);
         return 0;
+    }
+
+    /**
+     * @brief Records which log replicas of this log group are in the leader
+     * zone, the zone that the log groups' leaders should run in
+     * (--txlog_leader_zone, or else the tx nodes' zone).
+     * @param replicas This log group's log replicas in the leader zone; empty
+     * if the cluster has no leader zone.
+     * @note Call before init(); the list is read without a lock afterwards.
+     */
+    void SetLeaderZoneReplicas(std::vector<Peer> replicas)
+    {
+        leader_zone_replicas_ = std::move(replicas);
     }
 
     bool WaitForLeaderReady()
@@ -426,6 +451,11 @@ public:
     // Shut this node down.
     void shutdown()
     {
+        {
+            std::lock_guard lk(placement_mutex_);
+            stop_placement_ = true;
+        }
+        placement_cond_.notify_all();
         if (node_)
         {
             node_->shutdown(nullptr);
@@ -439,9 +469,9 @@ public:
         {
             node_->join();
         }
-        if (leader_transfer_thd_.joinable())
+        if (placement_thd_.joinable())
         {
-            leader_transfer_thd_.join();
+            placement_thd_.join();
         }
     }
 
@@ -467,6 +497,156 @@ private:
      * @param new_peers the committed configuration
      */
     void UpdateInMemoryConfig(const braft::Configuration &new_peers);
+
+    /**
+     * @brief The log replica of this log group that co-locates with a cc
+     * node group's leader, as far as this log replica's log state knows.
+     *
+     * Two things co-locate when they run in the same process. The log
+     * replica is found by its address: a log server that co-locates with a
+     * tx node listens on the tx node's host, on the port before the tx
+     * node's log replay service's (LogUtil::LogPortOfReplayPort).
+     *
+     * @param cc_ng_id The cc node group.
+     * @return The log replica that co-locates with the cc node group's
+     * leader; nullopt if the cc node group's leader is unknown or no log
+     * replica of this log group co-locates with it.
+     */
+    std::optional<Peer> PeerOfCcNgLeader(uint32_t cc_ng_id);
+
+    /**
+     * @brief A log replica's raft peer id.
+     * @param replica The log replica.
+     * @return The raft peer id, by address or by host name as the log replica
+     * is configured.
+     */
+    static braft::PeerId ToPeerId(const Peer &replica);
+
+    /**
+     * @brief Which other log replica should lead this log group instead of
+     * this log replica.
+     *
+     * If this log group's preferred leader co-locates with the tx node that
+     * by configuration leads a cc node group (home_cc_ng_), the log replica
+     * that co-locates with that cc node group's current leader should lead
+     * this log group, whichever tx node leads the cc node group. If there is
+     * no such cc node group, or its leader is unknown, or no log replica of
+     * this log group co-locates with its leader, this log group's preferred
+     * leader should lead (IsPreferLeader). A log server outside a tx process
+     * knows no cc node groups, so there the preferred leader should lead.
+     *
+     * Zones need no check here. The tx nodes are expected to run in one zone,
+     * so a log replica that co-locates with a tx node is in that zone, and
+     * in a cluster with a leader zone the preferred leader is a log replica
+     * in the leader zone (ComputeLogGroupLayout).
+     *
+     * @param[out] at_cc_ng_leader If not null: whether the returned log
+     * replica co-locates with the cc node group's current leader.
+     * @return The log replica that should lead this log group; nullopt if
+     * that is this log replica.
+     */
+    std::optional<Peer> ReplicaThatShouldLead(bool *at_cc_ng_leader = nullptr);
+
+    /**
+     * @brief A log replica in the leader zone that can lead this log group
+     * until the log replica that should lead it (ReplicaThatShouldLead) can
+     * take over.
+     *
+     * Only a log group's leader outside the leader zone looks for one. A log
+     * group's leader in the leader zone keeps the log group's leadership
+     * until the log replica that should lead can take over.
+     *
+     * @return The first log replica in this log group's list that is in the
+     * leader zone and would take the log group's leadership over at once
+     * (CanTakeOver); nullopt if there is none, if this log replica is in the
+     * leader zone, or if the cluster has no leader zone.
+     */
+    std::optional<Peer> StandInLeader();
+
+    /**
+     * @brief Whether a follower of this log group would take the log group's
+     * leadership over at once.
+     *
+     * The follower must pass three checks:
+     * - it is not receiving a snapshot;
+     * - it misses fewer than kHandOverMaxLag log entries;
+     * - its process is alive: it has answered a raft request (a heartbeat or
+     *   log entries) that this log replica sent after it became the log
+     *   group's leader, no more than kHandOverFreshMs ago.
+     *
+     * During a transfer to a log replica that does not take over, the log
+     * group accepts no writes until braft gives up, one election timeout
+     * later.
+     *
+     * @param replica The follower, a log replica of this log group.
+     * @param runs True if the caller already knows that the follower's
+     * process is alive. The third check is then skipped; the first two still
+     * apply.
+     * @return Whether the follower would take the log group's leadership over
+     * at once.
+     */
+    bool CanTakeOver(const Peer &replica, bool runs);
+
+    /**
+     * @brief As this log group's leader, hands the log group's leadership to
+     * the log replica that should lead it (ReplicaThatShouldLead), if the
+     * hand-over can start now.
+     *
+     * If that log replica cannot take over (CanTakeOver) and this log replica
+     * is outside the leader zone, the log group's leadership goes to a log
+     * replica in the leader zone instead (StandInLeader). That log replica
+     * hands it on once the log replica that should lead can take over.
+     *
+     * The hand-over cannot start while this log replica sends a cc node
+     * group's leader the log records to recover from (the recovery would
+     * start again), while neither of these log replicas can take over, or
+     * within kHandOverRetryInterval of the last hand-over this log replica
+     * started.
+     *
+     * @param cc_ng_leader_runs Whether the caller knows that the process of
+     * the cc node group home_cc_ng_'s leader runs, as when that cc node group
+     * leader has just sent a request.
+     * @return Whether braft started the transfer of the log group's
+     * leadership. braft then calls on_leader_stop, and on_leader_start again
+     * if the other log replica does not take over.
+     */
+    bool HandOverLeadership(bool cc_ng_leader_runs = false);
+
+    /**
+     * @brief Tells placement_thd_ that the answer of
+     * ReplicaThatShouldLead may have changed: this log replica became the log
+     * group's leader, its log state learned a cc node group's new leader, or
+     * the log group's members changed.
+     */
+    void CheckLeaderPlacement();
+
+    /**
+     * @brief placement_thd_'s loop. Sleeps until CheckLeaderPlacement();
+     * then, while this log replica leads the log group and another log
+     * replica should, tries to hand the log group's leadership over every
+     * kHandOverCheckInterval.
+     */
+    void PlaceLeadership();
+
+    /**
+     * How often a log group's leader that should not lead it tries to hand
+     * the log group's leadership over.
+     */
+    static constexpr std::chrono::seconds kHandOverCheckInterval{1};
+    /** The least time between two hand-overs that a log replica starts. */
+    static constexpr std::chrono::seconds kHandOverRetryInterval{10};
+    /**
+     * How recent the last answer of a follower of the log group must be for a
+     * hand-over to it: two heartbeat periods of a log group's leader with the
+     * longest election timeout (5 s).
+     */
+    static constexpr int64_t kHandOverFreshMs = 1000;
+    /**
+     * How many log entries a follower of the log group may at most miss for a
+     * hand-over to it.
+     */
+    static constexpr int64_t kHandOverMaxLag = 4096;
+
     uint32_t log_group_id_;
     uint32_t node_id_;
     braft::Node *volatile node_;
@@ -510,7 +690,50 @@ private:
     std::mutex stop_replay_log_size_checker_mutex_;
     std::condition_variable stop_replay_log_size_checker_cond_;
     std::thread replay_log_size_checker_thd_;
-    std::thread leader_transfer_thd_;
+    /** Runs PlaceLeadership(). */
+    std::thread placement_thd_;
+    /**
+     * This log group's log replicas in the leader zone, the zone that the
+     * log groups' leaders should run in (--txlog_leader_zone, or else the tx
+     * nodes' zone); empty if the cluster has no leader zone. Set before
+     * init() and not changed after it.
+     */
+    std::vector<Peer> leader_zone_replicas_;
+    /**
+     * The cc node group whose leader by configuration is the tx node that
+     * this log group's preferred leader co-locates with
+     * (LogUtil::NodeGroupOfLogNode); UINT32_MAX if there is no such cc node
+     * group. Taken from the log group's configured list when the log replica
+     * starts and kept when the log group's members change: the log group
+     * still serves the same cc node group.
+     */
+    uint32_t home_cc_ng_{UINT32_MAX};
+    std::mutex placement_mutex_;  ///< Guards the next two members.
+    bool stop_placement_{false};  ///< Ends PlaceLeadership().
+    /** Counts the calls of CheckLeaderPlacement(). */
+    uint64_t placement_checks_{0};
+    std::condition_variable placement_cond_;  ///< Wakes PlaceLeadership().
+    /**
+     * Serializes HandOverLeadership(), which the thread that applies log
+     * entries and placement_thd_ both call, and guards the next member.
+     */
+    bthread::Mutex hand_over_mutex_;
+    /** Before this time HandOverLeadership() starts no other hand-over. */
+    std::chrono::steady_clock::time_point next_hand_over_{};
+    /**
+     * When this log replica last became the log group's leader
+     * (butil::monotonic_time_ms()); braft also calls on_leader_start when a
+     * transfer of the log group's leadership did not complete.
+     */
+    std::atomic<int64_t> leader_since_ms_{0};
+    /**
+     * The term of the cc node group home_cc_ng_'s leader for whose first
+     * replay request this log replica tried to hand the log group's
+     * leadership over instead of sending the log records. If that cc node
+     * group leader asks again, this log replica sends them. Used only by the
+     * thread that applies log entries.
+     */
+    int64_t hand_over_tried_term_{-1};
 
     brpc::Channel channel_;
     bthread::Mutex config_mutex_;  // Mutex to protect raft_conf_ and peer_vct_
@@ -616,6 +839,8 @@ private:
                   << ", term: " << term << ", leader lease valid? "
                   << (IsLatestLeader() ? "yes" : "no");
 
+        leader_since_ms_.store(butil::monotonic_time_ms(),
+                               std::memory_order_release);
         term_if_is_lg_leader_.store(term, butil::memory_order_release);
 #if defined(LOG_STATE_TYPE_RKDB_CLOUD)
         // Open RocksDB Cloud in async manner, and log item will be cached in
@@ -626,6 +851,7 @@ private:
         }
 #endif
         LogGroupLeaderUpdate();
+        CheckLeaderPlacement();
         if (enable_request_checkpoint_ &&
             !replay_log_size_checker_thd_.joinable())
         {
@@ -656,6 +882,7 @@ private:
     void on_configuration_committed(const ::braft::Configuration &conf) override
     {
         UpdateInMemoryConfig(conf);
+        CheckLeaderPlacement();
     }
 
     void on_stop_following(const ::braft::LeaderChangeContext &ctx) override
@@ -665,31 +892,13 @@ private:
     bool IsPreferLeader()
     {
         std::string my_peer = ip_ + ":" + std::to_string(port_) + ":0";
+        std::lock_guard<bthread::Mutex> lock(config_mutex_);
         if (raft_conf_.find(my_peer) == 0)
         {
             return true;
         }
         return false;
     }
-
-#ifdef WITH_CLOUD_AZ_INFO
-    bool IsPreferLeaderWithZoneInfo()
-    {
-        if (prefer_zone_.length() == 0 || current_zone_.length() == 0)
-        {
-            return IsPreferLeader();
-        }
-
-        if (prefer_zone_ == current_zone_)
-        {
-            return true;
-        }
-        else
-        {
-            return false;
-        }
-    }
-#endif
 
     void on_start_following(const ::braft::LeaderChangeContext &ctx) override;
 

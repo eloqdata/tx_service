@@ -439,6 +439,7 @@ TEST_CASE("Leaders move into the leader zone", "[LogGroupLayout]")
     CHECK(ring[3].nodes == std::vector<uint32_t>{3, 4, 5});
     CHECK(ring[4].nodes == std::vector<uint32_t>{0, 4, 5});
     CHECK(ring[5].nodes == std::vector<uint32_t>{0, 5, 1});
+    CHECK(ring[1].leader_zone_nodes == std::vector<uint32_t>{3});
 
     // A zone with enough nodes gets one leader per node: in the default
     // layout of six nodes, no start node is in zone a, but each group has
@@ -447,17 +448,23 @@ TEST_CASE("Leaders move into the leader zone", "[LogGroupLayout]")
     REQUIRE(spread.size() == 2);
     CHECK(spread[0].nodes == std::vector<uint32_t>{1, 0, 2});
     CHECK(spread[1].nodes == std::vector<uint32_t>{4, 3, 5});
+    // Each group names its nodes in the leader zone, whoever leads it.
+    CHECK(spread[0].leader_zone_nodes == std::vector<uint32_t>{1, 2});
+    CHECK(spread[1].leader_zone_nodes == std::vector<uint32_t>{4, 5});
 
     // A group without a node in the zone keeps its start node.
     auto partial = Placements(6, 3, 0, {"a", "a", "a", "b", "b", "b"}, "a");
     CHECK(partial[0].nodes == std::vector<uint32_t>{0, 1, 2});
     CHECK(partial[1].nodes == std::vector<uint32_t>{3, 4, 5});
+    CHECK(partial[0].leader_zone_nodes == std::vector<uint32_t>{0, 1, 2});
+    CHECK(partial[1].leader_zone_nodes.empty());
 
     // Zones without a leader zone change nothing.
     auto unused = Placements(6, 3, 6, abc, "");
     for (uint32_t g = 0; g < 6; ++g)
     {
         CHECK(unused[g].nodes.front() == g);
+        CHECK(unused[g].leader_zone_nodes.empty());
     }
 }
 
@@ -820,6 +827,11 @@ TEST_CASE("Tx node addresses reach the generated group configs",
     std::vector<uint16_t> ports = {1, 2, 3};
     CHECK(txlog::LogUtil::TxLogNodes(ips, ports) ==
           std::vector<uint32_t>{1, 2, 0});
+    // And the other way round.
+    CHECK(txlog::LogUtil::NodeGroupOfLogNode("127.0.0.1", 1) == 2);
+    CHECK(txlog::LogUtil::NodeGroupOfLogNode("127.0.0.1", 2) == 0);
+    CHECK(txlog::LogUtil::NodeGroupOfLogNode("127.0.0.1", 4) == UINT32_MAX);
+    CHECK(txlog::LogUtil::NodeGroupOfLogNode("127.0.0.2", 1) == UINT32_MAX);
     auto config = txlog::LogUtil::GenerateLogRaftGroupConfig(ips, ports, 0, 3);
     REQUIRE(config.first.size() == 3);
     // Ring group 0 is (0,1,2); tx node 0's log node 1 leads it.

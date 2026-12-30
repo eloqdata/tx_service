@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 #include "INIReader.h"
 #include "log.pb.h"
@@ -220,7 +221,7 @@ public:
 
                     std::string log_group("lg");
                     log_group.append(std::to_string(log_group_id));
-                    log_replicas_.try_emplace(
+                    const auto replica = log_replicas_.try_emplace(
                         log_group_id,
                         log_group_id,
                         node_id,
@@ -252,6 +253,15 @@ public:
                         notify_checkpointer_threshold_size,
                         cdc_retention_seconds,
                         in_memory_log_state);
+                    std::vector<Peer> leader_zone_replicas;
+                    for (uint32_t zone_nid :
+                         raft_group_config.leader_zone_nodes_)
+                    {
+                        leader_zone_replicas.push_back(
+                            Peer{ip_list.at(zone_nid), port_list.at(zone_nid)});
+                    }
+                    replica.first->second.SetLeaderZoneReplicas(
+                        std::move(leader_zone_replicas));
                 }
             }
         }

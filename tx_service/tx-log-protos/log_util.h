@@ -185,16 +185,24 @@ public:
     {
         explicit RaftGroupConfig(std::string group_name,
                                  std::string group_conf,
-                                 std::vector<uint32_t> group_nodes)
+                                 std::vector<uint32_t> group_nodes,
+                                 std::vector<uint32_t> leader_zone_nodes = {})
         {
             group_name_ = std::move(group_name);
             group_conf_ = std::move(group_conf);
             group_nodes_ = std::move(group_nodes);
+            leader_zone_nodes_ = std::move(leader_zone_nodes);
         }
 
         std::string group_name_;
         std::string group_conf_;
         std::vector<uint32_t> group_nodes_;
+        /**
+         * The log group's log nodes that are in the leader zone
+         * (--txlog_leader_zone, or else the tx nodes' zone); empty if the
+         * cluster has no leader zone.
+         */
+        std::vector<uint32_t> leader_zone_nodes_;
     };
 
     /**
@@ -255,17 +263,17 @@ public:
     }
 
     /**
-     * @brief Records, for each node group, the address a log server inside
-     * its tx node's process listens on: the node group's preferred leader's
-     * host and tx port + 2.
+     * @brief Records, for each cc node group, the address where the built-in
+     * log server of the cc node group's preferred leader listens: that tx
+     * node's host and tx port + 2.
      *
      * Data Substrate calls this once at startup, before it creates the log
      * server or the log agent; both then compute the layout with it
      * (TxLogNodes). A log server outside a tx process (launch_sv) never sets
      * it.
      *
-     * @param addresses Host and port per node group, indexed by node group
-     * id; an empty host for a node group without a known tx node.
+     * @param addresses Host and port per cc node group, indexed by cc node
+     * group id; an empty host for a cc node group without a known tx node.
      */
     static void SetNodeGroupLogAddresses(
         std::vector<std::pair<std::string, uint16_t>> addresses)
@@ -275,17 +283,23 @@ public:
     }
 
     /**
-     * @brief For each node group, the log node that runs in its tx node's
-     * process.
+     * @brief Matches the given log nodes against the cc node groups: for each
+     * cc node group, the log node that is the built-in log server of the cc
+     * node group's preferred leader.
      *
-     * A tx node runs a log server in process when its log address (tx port +
-     * 2, see SetNodeGroupLogAddresses) is in the log node list; addresses are
-     * compared as written.
+     * The cc node groups are not a parameter. They come from the table that
+     * SetNodeGroupLogAddresses() recorded at startup: for each cc node group,
+     * the address where the built-in log server of its preferred leader
+     * listens (that tx node's host and tx port + 2). A log node in the list
+     * is that log server when it has exactly this address, compared as
+     * written.
      *
-     * @param ip_list Log node hosts, in node id order.
-     * @param port_list Log node ports, parallel to ip_list.
-     * @return Per node group, the log node's index in the list, or UINT32_MAX
-     * if its tx node runs none; empty when no addresses were set.
+     * @param ip_list Hosts of the log nodes to search, in log node id order.
+     * @param port_list Their ports, parallel to ip_list.
+     * @return One element per cc node group, indexed by cc node group id: the
+     * position in ip_list of the built-in log server of that cc node group's
+     * preferred leader, or UINT32_MAX if the list has none. Empty when no
+     * table was recorded.
      */
     static std::vector<uint32_t> TxLogNodes(
         const std::vector<std::string> &ip_list,
@@ -308,6 +322,35 @@ public:
             }
         }
         return nodes;
+    }
+
+    /**
+     * @brief The cc node group whose preferred leader has its built-in log
+     * server at the given address (see TxLogNodes).
+     * @param ip A log node's host, compared as written.
+     * @param port The log node's port.
+     * @return The cc node group's id; UINT32_MAX if there is no such cc node
+     * group.
+     */
+    static uint32_t NodeGroupOfLogNode(const std::string &ip, uint16_t port)
+    {
+        // The list holds this one log node, so the cc node group it is
+        // matched to gets element 0, the log node's position in the list.
+        const std::vector<uint32_t> nodes = TxLogNodes({ip}, {port});
+        const auto it = std::find(nodes.begin(), nodes.end(), 0);
+        return it == nodes.end() ? UINT32_MAX
+                                 : static_cast<uint32_t>(it - nodes.begin());
+    }
+
+    /**
+     * @brief Where the log server in a tx node's process listens, given where
+     * the tx node receives log replays: the ports are its tx port + 2 and + 3.
+     * @param replay_port The port of the tx node's log replay service.
+     * @return The port of the log server, whether or not the tx node runs one.
+     */
+    static uint16_t LogPortOfReplayPort(uint16_t replay_port)
+    {
+        return replay_port - 1;
     }
 
     /**
@@ -414,8 +457,11 @@ public:
             std::string log_group_name("lg");
             log_group_name.append(std::to_string(log_group_id));
 
-            log_raft_group_config.try_emplace(
-                log_group_id, log_group_name, log_group_conf, placement.nodes);
+            log_raft_group_config.try_emplace(log_group_id,
+                                              log_group_name,
+                                              log_group_conf,
+                                              placement.nodes,
+                                              placement.leader_zone_nodes);
 
             ++log_group_id;
         }

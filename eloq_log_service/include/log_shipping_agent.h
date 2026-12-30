@@ -140,7 +140,10 @@ public:
                         // the records sent before it on this one, which a
                         // broken stream may have lost. Without it the cc node
                         // asks for the replay again and gets all of it.
-                        if (SendMessage(replay_msg, iobuf_, false, eagain) != 0)
+                        const int send_err =
+                            SendMessage(replay_msg, iobuf_, false, eagain);
+                        replaying_.store(false, std::memory_order_release);
+                        if (send_err != 0)
                         {
                             // interrupted or stream invalid
                             LOG(ERROR)
@@ -155,6 +158,12 @@ public:
                                 Status::Terminated, std::memory_order_release);
                             return;
                         }
+                    }
+                    else
+                    {
+                        // The replay stopped half-way and this agent does not
+                        // send it again; the cc node asks for it again.
+                        replaying_.store(false, std::memory_order_release);
                     }
                 }
 
@@ -269,6 +278,15 @@ public:
     {
         return shipping_agent_status_.load(std::memory_order_acquire) !=
                Status::Active;
+    }
+
+    /**
+     * @brief Whether the agent still has to send log records that the cc node
+     * needs to recover. If it stops now, the replay starts again.
+     */
+    [[nodiscard]] bool IsReplaying() const
+    {
+        return replaying_.load(std::memory_order_acquire) && !IsTerminating();
     }
 
 private:
@@ -712,6 +730,11 @@ private:
     uint64_t latest_commit_ts_{};
     uint64_t last_ckpt_ts_{};
     bool start_with_replay_;
+    /**
+     * Whether this agent is still sending the replay (IsReplaying): false
+     * once the replay is sent or its sending has failed.
+     */
+    std::atomic<bool> replaying_{start_with_replay_};
 
     butil::IOBuf iobuf_;
 

@@ -92,6 +92,11 @@ struct LogGroupPlacement
      * order (from the start node on, wrapping).
      */
     std::vector<uint32_t> nodes;
+    /**
+     * The group's nodes that are in the leader zone, in node order; empty if
+     * the cluster has no leader zone.
+     */
+    std::vector<uint32_t> leader_zone_nodes;
 };
 
 /**
@@ -419,6 +424,10 @@ inline std::string ComputeLogGroupLayout(
             }
         }
         group.nodes = std::move(ordered);
+        if (by_zone)
+        {
+            group.leader_zone_nodes = candidates[g];
+        }
     }
     return "";
 }
