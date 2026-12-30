@@ -703,7 +703,9 @@ private:
      * The cc node group whose leader by configuration is the tx node that
      * this log group's preferred leader co-locates with
      * (LogUtil::NodeGroupOfLogNode); UINT32_MAX if there is no such cc node
-     * group.
+     * group. Taken from the log group's configured list when the log replica
+     * starts and kept when the log group's members change: the log group
+     * still serves the same cc node group.
      */
     uint32_t home_cc_ng_{UINT32_MAX};
     std::mutex placement_mutex_;  ///< Guards the next two members.

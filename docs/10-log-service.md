@@ -152,9 +152,10 @@ checks at three moments:
   that cc node group leader is. If another log replica should lead now, the log
   group's leader hands over first, sends no log records and answers `NotLeader`.
   The cc node group's leader asks again 200 ms later and gets the log records
-  from the log group's new leader, which co-locates with it. If the hand-over
-  cannot start, or the cc node group's leader asks the same log replica again,
-  that log replica sends the log records and hands over afterwards.
+  from the log replica that leads the log group then: normally the one that
+  co-locates with it. If the hand-over cannot start, or the cc node group's
+  leader asks the same log replica again, that log replica sends the log
+  records and hands over afterwards.
 - A log replica becomes the log group's leader although another log replica
   should lead, for example because that other log replica was down.
 - The log group's members change.
