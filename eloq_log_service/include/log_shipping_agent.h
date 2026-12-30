@@ -159,6 +159,12 @@ public:
                             return;
                         }
                     }
+                    else
+                    {
+                        // The replay stopped half-way and this agent does not
+                        // send it again; the cc node asks for it again.
+                        replaying_.store(false, std::memory_order_release);
+                    }
                 }
 
                 // Waits for the incoming request to send tx logs to recover
@@ -724,7 +730,10 @@ private:
     uint64_t latest_commit_ts_{};
     uint64_t last_ckpt_ts_{};
     bool start_with_replay_;
-    /** Whether the replay is not sent yet (IsReplaying). */
+    /**
+     * Whether this agent is still sending the replay (IsReplaying): false
+     * once the replay is sent or its sending has failed.
+     */
     std::atomic<bool> replaying_{start_with_replay_};
 
     butil::IOBuf iobuf_;
