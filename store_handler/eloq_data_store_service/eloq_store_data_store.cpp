@@ -220,7 +220,7 @@ bool EloqStoreDataStore::OwnsPartition(
                                   sizeof(table_ident.partition_id_),
                                   9001,
                                   &hash_val);
-        bucket_id = hash_val % 1024;
+        bucket_id = hash_val % ELOQ_BUCKET_COUNT;
     }
     else
     {

@@ -63,6 +63,7 @@ set_property(TARGET txnode PROPERTY CXX_STANDARD 20)
 # Tests that rely on Catch2 to provide main() (the "Let Catch provide main()"
 # files). They link Catch2::Catch2WithMain.
 set(CATCH_MAIN_TESTS
+    BucketMapping-Test
     CcEntry-Test
     CcMessagePool-Test
     CcPage-Test

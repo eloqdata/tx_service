@@ -21,6 +21,24 @@ transactional metadata. Normal routing uses the fast view; ownership changes
 switch affected buckets to the protected metadata path until the change is
 committed.
 
+The build option `ELOQ_BUCKET_COUNT` sets the number of buckets (1024 by
+default). A hash-partitioned table has one data store partition per bucket, and
+the bucket also picks the core that keeps a key. So a checkpoint writes a
+partition from one core, and a scan of a bucket reads one partition. Code that
+needs a key's core or partition must go through the bucket
+(`MapKeyHashToBucketId`), not through bits of the key's hash.
+
+Fewer buckets make larger partitions, which suits small data sets: each
+partition has files and a manifest of its own. The limits are:
+
+- a power of two from 64 to 1024, because a bucket consists of whole Redis slots
+  and a key's shard code has 10 bits for the bucket;
+- at least 64 per NG, the number of virtual nodes each NG has on the hash ring;
+  with fewer, some NGs own no bucket;
+- one value for the whole cluster and for the life of the data: it is not
+  recorded with the data, and a build with another value looks for keys in the
+  wrong partitions.
+
 For a range-partitioned table, `RangeCcMap` maps ordered key boundaries to
 `RangeRecord`s. A range record links the logical interval, its persistent
 partition identifier, and the bucket record that determines the owner. Reads

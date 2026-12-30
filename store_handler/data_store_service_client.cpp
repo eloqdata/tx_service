@@ -412,8 +412,9 @@ bool DataStoreServiceClient::PutAllImpl(
                         hash_partitions_map.try_emplace(kv_partition_id);
                     if (inserted)
                     {
-                        it->second.reserve(batch.size() / 1024 * 2 *
-                                           entries.size());
+                        it->second.reserve(batch.size() /
+                                           txservice::total_hash_partitions *
+                                           2 * entries.size());
                     }
                     it->second.emplace_back(entry_idx, i);
                 }
@@ -2930,8 +2931,8 @@ uint32_t DataStoreServiceClient::HashArchiveKey(
     size_t kv_table_name_hash = std::hash<std::string_view>()(tablename_sv);
     std::string_view key_sv = std::string_view(tx_key.Data(), tx_key.Size());
     size_t key_hash = std::hash<std::string_view>()(key_sv);
-    uint32_t partition_id =
-        (kv_table_name_hash ^ (key_hash << 1)) & 0x3FF;  // 1024 partitions
+    uint32_t partition_id = (kv_table_name_hash ^ (key_hash << 1)) %
+                            txservice::total_hash_partitions;
     return partition_id;
 }
 
@@ -3127,9 +3128,9 @@ bool DataStoreServiceClient::PutArchivesAllImpl(
                     KvPartitionIdOf(partition_id, false));
                 if (inserted)
                 {
-                    it->second.reserve(archive_vec.size() / 1024 * 2 *
-                                       flush_task_entry.size() *
-                                       flush_task.size());
+                    it->second.reserve(
+                        archive_vec.size() / txservice::total_hash_partitions *
+                        2 * flush_task_entry.size() * flush_task.size());
                 }
                 it->second.emplace_back(kv_table_name, &archive_vec[i]);
             }

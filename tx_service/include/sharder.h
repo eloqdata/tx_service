@@ -279,6 +279,11 @@ public:
         return ng_leader_cache_[cc_ng_id].load(std::memory_order_relaxed);
     }
 
+    /**
+     * @brief The core of this node that keeps a bucket's keys.
+     * @param bucket_id The bucket.
+     * @return The core's index.
+     */
     uint16_t ShardBucketIdToCoreIdx(uint16_t bucket_id);
 
     uint32_t ShardToCcNodeGroup(uint32_t sharding_code)
@@ -293,6 +298,15 @@ public:
         return hash_val % total_range_buckets;
     }
 
+    /**
+     * @brief The bucket of a key in a hash-partitioned table.
+     *
+     * Also the low 10 bits of the key's shard code, which pick the key's core
+     * (ShardBucketIdToCoreIdx).
+     *
+     * @param hash_code The key's hash. Its low 14 bits are the Redis slot.
+     * @return The bucket.
+     */
     static inline uint16_t MapKeyHashToBucketId(uint64_t hash_code)
     {
         uint16_t slot_id = hash_code & 0x3FFF;
