@@ -302,7 +302,17 @@ public:
                     shard_->RemoveExpiredActiveBlockingTxs();
                     if (shard_->RemoveActiveBlockingTx(req.Txn()))
                     {
-                        // remove succeeds, means the txn is expired
+                        // The transaction has stopped waiting, but a write has
+                        // already woken this request and given it the write
+                        // lock. Nobody else releases that lock. The next
+                        // blocked request gets its turn here, too.
+                        ReleaseCceLock(cce->GetKeyLock(),
+                                       cce,
+                                       txn,
+                                       ng_id,
+                                       LockType::WriteLock,
+                                       true,
+                                       cce->payload_.cur_payload_.get());
                         hd_res->SetError(CcErrorCode::TASK_EXPIRED);
                         return true;
                     }
